@@ -139,8 +139,11 @@ function errnoCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null ? (error as NodeJS.ErrnoException).code : undefined;
 }
 
-/** Error codes meaning "this filesystem cannot make hard links". */
-const NO_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EINVAL"]);
+/**
+ * Error codes meaning "this filesystem cannot make hard links". EISDIR is what
+ * libuv makes of ERROR_INVALID_FUNCTION, Windows' answer on FAT and exFAT.
+ */
+const NO_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EINVAL", "EISDIR"]);
 
 /** A hidden temporary name next to `destination`. */
 export function temporaryNameFor(destination: string): string {
