@@ -16,7 +16,9 @@
  */
 
 import {
+  TAG_FIELDS,
   TagLayoutError,
+  replaceEntries,
   emptyRaw,
   parseYear,
   type ByteSource,
@@ -140,10 +142,9 @@ const ITEMS: Record<TagField, string[]> = {
   year: ["©day"],
   genre: ["©gen", "gnre"],
 };
-const FIELDS = Object.keys(ITEMS) as TagField[];
 
 function fieldOf(type: string): TagField | undefined {
-  return FIELDS.find((f) => ITEMS[f].includes(type));
+  return TAG_FIELDS.find((f) => ITEMS[f].includes(type));
 }
 
 /** The first `data` atom of an item: its type indicator and value bytes. */
@@ -181,7 +182,7 @@ function itemPair(item: Atom | undefined): { no: number; of?: number } | undefin
   if (!d || (d.typeCode !== 0 && d.typeCode !== 21) || d.value.length < 6) return undefined;
   const no = d.value.readUInt16BE(2);
   const of = d.value.readUInt16BE(4);
-  if (no === 0) return undefined;
+  if (no === 0 && of === 0) return undefined;
   return of > 0 ? { no, of } : { no };
 }
 
@@ -217,9 +218,7 @@ function itemsFor(field: TagField, values: TagValues): Buffer[] {
 function atomFromRaw(raw: Buffer): Atom {
   const parsed = parseAtoms(raw, 0, raw.length, 8);
   if (parsed.atoms.length !== 1) throw new TagLayoutError("Malformed saved MP4 item");
-  const atom = parsed.atoms[0]!;
-  // Items are leaves here; keep their bytes exactly.
-  return { type: atom.type, headerSize: atom.headerSize, raw: atom.raw };
+  return parsed.atoms[0]!;
 }
 
 /** An iTunes metadata handler (`hdlr` with `mdir`/`appl`). */
@@ -359,21 +358,7 @@ export async function parseMp4(src: ByteSource): Promise<ParsedTags> {
         const buffers = change.kind === "raw" ? change.entries : itemsFor(field, change.values);
         return buffers.map(atomFromRaw);
       };
-      const done = new Set<TagField>();
-      const out: Atom[] = [];
-      for (const item of list.children ?? []) {
-        const field = fieldOf(item.type);
-        if (!field || !changes[field]) {
-          out.push(item);
-          continue;
-        }
-        if (!done.has(field)) {
-          out.push(...replacement(field));
-          done.add(field);
-        }
-      }
-      for (const field of FIELDS) if (changes[field] && !done.has(field)) out.push(...replacement(field));
-      list.children = out;
+      list.children = replaceEntries(list.children ?? [], changes, (i) => fieldOf(i.type), (i) => i, replacement);
 
       let delta = serialize(moov).length - moovInfo.size;
       let afterSegment: Segment[] = [{ kind: "copy", start: moovEnd, end: src.size }];

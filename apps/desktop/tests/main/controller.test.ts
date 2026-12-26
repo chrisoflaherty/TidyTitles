@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigService } from "@tidytitles/core";
+import { previewTemplates } from "../../src/main/templatePreview";
 import { createConfigService } from "../../src/main/configDir";
 import { toEditableSettings } from "../../src/main/controller";
 import { EVENTS, type AppState } from "../../src/shared/ipc";
@@ -367,9 +368,8 @@ describe("AppController: settings", () => {
     expect(state.apiKeys.tmdb).toBe(true);
   });
 
-  it("previews templates through the core engine", async () => {
-    h = await createHarness();
-    const preview = h.controller.previewTemplates({
+  it("previews templates through the core engine", () => {
+    const preview = previewTemplates({
       movie: "{title|upper} ({year})",
       tv: "{title}/Season {season}/{title} S{season2}E{episode2}",
       music: "{artist} - {title} {",

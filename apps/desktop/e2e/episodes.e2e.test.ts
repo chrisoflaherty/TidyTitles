@@ -5,16 +5,12 @@
  * temporary config directory.
  */
 
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import electronPath from "electron";
-import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import type { ElectronApplication, Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-
-const APP_DIR = path.resolve(import.meta.dirname, "..");
-const MAIN = path.join(APP_DIR, "out-e2e", "main", "index.js");
-const SHOTS = process.env.TIDYTITLES_SCREENSHOT_DIR ?? path.join(APP_DIR, "out-e2e", "screenshots");
+import { SHOTS, cleanup, createConfig, launchApp, stubOpenDialog } from "./harness";
 
 let tmp: string;
 let configDir: string;
@@ -24,42 +20,40 @@ let page: Page;
 
 beforeAll(async () => {
   tmp = await mkdtemp(path.join(os.tmpdir(), "tidytitles-e2e-episodes-"));
-  configDir = path.join(tmp, "config");
   mediaDir = path.join(tmp, "Shows");
-  await mkdir(configDir, { recursive: true });
   await mkdir(mediaDir, { recursive: true });
   await mkdir(SHOTS, { recursive: true });
   // Only a TMDB key, so TV lookups (and the order notes) are TMDB's.
-  await writeFile(path.join(configDir, "config.toml"), '[api]\ntmdb_api_key = "e2e-not-a-real-key"\n');
+  configDir = await createConfig(tmp, '[api]\ntmdb_api_key = "e2e-not-a-real-key"\n');
   await writeFile(path.join(mediaDir, "Breaking.Bad.S01E01E02.720p.HDTV.mkv"), "");
 
-  electronApp = await _electron.launch({
-    executablePath: electronPath as unknown as string,
-    args: [MAIN],
-    cwd: APP_DIR,
-    colorScheme: null,
-    env: { ...process.env, TIDYTITLES_E2E: "1", TIDYTITLES_CONFIG_DIR: configDir, ELECTRON_RUN_AS_NODE: "" },
-  });
-  page = await electronApp.firstWindow();
-  await page.waitForSelector(".app:not(.app-loading)");
+  ({ electronApp, page } = await launchApp(configDir, { resize: false }));
 }, 60_000);
 
-afterAll(async () => {
-  await electronApp?.close();
-  if (tmp) await rm(tmp, { recursive: true, force: true });
-});
+afterAll(() => cleanup(electronApp, tmp));
 
 describe("episodes", () => {
   it("names a two-episode file with both episodes", async () => {
-    await electronApp.evaluate(({ dialog }, filePaths) => {
-      dialog.showOpenDialog = (async () => ({ canceled: false, filePaths })) as typeof dialog.showOpenDialog;
-    }, [mediaDir]);
+    await stubOpenDialog(electronApp, [mediaDir]);
     await page.getByTestId("add-folder").click();
     await page.getByTestId("file-row").first().waitFor();
     await page.getByTestId("fetch").click();
     await page.getByTestId("status-message").filter({ hasText: "ready to rename" }).waitFor();
     const row = page.getByTestId("file-row").first();
     await row.filter({ hasText: "Breaking Bad - S01E01-E02 - Pilot & Cat's in the Bag....mkv" }).waitFor();
+  });
+
+  it("rejects an unknown episode and keeps the multi-episode match", async () => {
+    await page.getByTestId("row-actions").click();
+    await page.getByTestId("row-action-changeMatch").click();
+    const dialog = page.getByTestId("match-dialog");
+    await dialog.getByTestId("match-option").first().waitFor();
+    await dialog.getByTestId("match-episode").fill("99");
+    await dialog.getByTestId("match-use").click();
+    await dialog.getByTestId("match-message").filter({ hasText: "has no season 1, episode 99" }).waitFor();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.waitFor({ state: "detached" });
+    await expect(page.getByTestId("file-row").textContent()).resolves.toContain("S01E01-E02 - Pilot & Cat's in the Bag...");
   });
 
   it("chooses the episode order and metadata language in Settings", async () => {
@@ -83,7 +77,6 @@ describe("episodes", () => {
     expect(toml).toContain('[tv]\nepisode_order = "dvd"');
     expect(toml).toContain('[metadata]\nlanguage = "de-DE"');
 
-    // Reopening shows what was saved.
     await page.getByTestId("settings").click();
     await dialog.getByTestId("settings-tab-providers").click();
     await expect(dialog.getByTestId("episode-order").inputValue()).resolves.toBe("dvd");

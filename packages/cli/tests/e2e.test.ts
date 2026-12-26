@@ -6,6 +6,7 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -221,6 +222,21 @@ describe.each(binaries)("%s", (_name, bin) => {
     expect(await readFile(path.join(dir, "config.toml"), "utf8")).not.toContain("KEEPME");
   });
 
+  it("retries an invalid piped confirmation without losing the next line", async () => {
+    const dir = freshDir();
+    await writeKeys(dir, { tmdb: "KEEPME" });
+    const args = ["config", "init", "--config-dir", dir];
+    const eof = await runBin(bin(), args, { input: "invalid\n" });
+    expect(eof.code).toBe(1);
+    expect(eof.stderr).toContain("Aborted!");
+    expect(await readFile(path.join(dir, "config.toml"), "utf8")).toContain("KEEPME");
+
+    const retry = await runBin(bin(), args, { input: "invalid\nyes\n" });
+    expect(retry.code).toBe(0);
+    expect(retry.stderr).toContain("Error: invalid input");
+    expect(await readFile(path.join(dir, "config.toml"), "utf8")).not.toContain("KEEPME");
+  });
+
   // Windows cannot deliver SIGINT to a child process: kill() ends it outright.
   it.skipIf(process.platform === "win32")("Ctrl+C at a prompt exits 130 without a stack trace", async () => {
     const dir = freshDir();
@@ -267,9 +283,12 @@ describe("standalone bundle", () => {
       expect(show.stdout).toContain("Current Configuration");
       const bundle = await readFile(copy, "utf8");
       // Only Node built-ins are imported.
-      const imports = [...bundle.matchAll(/^import .* from "([^"]+)";?$/gm)].map((m) => m[1]);
-      for (const spec of imports) expect(spec).toMatch(/^node:|^(fs|path|os|url|module|readline|tty|util|events|stream|crypto|child_process|process|buffer|assert|string_decoder|zlib|worker_threads|perf_hooks|async_hooks|net|http|https|timers|fs\/promises)$/);
-      expect(bundle).not.toMatch(/\bimport\(\s*["'](?!node:)[^"']+["']\s*\)/);
+      const imports = [
+        ...bundle.matchAll(/^import\s+(?:[^;"']*?\bfrom\s+)?["']([^"']+)["']/gm),
+        ...bundle.matchAll(/\bimport\(\s*["']([^"']+)["']/g),
+      ].map((m) => m[1]!);
+      expect(imports.length).toBeGreaterThan(0);
+      expect(imports.filter((specifier) => !isBuiltin(specifier))).toEqual([]);
     } finally {
       await rm(lonely, { recursive: true, force: true });
     }

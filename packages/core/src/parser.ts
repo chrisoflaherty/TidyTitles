@@ -182,7 +182,7 @@ const TOKEN_PATTERN = new RegExp(
     // Dotted codec names
     String.raw`H\.26[45]`,
     // Audio channel tags such as 5.1, DDP5.1, AAC2.0
-    String.raw`(?<![0-9])(?:DDP|DD|AAC|DTS|E?AC3|TrueHD|FLAC|Opus|L?PCM)?[2-9]\.[01](?![0-9])`,
+    String.raw`(?<![0-9])(?:DDP|DD\+?|AAC|DTS|E?AC3|TrueHD|FLAC|Opus|L?PCM)?[2-9]\.[01](?![0-9])`,
     // Acronyms of three or more letters keep their dots (S.W.A.T.)
     String.raw`(?<![A-Za-z0-9])(?:[A-Za-z]\.){3,}`,
     // Ordinary words; may contain inner dashes but not start or end with one
@@ -273,6 +273,7 @@ interface Classified {
   episode?: number;
   /** Every episode number of a multi-episode marker ("S01E01E02"); the first is `episode`. */
   episodes?: number[];
+  mixedSeasons?: boolean;
   quality?: string;
   source?: string;
   codec?: string;
@@ -307,12 +308,10 @@ function classifyTech(text: string, allLower: boolean, index: number): Classifie
 
   const quality = qualityOf(lower);
   if (quality) return { kind: "tech", quality };
-  const source = STRONG_SOURCES[lower];
-  if (source) return { kind: "tech", source };
-  const codec = CODECS[lower];
-  if (codec) return { kind: "tech", codec };
+  if (Object.hasOwn(STRONG_SOURCES, lower)) return { kind: "tech", source: STRONG_SOURCES[lower] };
+  if (Object.hasOwn(CODECS, lower)) return { kind: "tech", codec: CODECS[lower] };
   if (STRONG_TAGS.has(lower)) return { kind: "tech" };
-  if (/^(?:ddp|dd|aac|dts|e?ac3|truehd|flac|opus|l?pcm)?[2-9]\.[01]$/i.test(text)) {
+  if (/^(?:ddp|dd\+?|aac|dts|e?ac3|truehd|flac|opus|l?pcm)?[2-9]\.[01]$/i.test(text)) {
     return { kind: "tech" };
   }
   if (/^(?:ddp|dd|aac|ac3)\d$/i.test(text)) return { kind: "tech" };
@@ -329,8 +328,7 @@ function classifyTech(text: string, allLower: boolean, index: number): Classifie
   if (/^cd\d$/i.test(text)) return { kind: "part" };
   if (/^part\d{1,2}$/i.test(text)) return { kind: "part" };
 
-  const weakSource = WEAK_SOURCES[lower];
-  if (weakSource) return { kind: "weak", source: weakSource };
+  if (Object.hasOwn(WEAK_SOURCES, lower)) return { kind: "weak", source: WEAK_SOURCES[lower] };
   if (WEAK_TAGS.has(lower)) return { kind: "weak" };
   return undefined;
 }
@@ -344,7 +342,6 @@ function classifyDashed(text: string, allLower: boolean, index: number): Classif
     const cut = dashes[d]!;
     const prefix = text.slice(0, cut);
     const rest = text.slice(cut + 1);
-    if (!rest) continue;
     const c = classifyTech(prefix, allLower, index);
     if (c && c.kind === "tech") {
       // "Bluray-1080p", "WEBDL-2160p": a compound tag, not tag plus group.
@@ -380,42 +377,44 @@ function addEpisode(list: number[], next: number, range: boolean): void {
   }
 }
 
-/**
- * Episode numbers from the tail of a marker. Each part is a separator and a
- * number; `isRange(separator)` says whether it continues a range.
- */
-function episodeList(first: number, tail: string, part: RegExp, isRange: (sep: string) => boolean): number[] {
-  const list = [first];
-  for (const m of tail.matchAll(part)) addEpisode(list, Number(m[2]), isRange(m[1]!.toLowerCase()));
-  return list;
-}
-
-/** A single-token episode marker, with `episodes` set when it names more than one. */
-function episodeClass(season: number | undefined, episodes: number[]): Classified {
-  const c: Classified = { kind: "episode", episode: episodes[0]! };
-  if (season !== undefined) c.season = season;
-  if (episodes.length > 1) c.episodes = episodes;
-  return c;
+/** The tail of a marker can repeat the season, e.g. "S01E01-S01E03". */
+function episodeClass(
+  season: number | undefined,
+  first: number,
+  tail: string,
+  part: RegExp,
+  isRange: (separator: string) => boolean,
+): Classified {
+  const episodes = [first];
+  for (const match of tail.matchAll(part)) {
+    const repeated = match.groups?.season;
+    if (repeated !== undefined && Number(repeated) !== season) return { kind: "episode", mixedSeasons: true };
+    addEpisode(episodes, Number(match.groups!.episode), isRange(match[1]!));
+  }
+  return { kind: "episode", season, episode: first, episodes: episodes.length > 1 ? episodes : undefined };
 }
 
 function episodeMarker(text: string): Classified | undefined {
   // S01E01, S01E01E02, S01E01-E03, S01E01-03, S01E01+E02, S01E01xE02, S01E01-S01E03
   let m = /^s(\d{1,4})[ ._-]?e(\d{1,4})((?:(?:-?e|[-+x]e?)\d{1,4}|-s\d{1,4}e\d{1,4})*)$/i.exec(text);
   if (m) {
-    const episodes = episodeList(Number(m[2]), m[3]!, /(-s\d+e|-?e|[-+x]e?)(\d+)/gi, (sep) => sep.startsWith("-"));
-    return episodeClass(Number(m[1]), episodes);
+    return episodeClass(
+      Number(m[1]), Number(m[2]), m[3]!, /(-s(?<season>\d+)e|-?e|[-+x]e?)(?<episode>\d+)/gi,
+      (sep) => sep.startsWith("-"),
+    );
   }
   // 1x01, 1x01-03 (a range), 1x01x02 and 1x01-1x02 (lists)
   m = /^(\d{1,2})x(\d{1,3})((?:-\d{1,2}x\d{1,3}|[-x]\d{1,3})*)$/i.exec(text);
   if (m) {
-    const episodes = episodeList(Number(m[2]), m[3]!, /(-\d+x|[-x])(\d+)/gi, (sep) => sep === "-");
-    return episodeClass(Number(m[1]), episodes);
+    return episodeClass(
+      Number(m[1]), Number(m[2]), m[3]!, /(-(?<season>\d+)x|[-x])(?<episode>\d+)/gi,
+      (sep) => sep === "-",
+    );
   }
   // E01, Ep01, E01E02, E01-E02, Ep01-02
   m = /^(?:e|ep)(\d{1,4})((?:-?e\d{1,4}|-\d{1,4})*)$/i.exec(text);
   if (m) {
-    const episodes = episodeList(Number(m[1]), m[2]!, /(-?e|-)(\d+)/gi, (sep) => sep.startsWith("-"));
-    return episodeClass(undefined, episodes);
+    return episodeClass(undefined, Number(m[1]), m[2]!, /(-?e|-)(?<episode>\d+)/gi, (sep) => sep.startsWith("-"));
   }
   m = /^s(\d{1,2})$/i.exec(text);
   if (m) return { kind: "season", season: Number(m[1]) };
@@ -567,8 +566,6 @@ function parseGuessit(filename: string): ParsedInfo {
   });
 
   // Pass 2: multi-token patterns.
-  let dateStart = -1;
-  let dateEnd = -1;
   let airDate: string | undefined;
   for (let i = 0; i < n; i++) {
     const t = tokens[i]!.text;
@@ -615,36 +612,31 @@ function parseGuessit(filename: string): ParsedInfo {
 
     // Dates: 2023-05-12 and 20230512 (one token), 2023.05.12, 12.05.2023,
     // and 05.13.2023 (month first only when day first is impossible, as in guessit)
-    if (dateStart === -1) {
+    if (airDate === undefined) {
       const m = /^(\d{4})-?(\d{2})-?(\d{2})$/.exec(t);
-      if (m && isValidYear(m[1]!) && isoDate(m[1]!, m[2]!, m[3]!)) {
-        dateStart = i;
-        dateEnd = i;
+      if (m && isValidYear(m[1]!)) {
         airDate = isoDate(m[1]!, m[2]!, m[3]!);
-        cls[i] = { kind: "date" };
-        continue;
+        if (airDate) {
+          cls[i] = { kind: "date" };
+          continue;
+        }
       }
       const a = tokens[i + 1]?.text;
       const b = tokens[i + 2]?.text;
       if (a && b && /^\d{2}$/.test(a)) {
         if (isValidYear(t) && /^\d{2}$/.test(b) && isMonthDay(Number(a), Number(b))) {
-          dateStart = i;
-          dateEnd = i + 2;
           airDate = isoDate(t, a, b);
         } else if (/^\d{2}$/.test(t) && isValidYear(b) && isMonthDay(Number(a), Number(t))) {
-          dateStart = i;
-          dateEnd = i + 2;
           airDate = isoDate(b, a, t);
         } else if (/^\d{2}$/.test(t) && isValidYear(b) && isMonthDay(Number(t), Number(a))) {
-          dateStart = i;
-          dateEnd = i + 2;
           airDate = isoDate(b, t, a);
-        }
-        if (dateStart === i) {
-          for (let k = i; k <= i + 2; k++) cls[k] = { kind: "date" };
-          i += 2;
+        } else {
           continue;
         }
+        // An impossible date such as February 30 still ends the show title.
+        // Keep looking for a real date without reusing part of this one.
+        for (let k = i; k <= i + 2; k++) cls[k] = { kind: "date" };
+        i += 2;
       }
     }
   }
@@ -770,7 +762,7 @@ function parseGuessit(filename: string): ParsedInfo {
   let episode: number | undefined;
   let episodeTitle: string | undefined;
   let isEpisode = false;
-  let titleTokens: Token[];
+  let titleTokens = cutAtDash(runFrom(0));
   // Every episode number, in filename order (multi-episode files).
   const episodeNumbers: number[] = [];
   const collectEpisodes = (c: Classified): void => {
@@ -779,30 +771,24 @@ function parseGuessit(filename: string): ParsedInfo {
     }
   };
 
-  const firstMarker = cls.findIndex(
-    (c) => c.kind === "episode" || c.kind === "season" || c.kind === "markerWord",
-  );
+  const isMarker = (c: Classified) =>
+    c.kind === "episode" || c.kind === "season" || c.kind === "markerWord" || c.kind === "date";
+  const firstMarker = cls.findIndex(isMarker);
 
-  if (firstMarker !== -1 || dateStart !== -1) {
+  if (firstMarker !== -1) {
     isEpisode = true;
-    const markerIdx =
-      firstMarker === -1 ? dateStart : dateStart === -1 ? firstMarker : Math.min(firstMarker, dateStart);
-    // Collect season/episode from all markers; the first of each wins.
-    let lastMarker = markerIdx;
-    for (let i = markerIdx; i < n; i++) {
+    // A lookup can represent only one season. Reject a mixed marker or
+    // conflicting markers anywhere in the name, even across release tags.
+    const firstSeason = cls.find((c) => c.season !== undefined)?.season;
+    const mixed = cls.some((c) => c.mixedSeasons || (c.season !== undefined && c.season !== firstSeason));
+    let lastMarker = firstMarker;
+    for (let i = firstMarker; i < n; i++) {
       const c = cls[i]!;
-      if (c.kind === "episode" || c.kind === "season" || c.kind === "markerWord" || c.kind === "date") {
-        if (c.kind === "date" && i > dateEnd) break;
-        // "S01E01.S02E01": a second season ends the episode list (guessit
-        // reports two seasons; ParsedInfo keeps the first).
-        const otherSeason = season !== undefined && c.season !== undefined && c.season !== season;
-        season ??= c.season;
-        episode ??= c.episode;
-        if (c.kind === "episode" && !otherSeason) collectEpisodes(c);
-        lastMarker = i;
-      } else {
-        break;
-      }
+      if (!isMarker(c)) break;
+      season ??= c.season;
+      episode ??= c.episode;
+      if (c.kind === "episode") collectEpisodes(c);
+      lastMarker = i;
     }
     // Later markers of the same season ("S01E01.1080p.E02", "S01E01.and.E02").
     for (let i = lastMarker + 1; i < n; i++) {
@@ -811,13 +797,17 @@ function parseGuessit(filename: string): ParsedInfo {
         collectEpisodes(c);
       }
     }
-    titleTokens = cutAtDash(runFrom(0));
+    if (mixed) {
+      season = undefined;
+      episode = undefined;
+      airDate = undefined;
+      episodeNumbers.length = 0;
+    }
     const after = cutAtDash(runFrom(lastMarker + 1));
     episodeTitle = after.length ? joinTokens(after) : undefined;
   } else {
     // No explicit marker. Look for guessit's number-based episode patterns,
     // which only apply when there is no year.
-    titleTokens = cutAtDash(runFrom(0));
     const stopAt = firstTech === -1 ? n : firstTech;
 
     if (yearIdx === -1) {
@@ -851,7 +841,6 @@ function parseGuessit(filename: string): ParsedInfo {
         } else {
           ({ season, episode } = splitSeasonEpisode(digits));
         }
-        titleTokens = cutAtDash(runFrom(0));
         let after = cutAtDash(runFrom(dashNum + 1));
         // "- 01 - 03": guessit reads two episodes (a list, not a range).
         if (
@@ -948,10 +937,8 @@ export class RegexParser implements FilenameParser {
   static readonly GROUP_PATTERN = /-([A-Za-z0-9]+)(?:\.[^.]+)?$/;
 
   parse(filename: string): ParsedInfo {
-    // Remove extension for parsing
     const nameWithoutExt = filename.replace(/\.[^.]+$/, "");
 
-    // Try TV patterns first
     for (const pattern of RegexParser.TV_PATTERNS) {
       const match = pattern.exec(nameWithoutExt);
       if (match?.groups) {
@@ -966,7 +953,6 @@ export class RegexParser implements FilenameParser {
       }
     }
 
-    // Try movie patterns
     for (const pattern of RegexParser.MOVIE_PATTERNS) {
       const match = pattern.exec(nameWithoutExt);
       if (match?.groups) {
@@ -980,7 +966,6 @@ export class RegexParser implements FilenameParser {
       }
     }
 
-    // Unable to parse, return with just the title
     return compact({
       title: this.cleanTitle(nameWithoutExt),
       mediaType: "unknown",

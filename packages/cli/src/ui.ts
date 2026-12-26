@@ -118,7 +118,6 @@ export class Progress {
     return (current, total, message) => this.update(message, current, total);
   }
 
-  /** Remove the status line. */
   clear(): void {
     if (!this.active) return;
     this.stream.write("\r\x1b[2K");

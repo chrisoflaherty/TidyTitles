@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { lookupEpisode } from "../src/episodeLookup";
 import { ProviderError } from "../src/errors";
 import { createAlbum, createParsedMusicInfo, createTrack, type Album, type Movie, type ParsedMusicInfo, type Track } from "../src/models";
 import type { MusicParser } from "../src/musicParser";
@@ -18,7 +19,6 @@ import {
   breakingBad,
   breakingBadRemake,
   matrix,
-  matrixReloaded,
   pilot,
   touch,
 } from "./fakes";
@@ -111,6 +111,37 @@ describe("fetchMetadata concurrency", () => {
     await fetch;
     expect(movies.maxActive).toBe(3);
     expect(parsed.map((f) => (f.matchedMetadata as Movie).id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+  });
+
+  it("keeps all parts of a multi-episode file inside its one lookup slot", async () => {
+    const tv = new FakeTVProvider({ "Breaking Bad": [breakingBad] });
+    let active = 0;
+    let peak = 0;
+    tv.getEpisode = async (_showId, _season, episode) => {
+      peak = Math.max(peak, ++active);
+      await tick();
+      active--;
+      return { ...pilot(), episode };
+    };
+    const svc = service({ tvProvider: tv, fetchConcurrency: 1 });
+    const parsed = await svc.parseFiles([await touch(dir, "Breaking.Bad.S01E01-E08.mkv")]);
+    await svc.fetchMetadata(parsed);
+    expect(peak).toBe(1);
+    expect(parsed[0]?.matchedMetadata).toMatchObject({
+      parts: Array.from({ length: 8 }, (_, i) => ({ episode: i + 1 })),
+    });
+  });
+
+  it("stops starting absolute episodes after cancellation", async () => {
+    const controller = new AbortController();
+    const getEpisodeByAbsoluteNumber = vi.fn(async () => {
+      controller.abort(new Error("stop"));
+      return pilot();
+    });
+    const tv = Object.assign(new FakeTVProvider(), { getEpisodeByAbsoluteNumber });
+    await expect(lookupEpisode(tv, 1, { kind: "absolute", episodes: [4, 5, 6] }, controller.signal))
+      .rejects.toThrow("stop");
+    expect(getEpisodeByAbsoluteNumber).toHaveBeenCalledTimes(1);
   });
 
   it("gives the same results and progress whatever order responses arrive in", async () => {
@@ -402,6 +433,11 @@ describe("abort under concurrency", () => {
 });
 
 describe("parseFiles concurrency", () => {
+  it("rejects zero parseConcurrency before producing a sparse result", async () => {
+    const svc = service({ parseConcurrency: 0 });
+    await expect(svc.parseFiles(["Film.mkv"])).rejects.toThrow(RangeError);
+  });
+
   class SlowParser implements MusicParser {
     active = 0;
     maxActive = 0;
@@ -445,10 +481,6 @@ describe("parseFiles concurrency", () => {
     expect(calls).toBeLessThanOrEqual(2);
   });
 });
-
-// ---------------------------------------------------------------------------
-// Album verification
-// ---------------------------------------------------------------------------
 
 const artist = bohemian.artist;
 const opera: Album = createAlbum({ id: "r-1", title: "A Night at the Opera", artist, year: 1975 });

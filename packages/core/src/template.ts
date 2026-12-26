@@ -9,6 +9,7 @@ import { TemplateError } from "./errors";
 import type { Episode, Movie, Track } from "./models";
 import { hasSections, renderSections, sectionErrors } from "./templateSections";
 import { EpisodeNumbers, episodeContext } from "./templateEpisodes";
+import { albumArtistName } from "./trackDetails";
 
 /** Values substituted into a template; `undefined`/`null` render as "". */
 export type TemplateContext = Record<string, unknown>;
@@ -160,13 +161,16 @@ export class TemplateEngine {
     clean: (s) => s.replace(TemplateEngine.INVALID_CHARS, ""),
     pad: (s, n) => {
       if (n === undefined) throw new TemplateError("The pad formatter needs a width, e.g. {episode|pad:2}");
-      return zfill(s, pyInt(n));
+      const width = pyInt(n);
+      // A malformed filename template must not allocate an unbounded string.
+      if (width > 4096) throw new TemplateError("The pad formatter width cannot exceed 4096");
+      return zfill(s, width);
     },
     replace: (s, oldText, newText) => {
       if (oldText === undefined || newText === undefined) {
         throw new TemplateError("The replace formatter needs two arguments, e.g. {title|replace:_: }");
       }
-      return s.replaceAll(oldText, newText);
+      return s.replaceAll(oldText, () => newText);
     },
   };
 
@@ -195,7 +199,6 @@ export class TemplateEngine {
     // Metadata IDs and dates
     "tmdb_id",
     "tvdb_id",
-    "air_date",
     "air_year",
     // Music fields
     "artist",
@@ -237,13 +240,13 @@ export class TemplateEngine {
    */
   render(template: string, context: TemplateContext): string {
     if (hasSections(template)) {
-      return renderSections(template, (text) => this.renderPlaceholders(text, context));
+      return renderSections(template, (text, before) => this.renderPlaceholders(text, context, before));
     }
     return this.renderPlaceholders(template, context);
   }
 
   /** Fill in the placeholders of a template without optional sections. */
-  private renderPlaceholders(template: string, context: TemplateContext): string {
+  private renderPlaceholders(template: string, context: TemplateContext, before = ""): string {
     return template.replace(TemplateEngine.PLACEHOLDER_PATTERN, (...args: unknown[]) => {
       const groups = args[args.length - 1] as { field: string; formatter?: string; arg?: string };
       const { field, formatter, arg } = groups;
@@ -254,7 +257,7 @@ export class TemplateEngine {
         // Each number gets the formatter, as a single episode's would.
         const offset = args[args.length - 3] as number;
         const spec = formatter ? `|${formatter}${arg !== undefined ? `:${arg}` : ""}` : "";
-        return raw.render(template.slice(0, offset), (n) => this.render(`{n${spec}}`, { n }));
+        return raw.render(offset ? template.slice(0, offset) : before, (n) => this.render(`{n${spec}}`, { n }));
       }
 
       let value = pyStr(raw).replaceAll("/", "");
@@ -309,7 +312,6 @@ export class TemplateEngine {
       episode_title: episode.title,
       tmdb_id: episode.show.provider === "tmdb" ? episode.show.id : undefined,
       tvdb_id: episode.show.provider === "tvdb" ? episode.show.id : undefined,
-      air_date: episode.airDate,
       air_year: episode.airDate ? episode.airDate.slice(0, 4) : undefined,
       ext: stripLeadingDots(extension),
       ...episodeContext(episode),
@@ -325,7 +327,7 @@ export class TemplateEngine {
       title: track.title,
       artist: track.artist.name,
       album: album ? album.title : "",
-      album_artist: album ? album.artist.name : track.artist.name,
+      album_artist: albumArtistName(album) ?? track.artist.name,
       year: album && album.year ? album.year : "",
       track: track.trackNumber || "",
       track2: zfill(String(track.trackNumber || 0), 2),
@@ -388,7 +390,6 @@ export class TemplateEngine {
       }
     }
 
-    // Check for unclosed braces
     const openCount = template.split("{").length - 1;
     const closeCount = template.split("}").length - 1;
     if (openCount !== closeCount) {

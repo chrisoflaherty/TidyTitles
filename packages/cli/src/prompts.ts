@@ -18,7 +18,6 @@ export interface SelectChoice<T> {
 }
 
 export interface Prompter {
-  /** Ask a yes/no question. */
   confirm(message: string, options: { default: boolean; signal?: AbortSignal }): Promise<boolean>;
   /** Pick one of `choices` (only called when stdin is a terminal). */
   select<T>(
@@ -37,26 +36,6 @@ export interface RealPrompterOptions {
   stdinIsTTY: boolean;
 }
 
-/** Read one line from a non-interactive stream; undefined at end of input. */
-function readLine(stdin: NodeJS.ReadableStream, signal?: AbortSignal): Promise<string | undefined> {
-  return new Promise((resolve, reject) => {
-    const rl = createInterface({ input: stdin, terminal: false });
-    let settled = false;
-    const finish = (value: string | undefined, error?: Error) => {
-      if (settled) return;
-      settled = true;
-      signal?.removeEventListener("abort", onAbort);
-      rl.close();
-      if (error) reject(error);
-      else resolve(value);
-    };
-    const onAbort = () => finish(undefined, new CancelledError());
-    signal?.addEventListener("abort", onAbort, { once: true });
-    rl.once("line", (line) => finish(line));
-    rl.once("close", () => finish(undefined));
-  });
-}
-
 export function createRealPrompter(options: RealPrompterOptions): Prompter {
   const { stdin, stderr, stdinIsTTY } = options;
 
@@ -72,20 +51,26 @@ export function createRealPrompter(options: RealPrompterOptions): Prompter {
   return {
     async confirm(message, { default: def, signal }) {
       if (!stdinIsTTY) {
-        // Click-style: "Question? [y/N]: ", read a line, blank takes the default.
-        stderr.write(`${message} ${def ? "[Y/n]" : "[y/N]"}: `);
-        for (;;) {
-          const line = await readLine(stdin, signal);
-          if (line === undefined) {
-            stderr.write("\n");
-            throw new PromptEofError();
+        if (signal?.aborted) throw new CancelledError();
+        const prompt = `${message} ${def ? "[Y/n]" : "[y/N]"}: `;
+        stderr.write(prompt);
+        // Keep the reader across retries, since a pipe can deliver several answers together.
+        const lines = createInterface({ input: stdin, terminal: false, signal });
+        try {
+          for await (const line of lines) {
+            if (signal?.aborted) throw new CancelledError();
+            const answer = line.trim().toLowerCase();
+            if (answer === "") return def;
+            if (answer === "y" || answer === "yes") return true;
+            if (answer === "n" || answer === "no") return false;
+            stderr.write(`Error: invalid input\n${prompt}`);
           }
-          const answer = line.trim().toLowerCase();
-          if (answer === "") return def;
-          if (answer === "y" || answer === "yes") return true;
-          if (answer === "n" || answer === "no") return false;
-          stderr.write(`Error: invalid input\n${message} ${def ? "[Y/n]" : "[y/N]"}: `);
+        } finally {
+          lines.close();
         }
+        if (signal?.aborted) throw new CancelledError();
+        stderr.write("\n");
+        throw new PromptEofError();
       }
       const { confirm } = await import("@inquirer/prompts");
       return wrap(() =>

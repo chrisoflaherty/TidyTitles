@@ -16,19 +16,16 @@
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import electronPath from "electron";
 import { _electron, type ElectronApplication, type Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { TidyTitlesE2eFeedback } from "../src/e2e/main";
-
-const APP_DIR = path.resolve(import.meta.dirname, "..");
-const MAIN = path.join(APP_DIR, "out-e2e", "main", "index.js");
+import { MAIN, cleanup, createConfig } from "./harness";
 
 let tmp: string;
-let configDir: string;
 let mediaDir: string;
 let env: Record<string, string>;
 let electronApp: ElectronApplication;
@@ -61,14 +58,9 @@ const feedback = () =>
 
 beforeAll(async () => {
   tmp = await mkdtemp(path.join(os.tmpdir(), "tidytitles-e2e-open-"));
-  configDir = path.join(tmp, "config");
+  const configDir = await createConfig(tmp);
   mediaDir = path.join(tmp, "Downloads");
-  await mkdir(configDir, { recursive: true });
   await mkdir(media("Albums"), { recursive: true });
-  await writeFile(
-    path.join(configDir, "config.toml"),
-    '[api]\ntmdb_api_key = "e2e-not-a-real-key"\ntvdb_api_key = "e2e-not-a-real-key"\n',
-  );
   for (const name of [
     "The.Matrix.1999.1080p.BluRay.x264.mkv",
     "Inception.2010.720p.WEB-DL.mkv",
@@ -99,10 +91,7 @@ beforeAll(async () => {
   await page.waitForSelector(".app:not(.app-loading)");
 }, 60_000);
 
-afterAll(async () => {
-  await electronApp?.close();
-  if (tmp) await rm(tmp, { recursive: true, force: true });
-});
+afterAll(() => cleanup(electronApp, tmp));
 
 describe("Opening files with the app", () => {
   it("adds the files and folders named on the command line", async () => {
@@ -172,7 +161,9 @@ describe("Opening files with the app", () => {
     await page.getByTestId("rename").click();
     await page.getByTestId("confirm").click();
     await page.getByTestId("rename-result").waitFor();
-    expect((await progress()).at(-1)).toBe(-1);
+    const renameProgress = (await progress()).slice(afterFetch.length);
+    expect(renameProgress.some((value) => value > 0 && value <= 1)).toBe(true);
+    expect(renameProgress.at(-1)).toBe(-1);
     const { notifications } = await feedback();
     expect(notifications).toEqual([{ title: "Rename Complete", body: expect.stringMatching(/^Renamed 4 files/) }]);
     expect(existsSync(media("The Matrix (1999).mkv"))).toBe(true);

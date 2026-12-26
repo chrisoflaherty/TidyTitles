@@ -211,9 +211,8 @@ describe("versions", () => {
 
 describe("resolveUpdateCapability", () => {
   const base = { isPackaged: true, env: {}, hasUpdateConfig: true };
-  it("turns updates off in development, in test builds, and with TIDYTITLES_DISABLE_UPDATES=1", () => {
+  it("turns updates off in development and with TIDYTITLES_DISABLE_UPDATES=1", () => {
     expect(resolveUpdateCapability({ ...base, platform: "win32", isPackaged: false })).toEqual({ kind: "off", reason: "development" });
-    expect(resolveUpdateCapability({ ...base, platform: "win32", testBuild: true })).toEqual({ kind: "off", reason: "test" });
     expect(resolveUpdateCapability({ ...base, platform: "win32", env: { TIDYTITLES_DISABLE_UPDATES: "1" } })).toEqual({
       kind: "off",
       reason: "disabled",

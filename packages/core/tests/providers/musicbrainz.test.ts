@@ -1,15 +1,13 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import pkg from "../../package.json" with { type: "json" };
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProviderError, RateLimitError } from "../../src/errors";
-import { APICache } from "../../src/providers/cache";
 import {
   MusicBrainzClient,
   parseRecording,
   parseRelease,
 } from "../../src/providers/musicbrainz";
 import { mockFetch, queryOf } from "./mock-fetch";
+import { testCache } from "./test-cache";
 
 // --- Ported from tests/test_musicbrainz.py -----------------------------------
 
@@ -47,7 +45,6 @@ describe("MusicBrainz response parsing", () => {
       ],
     });
 
-    expect(track.album).toBeDefined();
     expect(track.album?.title).toBe("The Wall");
     expect(track.album?.year).toBe(1979);
   });
@@ -110,10 +107,10 @@ describe("MusicBrainz client constants", () => {
     expect(MusicBrainzClient.PROVIDER_NAME).toBe("musicbrainz");
   });
 
-  it("sets a User-Agent (required by MusicBrainz)", () => {
-    expect(MusicBrainzClient.USER_AGENT).toBeTruthy();
-    expect(MusicBrainzClient.USER_AGENT).toContain("TidyTitles");
-    expect(MusicBrainzClient.USER_AGENT).not.toMatch(/@/);
+  it("identifies the installed version and project contact in the User-Agent", () => {
+    expect(MusicBrainzClient.USER_AGENT).toBe(
+      `TidyTitles/${pkg.version} (https://github.com/chrisoflaherty/TidyTitles)`,
+    );
   });
 });
 
@@ -373,6 +370,10 @@ describe("MusicBrainz HTTP requests", () => {
 });
 
 describe("MusicBrainz rate limiting", () => {
+  const recordingSearch = () => mockFetch([
+    { path: "/ws/2/recording", reply: { json: { recordings: [] } } },
+  ]);
+
   beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-14T12:00:00Z"));
@@ -382,9 +383,7 @@ describe("MusicBrainz rate limiting", () => {
   });
 
   it("waits at least the delay between consecutive requests", async () => {
-    const { fetch, mock } = mockFetch([
-      { path: "/ws/2/recording", reply: { json: { recordings: [] } } },
-    ]);
+    const { fetch, mock } = recordingSearch();
     const client = new MusicBrainzClient({ fetch });
 
     await client.searchRecording("first");
@@ -399,9 +398,7 @@ describe("MusicBrainz rate limiting", () => {
   });
 
   it("does not wait when enough time has passed", async () => {
-    const { fetch, mock } = mockFetch([
-      { path: "/ws/2/recording", reply: { json: { recordings: [] } } },
-    ]);
+    const { fetch, mock } = recordingSearch();
     const client = new MusicBrainzClient({ fetch });
 
     await client.searchRecording("first");
@@ -411,9 +408,7 @@ describe("MusicBrainz rate limiting", () => {
   });
 
   it("only waits the remaining part of the delay", async () => {
-    const { fetch, mock } = mockFetch([
-      { path: "/ws/2/recording", reply: { json: { recordings: [] } } },
-    ]);
+    const { fetch, mock } = recordingSearch();
     const client = new MusicBrainzClient({ fetch, rateLimitDelayMs: 2000 });
 
     await client.searchRecording("first");
@@ -427,9 +422,7 @@ describe("MusicBrainz rate limiting", () => {
   });
 
   it("spaces out concurrent requests", async () => {
-    const { fetch, mock } = mockFetch([
-      { path: "/ws/2/recording", reply: { json: { recordings: [] } } },
-    ]);
+    const { fetch, mock } = recordingSearch();
     const client = new MusicBrainzClient({ fetch });
 
     const all = Promise.all([
@@ -467,19 +460,11 @@ describe("MusicBrainz rate limiting", () => {
 });
 
 describe("MusicBrainz caching", () => {
-  let dir: string;
-  beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "tidytitles-mb-"));
-  });
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
   it("serves repeated searches from the cache", async () => {
     const { fetch, mock } = mockFetch([
       { path: "/ws/2/recording", reply: { json: { recordings: [RECORDING] } } },
     ]);
-    const cache = new APICache({ cacheDir: dir });
+    const cache = testCache();
     const client = new MusicBrainzClient({ fetch, cache, rateLimitDelayMs: 0 });
 
     const first = await client.searchRecording("Comfortably Numb", "Pink Floyd");
@@ -496,7 +481,7 @@ describe("MusicBrainz caching", () => {
 
   it("does not cache error responses", async () => {
     const { fetch, mock } = mockFetch([{ path: /.*/, reply: { status: 500 } }]);
-    const cache = new APICache({ cacheDir: dir });
+    const cache = testCache();
     const client = new MusicBrainzClient({ fetch, cache, rateLimitDelayMs: 0 });
 
     await expect(client.searchRelease("x")).rejects.toBeInstanceOf(ProviderError);

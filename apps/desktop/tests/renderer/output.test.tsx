@@ -38,6 +38,14 @@ describe("destinationView", () => {
     expect(destinationView("/m/a.mkv", "/x/A.mkv", undefined)).toEqual({ text: "/x/A.mkv", elsewhere: true });
   });
 
+  it("handles root directories and trailing separators without blank labels", () => {
+    expect(destinationView("/a.mkv", "/b.mkv", undefined)).toEqual({ text: "b.mkv", elsewhere: false });
+    expect(destinationView("/in/a.mkv", "/b.mkv", "/")).toEqual({ text: "/b.mkv", elsewhere: true });
+    expect(destinationView("/in/a.mkv", "/Movies/b.mkv", "/Movies/")).toEqual({ text: "Movies/b.mkv", elsewhere: true });
+    expect(destinationView("D:\\a.mkv", "D:\\b.mkv", undefined)).toEqual({ text: "b.mkv", elsewhere: false });
+    expect(outputSummary({ movie: "/Movies/", tv: "D:\\TV\\", music: "/" })?.text).toBe("Movies → Movies, TV → TV, Music → /");
+  });
+
   it("summarizes the folders in use", () => {
     expect(outputSummary({ movie: "", tv: " ", music: "" })).toBeNull();
     expect(outputSummary({ movie: "/a/Films", tv: "/b/Shows", music: "" })).toEqual({
@@ -135,6 +143,25 @@ const entries: HistoryEntryView[] = [
 ];
 
 describe("History dialog", () => {
+  it.each([
+    ["copy", "Delete the 2 copies and keep the originals"],
+    ["hardlink", "Delete the 2 hard links and keep the original names"],
+    ["move", "Move 2 files back to their original names"],
+    ["mixed", "Restore renamed files and delete copies or hard links"],
+  ] as const)("confirms the last %s operation using history", async (transfer, action) => {
+    const { api } = createFakeApi(appState({ lastRename: { transfer, files: 2, operations: 1, timestamp: "2026-11-21T09:15:00" } }));
+    render(<App />);
+    await userEvent.click(await screen.findByTestId("undo"));
+    const confirm = screen.getByTestId("confirm-undo");
+    expect(confirm.textContent).toContain(action);
+    expect(confirm.textContent).toContain("1 associated file");
+    if (transfer === "copy") expect(confirm.textContent).toContain("both it and the original are unchanged");
+    expect(api.undo).not.toHaveBeenCalled();
+    await userEvent.click(within(confirm).getByTestId("confirm"));
+    expect(api.undo).toHaveBeenCalledTimes(1);
+    expect(api.undoEntry).not.toHaveBeenCalled();
+  });
+
   it("lists renames with en-US dates and confirms before undoing an older one", async () => {
     const { api } = createFakeApi();
     api.getHistory.mockResolvedValueOnce(entries);
@@ -202,7 +229,7 @@ describe("Undo result", () => {
         }}
       />,
     );
-    expect(screen.getByTestId("undo-kept").textContent).toContain("the original is gone");
+    expect(screen.getByTestId("undo-kept").textContent).toContain("the original is gone, has changed, or could not be verified");
   });
 });
 

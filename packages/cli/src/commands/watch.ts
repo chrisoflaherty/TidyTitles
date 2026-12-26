@@ -12,7 +12,6 @@ import {
   RenameSession,
   WATCH_REVIEW_TEXT,
   WatchService,
-  applySessionOverrides,
   extensionsForMediaType,
   forceTypeForChoice,
   watchSessionSettings,
@@ -78,17 +77,16 @@ export async function watchCommand(
   // Throws ConfigError for an unreadable config.toml (exit 1).
   const initial = await config.load();
 
-  const configured = rawFolders.length === 0;
-  const folders = configured
-    ? initial.watch.folders.map((f) => path.resolve(f))
-    : rawFolders.map(folderArgument);
+  const folders = rawFolders.length
+    ? rawFolders.map(folderArgument)
+    : initial.watch.folders.map((folder) => {
+        if (!path.isAbsolute(folder)) throw new UsageError(`Watch folders must be absolute paths: ${folder}`);
+        return path.resolve(folder);
+      });
   if (folders.length === 0) {
     throw new UsageError(
       `Name a folder to watch, or set folders in the [watch] table of ${config.configFile}.`,
     );
-  }
-  for (const f of folders) {
-    if (!path.isAbsolute(f)) throw new UsageError(`Watch folders must be absolute paths: ${f}`);
   }
 
   const mode: WatchMode = options.auto ? "automatic" : "review";
@@ -112,8 +110,8 @@ export async function watchCommand(
 
   /** Settings are read again for every batch, so an API key fixed meanwhile is used. */
   const createSession = async (): Promise<RenameSession> => {
-    const settings = applySessionOverrides(await config.load(), sessionOptions);
-    return new RenameSession(watchSessionSettings(settings, mode), { ...sessionOptions, requireApiKeys: false });
+    const settings = watchSessionSettings(await config.load(), mode);
+    return new RenameSession(settings, { ...sessionOptions, requireApiKeys: false });
   };
 
   const outputFolders = outputDir ? [outputDir] : [initial.output.movie, initial.output.tv, initial.output.music];
@@ -126,7 +124,8 @@ export async function watchCommand(
   const log = (text: string): void => ui.print(`${c.dim(time())}  ${text}`);
   const report = (event: WatchEvent): void => {
     if (json) {
-      ui.stdout.write(JSON.stringify({ event: event.type, time: new Date().toISOString(), ...withoutType(event) }) + "\n");
+      const { type, ...details } = event;
+      ui.stdout.write(JSON.stringify({ event: type, time: new Date().toISOString(), ...details }) + "\n");
       return;
     }
     switch (event.type) {
@@ -194,6 +193,9 @@ export async function watchCommand(
       case "history_saved":
         log(c.dim(`Saved ${formatCount(event.operations)} rename(s) to the history (undo with '${ctx.programName} undo').`));
         break;
+      case "history_error":
+        log(c.red(`Files were renamed, but the undo history could not be saved: ${event.message}`));
+        break;
       case "cover_art":
         log(c.dim(`Downloaded ${formatCount(event.files.length)} cover art file(s).`));
         break;
@@ -252,9 +254,4 @@ export async function watchCommand(
     ui.stdout.write(JSON.stringify({ event: "summary", time: new Date().toISOString(), ...t }) + "\n");
   }
   return EXIT_OK;
-}
-
-function withoutType(event: WatchEvent): Record<string, unknown> {
-  const { type: _type, ...rest } = event;
-  return rest;
 }

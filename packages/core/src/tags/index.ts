@@ -5,41 +5,37 @@
  * refuses.
  */
 
-import { lstat, open } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import path from "node:path";
 import { parseFlac } from "./flac";
 import { parseMp3 } from "./id3";
 import { parseMp4 } from "./mp4";
 import { parseOgg } from "./ogg";
-import { fileSource, fingerprintFile, rewriteFile, type RewriteHooks } from "./rewrite";
-import type { FileFingerprint } from "../transfer";
-import { TAG_FIELDS, type FieldChanges, type ParsedTags, type TagField } from "./types";
+import { fileSource, fingerprintFile, fingerprintFromStat, rewriteFile, RewriteError, type RewriteHooks } from "./rewrite";
+import { unchangedSince, type FileFingerprint } from "../transfer";
+import { TAG_FIELDS, type FieldChanges, type ParsedTags } from "./types";
 
 export * from "./types";
-export { RewriteError, setMtimeNs, type RewriteFailure, type RewriteHooks } from "./rewrite";
+export { RewriteError, fingerprintFromStat, type RewriteFailure, type RewriteHooks } from "./rewrite";
+
+const parsers = new Map([
+  [".mp3", parseMp3],
+  [".flac", parseFlac],
+  [".m4a", parseMp4],
+  [".ogg", parseOgg],
+  [".oga", parseOgg],
+  [".opus", parseOgg],
+]);
 
 /** File extensions whose tags can be written. */
-export const TAG_WRITE_EXTENSIONS: ReadonlySet<string> = new Set([".mp3", ".flac", ".m4a", ".ogg", ".oga", ".opus"]);
-
-export function canWriteTags(filePath: string): boolean {
-  return TAG_WRITE_EXTENSIONS.has(path.extname(filePath).toLowerCase());
-}
+export const TAG_WRITE_EXTENSIONS: ReadonlySet<string> = new Set(parsers.keys());
 
 function parserFor(filePath: string) {
-  switch (path.extname(filePath).toLowerCase()) {
-    case ".mp3":
-      return parseMp3;
-    case ".flac":
-      return parseFlac;
-    case ".m4a":
-      return parseMp4;
-    case ".ogg":
-    case ".oga":
-    case ".opus":
-      return parseOgg;
-    default:
-      return undefined;
-  }
+  return parsers.get(path.extname(filePath).toLowerCase());
+}
+
+export function canWriteTags(filePath: string): boolean {
+  return parserFor(filePath) !== undefined;
 }
 
 /**
@@ -77,11 +73,11 @@ export interface ApplyTagChangesResult {
 export async function applyTagChanges(
   filePath: string,
   changes: (current: ParsedTags) => FieldChanges,
-  options: { targetRegionSize?: number; hooks?: RewriteHooks } = {},
+  options: { expected?: FileFingerprint; targetRegionSize?: number; restoreMtimeNs?: string; hooks?: RewriteHooks } = {},
 ): Promise<ApplyTagChangesResult> {
   const parse = parserFor(filePath);
   if (!parse) throw new Error(`Tags of ${path.extname(filePath)} files cannot be written`);
-  const before = await fingerprintFile(filePath);
+  const before = options.expected ?? (await fingerprintFile(filePath));
   const handle = await open(filePath, "r");
   let closed = false;
   const close = async () => {
@@ -90,14 +86,16 @@ export async function applyTagChanges(
       await handle.close();
     }
   };
-  let current: ParsedTags;
   try {
-    const { size } = await handle.stat();
-    const source = fileSource(handle, size);
-    current = await parse(source);
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.nlink > 1n || !unchangedSince(fingerprintFromStat(opened), before)) {
+      throw new RewriteError("changed_during_write", "The file changed before its tags could be written");
+    }
+    const source = fileSource(handle, Number(opened.size));
+    const current = await parse(source);
     const wanted = changes(current);
     const plan = current.plan(wanted, options.targetRegionSize !== undefined ? { targetRegionSize: options.targetRegionSize } : {});
-    await rewriteFile(
+    const fingerprint = await rewriteFile(
       filePath,
       source,
       before,
@@ -108,15 +106,12 @@ export async function applyTagChanges(
       },
       options.hooks,
       close,
+      options.restoreMtimeNs,
     );
+    return { before: current, fingerprint };
   } finally {
     await close();
   }
-  const s = await lstat(filePath, { bigint: true });
-  return {
-    before: current,
-    fingerprint: { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) },
-  };
 }
 
 function sameEntries(a: readonly Buffer[], b: readonly Buffer[]): boolean {
@@ -126,7 +121,7 @@ function sameEntries(a: readonly Buffer[], b: readonly Buffer[]): boolean {
 /** The rewritten file must hold the changes, and every other field exactly as before. */
 function checkResult(before: ParsedTags, after: ParsedTags, changes: FieldChanges): void {
   if (after.format !== before.format) throw new Error("the format changed");
-  for (const field of TAG_FIELDS as TagField[]) {
+  for (const field of TAG_FIELDS) {
     const change = changes[field];
     if (!change) {
       if (!sameEntries(before.raw[field], after.raw[field])) throw new Error(`${field} changed unexpectedly`);

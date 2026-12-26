@@ -142,8 +142,6 @@ export interface CapabilityInputs {
   env: Record<string, string | undefined>;
   /** `resources/app-update.yml` exists (written by electron-builder for installable targets). */
   hasUpdateConfig: boolean;
-  /** Test builds: updates are off. */
-  testBuild?: boolean;
   /** macOS: the bundle's code signature. */
   macSignature?: MacSignature;
   /** macOS: whether the bundle is somewhere it can be replaced. */
@@ -159,7 +157,6 @@ export type MacSignature = "developerId" | "adhoc" | "unsigned" | "unknown";
  */
 export function resolveUpdateCapability(i: CapabilityInputs): UpdateCapability {
   if (i.env.TIDYTITLES_DISABLE_UPDATES === "1") return { kind: "off", reason: "disabled" };
-  if (i.testBuild) return { kind: "off", reason: "test" };
   if (!i.isPackaged) return { kind: "off", reason: "development" };
   if (i.platform === "darwin") {
     if (i.macSignature !== "developerId") return { kind: "manual", reason: "unsigned" };

@@ -77,7 +77,6 @@ describe("main window", () => {
     api.getWatchState.mockResolvedValue({ ...watching, waiting: 0 });
     render(<App />);
     await screen.findByTestId("watch-indicator");
-    // A dialog is open: the files wait.
     act(() => emit(EVENTS.state, appState({ busy: "fetching" })));
     act(() => emit(EVENTS.watchState, { ...watching, waiting: 2 }));
     expect(api.takeWatchArrivals).not.toHaveBeenCalled();
@@ -85,12 +84,37 @@ describe("main window", () => {
     await waitFor(() => expect(api.takeWatchArrivals).toHaveBeenCalledWith(true));
   });
 
+  it("drains files on resume even when the waiting count does not change", async () => {
+    const { api, emit } = createFakeApi();
+    api.getWatchState.mockResolvedValue({ ...watching, paused: true, waiting: 1 });
+    render(<App />);
+    await screen.findByTestId("watch-indicator");
+    expect(api.takeWatchArrivals).not.toHaveBeenCalled();
+    act(() => emit(EVENTS.watchState, { ...watching, paused: false, waiting: 1 }));
+    expect(api.takeWatchArrivals).toHaveBeenCalledExactlyOnceWith(true);
+  });
+
+  it("only announces truncation when the filter matches more than 500 entries", async () => {
+    const { api } = createFakeApi();
+    api.getWatchState.mockResolvedValue({ ...watching, activityCount: 501 });
+    api.getWatchActivity.mockResolvedValue([
+      ...Array.from({ length: 500 }, (_, id) => ({ id, time: 0, kind: "info" as const, path: "", text: "Watching" })),
+      { id: 501, time: 0, kind: "review", path: "/in/a.mkv", destination: "/out/A.mkv", text: "Waiting for review" },
+    ]);
+    render(<App />);
+    await userEvent.click(await screen.findByTestId("watch-activity-open"));
+    expect(await screen.findByText("Showing the latest 500.")).toBeTruthy();
+    await userEvent.click(screen.getByTestId("watch-filter-review"));
+    expect(screen.getByTestId("watch-log").textContent).toContain("→ A.mkv");
+    expect(screen.queryByText(/Showing the latest/)).toBeNull();
+  });
+
   it("opens the activity log, with processing the existing files", async () => {
     const { api } = createFakeApi(appState());
     api.getWatchState.mockResolvedValue({ ...watching, activityCount: 2 });
     api.getWatchActivity.mockResolvedValue([
-      { id: 2, time: Date.UTC(2026, 10, 21, 20, 5), kind: "renamed", path: "/Users/me/Downloads/Inception.2010.mkv", destination: "/Users/me/Downloads/Inception (2010).mkv", text: "Renamed to Inception (2010).mkv" },
-      { id: 1, time: Date.UTC(2026, 10, 21, 20, 4), kind: "review", reason: "several_matches", path: "/Users/me/Downloads/The.Matrix.mkv", text: "Waiting for review: several matches found; choose one" },
+      { id: 2, time: new Date(2026, 10, 21, 20, 5).getTime(), kind: "renamed", path: "/Users/me/Downloads/Inception.2010.mkv", destination: "/Users/me/Downloads/Inception (2010).mkv", text: "Renamed to Inception (2010).mkv" },
+      { id: 1, time: new Date(2026, 10, 21, 20, 4).getTime(), kind: "review", reason: "several_matches", path: "/Users/me/Downloads/The.Matrix.mkv", text: "Waiting for review: several matches found; choose one" },
     ]);
     api.processExistingWatchFiles.mockResolvedValue(2);
     render(<App />);
@@ -99,7 +123,8 @@ describe("main window", () => {
     const log = await within(dialog).findByTestId("watch-log");
     expect(within(log).getAllByRole("listitem")).toHaveLength(2);
     expect(log.textContent).toContain("Inception.2010.mkv");
-    expect(log.textContent).toMatch(/Nov 21, \d{1,2}:05:00 (AM|PM)/);
+    expect(log.textContent).toContain("Nov 21, 8:05:00 PM");
+    expect(log.textContent).toContain("/Users/me/Downloads/Inception (2010).mkv");
     await userEvent.click(within(dialog).getByTestId("watch-filter-review"));
     expect(within(log).getAllByRole("listitem")).toHaveLength(1);
     await userEvent.click(within(dialog).getByTestId("watch-process-existing"));

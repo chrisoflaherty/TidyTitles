@@ -1,15 +1,11 @@
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { BB_FILE, MATRIX_FILE, createSandbox, runIn, touch, type Sandbox } from "./helpers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { BB_FILE, MATRIX_FILE, createTestSandbox, runIn, touch, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
 
 beforeEach(async () => {
-  sb = await createSandbox();
-});
-
-afterEach(async () => {
-  await sb.cleanup();
+  sb = await createTestSandbox();
 });
 
 describe("preview", () => {

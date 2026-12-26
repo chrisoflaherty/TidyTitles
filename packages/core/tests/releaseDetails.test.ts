@@ -49,6 +49,16 @@ const CASES: Array<[string, Details]> = [
 
 describe("release details", () => {
   const parser = new GuessItParser();
+  it("recognizes DD+ channel tags without swallowing a real release group", () => {
+    const info = parser.parse("Film.2020.1080p.WEB-DL.DD+5.1.mkv");
+    expect(info).toMatchObject({ audioCodec: "Dolby Digital Plus", audioChannels: "5.1" });
+    expect(info.group).toBeUndefined();
+    expect(parser.parse("Film.2020.1080p.WEB-DL.DD+5.1-GRP.mkv").group).toBe("GRP");
+    const unsupported = parser.parse("Film.2020.1080p.WEB-DL.DD+6.1.mkv");
+    expect(unsupported.audioCodec).toBeUndefined();
+    expect(unsupported.audioChannels).toBeUndefined();
+  });
+
   it.each(CASES)("%s", (name, expected) => {
     const info = parser.parse(name);
     const details: Details = {};

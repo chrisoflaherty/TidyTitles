@@ -21,7 +21,6 @@ import { RunMemo } from "./memo";
 import {
   buildUrl,
   DEFAULT_TIMEOUT_MS,
-  isoDateYear,
   isRecord,
   optionalArray,
   optionalNumber,
@@ -98,7 +97,6 @@ export class TMDBClient implements MovieProvider, TVProvider {
     this.usesBearerToken = options.apiKey.length > 50;
   }
 
-  /** Make an API request with caching and error handling. */
   private async request(
     endpoint: string,
     params: QueryParams = {},
@@ -112,7 +110,6 @@ export class TMDBClient implements MovieProvider, TVProvider {
       return requireObject(cached, LABEL, "cached response");
     }
 
-    // Identical requests in flight at the same time share one network call.
     return this.inflight.run(requestKey(endpoint, query), () => this.fetchJson(endpoint, query));
   }
 
@@ -187,7 +184,7 @@ export class TMDBClient implements MovieProvider, TVProvider {
         id: requireNumber(item, "id", LABEL),
         title: name,
         originalTitle: optionalString(item.original_name) ?? name,
-        year: firstAirYear(item.first_air_date),
+        year: yearPrefix(item.first_air_date) ?? 0,
         genres: [],
         posterPath: optionalString(item.poster_path),
         provider: TMDBClient.PROVIDER_NAME,
@@ -213,7 +210,7 @@ export class TMDBClient implements MovieProvider, TVProvider {
       id: requireNumber(data, "id", LABEL),
       title: name,
       originalTitle: optionalString(data.original_name) ?? name,
-      year: firstAirYear(data.first_air_date),
+      year: yearPrefix(data.first_air_date) ?? 0,
       network,
       status: optionalString(data.status),
       genres: parseGenres(data.genres),
@@ -370,13 +367,7 @@ export class TMDBClient implements MovieProvider, TVProvider {
    */
   private episodeGroup(showId: number, type: number): Promise<GroupEntry[] | undefined> {
     return this.memo.run(`group:${showId}:${type}`, async () => {
-      let list: JsonObject;
-      try {
-        list = await this.request(`/tv/${showId}/episode_groups`);
-      } catch (error) {
-        if (isFatal(error) || !(error instanceof ProviderError)) throw error;
-        return undefined;
-      }
+      const list = await this.request(`/tv/${showId}/episode_groups`);
       const candidates = optionalArray(list.results, LABEL, "results")
         .filter(isRecord)
         .filter((g) => g.type === type && typeof g.id === "string");
@@ -445,27 +436,19 @@ export class TMDBClient implements MovieProvider, TVProvider {
     return name || english || `Episode ${number}`;
   }
 
-  /** A season in a language, once per run; `undefined` when the request fails. */
   private seasonData(showId: number, season: number, language: string): Promise<JsonObject | undefined> {
-    return this.memo.run(`season:${showId}:${season}:${language}`, async () => {
-      try {
-        return await this.request(`/tv/${showId}/season/${season}`, {}, language);
-      } catch (error) {
-        if (error instanceof ProviderError) return undefined;
-        throw error;
-      }
-    });
+    return this.details(`/tv/${showId}/season/${season}`, language);
   }
 
-  /** Show details in a language, once per run; `undefined` when the request fails. */
   private showDetails(showId: number, language: string): Promise<JsonObject | undefined> {
-    return this.memo.run(`show:${showId}:${language}`, async () => {
-      try {
-        return await this.request(`/tv/${showId}`, {}, language);
-      } catch (error) {
-        if (error instanceof ProviderError) return undefined;
-        throw error;
-      }
+    return this.details(`/tv/${showId}`, language);
+  }
+
+  /** Allow the memo to evict failures before converting them to a missing detail. */
+  private details(endpoint: string, language: string): Promise<JsonObject | undefined> {
+    return this.memo.run(`${endpoint}:${language}`, () => this.request(endpoint, {}, language)).catch((error) => {
+      if (error instanceof ProviderError) return undefined;
+      throw error;
     });
   }
 
@@ -545,16 +528,11 @@ function withName(item: JsonObject, key: string, originalKey: string): JsonObjec
   return original ? { ...item, [key]: original } : item;
 }
 
-/** Errors that must reach the caller even where a failed lookup reads as "not found". */
-function isFatal(error: unknown): boolean {
-  return error instanceof AuthenticationError || error instanceof RateLimitError;
-}
-
 /** Words TMDB uses for generated episode names ("Episode 5", "Folge 5", "Épisode 5"). */
 const PLACEHOLDER_WORDS = new Set([
-  "episode", "episodio", "episódio", "épisode", "episodi", "episodio n.", "folge", "aflevering",
+  "episode", "episodio", "episódio", "épisode", "episodi", "episodio n", "folge", "aflevering",
   "afsnit", "avsnitt", "episod", "jakso", "odcinek", "epizód", "epizoda", "epizod", "bölüm",
-  "серия", "эпизод", "епізод", "серія", "επεισόδιο", "פרק", "حلقة", "ตอนที่", "tập", "episode no.",
+  "серия", "эпизод", "епізод", "серія", "επεισόδιο", "פרק", "حلقة", "ตอนที่", "tập", "episode no",
   "에피소드", "エピソード", "第", "集", "第集",
 ]);
 
@@ -574,7 +552,7 @@ function parseMovie(item: JsonObject, withGenres: boolean): Movie {
     id: requireNumber(item, "id", LABEL),
     title,
     originalTitle: optionalString(item.original_title) ?? title,
-    year: releaseDate ? isoDateYear(releaseDate) : 0,
+    year: yearPrefix(releaseDate) ?? 0,
     releaseDate,
     overview: optionalString(item.overview),
     genres: withGenres ? parseGenres(item.genres) : [],
@@ -587,10 +565,4 @@ function parseGenres(value: unknown): string[] {
   return optionalArray(value, LABEL, "genres").map((g) =>
     requireString(requireObject(g, LABEL, "genre"), "name", LABEL),
   );
-}
-
-/** Year from the first four characters of `first_air_date`, or 0. */
-function firstAirYear(value: unknown): number {
-  if (!value) return 0;
-  return yearPrefix(value) ?? 0;
 }

@@ -1,14 +1,11 @@
 /** Test harness: run the CLI in-process against temp directories with fake providers. */
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  createAlbum,
-  createArtist,
   createEpisode,
   createMovie,
-  createTrack,
   createTVShow,
   type Album,
   type Episode,
@@ -19,6 +16,7 @@ import {
   type TVProvider,
   type TVShow,
 } from "@tidytitles/core";
+import { onTestFinished, type TestContext } from "vitest";
 import { runCli, type CliDeps } from "../src/program";
 import type { Prompter, SelectChoice } from "../src/prompts";
 
@@ -46,16 +44,6 @@ export const breakingBad: TVShow = createTVShow({
   year: 2008,
 });
 export const pilot: Episode = createEpisode({ show: breakingBad, season: 1, episode: 1, title: "Pilot" });
-
-const queen = createArtist({ id: "q-1", name: "Queen" });
-const opera: Album = createAlbum({ id: "r-1", title: "A Night at the Opera", artist: queen, year: 1975 });
-export const bohemian: Track = createTrack({
-  id: "rec-1",
-  title: "Bohemian Rhapsody",
-  artist: queen,
-  album: opera,
-  trackNumber: 11,
-});
 
 type Result<T> = T | Error | (() => T | Promise<T>);
 
@@ -96,10 +84,8 @@ export class FakeTVProvider implements TVProvider {
 }
 
 export class FakeMusicProvider implements MusicProvider {
-  calls: string[] = [];
   constructor(private recordings: Record<string, Result<Track[]>> = {}) {}
   async searchRecording(title: string): Promise<Track[]> {
-    this.calls.push(title);
     return resolveResult(this.recordings[title] ?? []);
   }
   async searchRelease(): Promise<Album[]> {
@@ -219,6 +205,24 @@ export async function createSandbox(): Promise<Sandbox> {
     media,
     cleanup: () => rm(root, { recursive: true, force: true }),
   };
+}
+
+export async function createTestSandbox(): Promise<Sandbox> {
+  const sandbox = await createSandbox();
+  onTestFinished(sandbox.cleanup);
+  return sandbox;
+}
+
+export async function requireHardLinks(source: string, skip: TestContext["skip"]): Promise<void> {
+  const probe = `${source}.probe`;
+  try {
+    await link(source, probe);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EPERM" || code === "ENOTSUP" || code === "EOPNOTSUPP") skip(`Hard links unavailable: ${code}`);
+    throw error;
+  }
+  await unlink(probe);
 }
 
 /** Create a file (and its directory) under `dir`. */

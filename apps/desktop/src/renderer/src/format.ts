@@ -81,6 +81,7 @@ export function baseName(p: string): string {
 /** The directory part of a path, for either separator. */
 export function dirName(p: string): string {
   const i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+  if (i === 0 || (i === 2 && p[1] === ":")) return p.slice(0, i + 1);
   return i > 0 ? p.slice(0, i) : p;
 }
 

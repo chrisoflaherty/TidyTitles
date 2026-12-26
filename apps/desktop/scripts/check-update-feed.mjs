@@ -33,9 +33,6 @@ const { values } = parseArgs({
 });
 
 const problems = [];
-const log = (...args) => {
-  if (!values.list) console.log(...args);
-};
 
 const platform = values.platform;
 if (!["mac", "win", "linux"].includes(platform ?? "")) {
@@ -58,7 +55,25 @@ if (!["latest", "beta", "alpha"].includes(channel)) {
 }
 const suffix = { mac: "-mac", win: "", linux: "-linux" }[platform];
 const feedName = `${channel}${suffix}.yml`;
-const archs = (values.arch ?? (platform === "mac" ? "arm64,x64" : "x64")).split(",").filter(Boolean);
+const supported = platform === "mac" ? ["arm64", "x64"] : ["x64"];
+const archs = values.arch?.split(",") ?? supported;
+if (archs.some((arch) => !supported.includes(arch)) || new Set(archs).size !== archs.length) {
+  console.error(`check-update-feed: --arch must name distinct architectures from ${supported.join(",")}`);
+  process.exit(2);
+}
+
+// Match electron-builder.yml exactly. A version substring would accept beta.10 for beta.1.
+const expected = new Map();
+if (platform === "mac") {
+  for (const arch of archs) {
+    expected.set(`TidyTitles-${version}-macos-${arch}.zip`, `${arch} zip (what the Mac updater downloads)`);
+    expected.set(`TidyTitles-${version}-macos-${arch}.dmg`, `${arch} DMG`);
+  }
+} else if (platform === "win") {
+  expected.set(`TidyTitles-${version}-windows-setup.exe`, "Windows installer");
+} else {
+  expected.set(`TidyTitles-${version}-x86_64.AppImage`, "AppImage");
+}
 
 function sha512(file) {
   return new Promise((resolve, reject) => {
@@ -74,7 +89,7 @@ if (!existsSync(dir)) {
   console.error(`check-update-feed: ${dir} does not exist`);
   process.exit(1);
 }
-const present = new Set(readdirSync(dir).filter((name) => statSync(path.join(dir, name)).isFile()));
+const present = new Set(readdirSync(dir, { withFileTypes: true }).filter((file) => file.isFile()).map((file) => file.name));
 const upload = new Set();
 
 // Only the update-info file this version needs: a stray one (a stable file in
@@ -95,13 +110,12 @@ if (!present.has(feedName)) {
   if (files.length === 0) problems.push(`${feedName} lists no files`);
   const seen = new Set();
   for (const entry of files) {
-    const url = String(entry?.url ?? "");
-    if (!url || url.includes("/") || url.includes("\\") || seen.has(url)) {
-      problems.push(`${feedName}: bad or repeated url "${url}"`);
+    const url = entry?.url;
+    if (!expected.has(url) || seen.has(url)) {
+      problems.push(`${feedName}: unexpected or repeated url "${url}" for ${platform} ${version}`);
       continue;
     }
     seen.add(url);
-    if (!url.includes(version)) problems.push(`${feedName}: ${url} does not carry the version ${version}`);
     if (!present.has(url)) {
       problems.push(`${feedName} lists ${url}, which is not in ${dir}`);
       continue;
@@ -112,42 +126,20 @@ if (!present.has(feedName)) {
     const digest = await sha512(full);
     if (entry.sha512 !== digest) problems.push(`${url}: sha512 does not match ${feedName}`);
     upload.add(url);
-    if (present.has(`${url}.blockmap`)) upload.add(`${url}.blockmap`);
+    // The Linux block map is embedded in the AppImage.
+    if (platform !== "linux") {
+      const blockmap = `${url}.blockmap`;
+      if (!present.has(blockmap)) problems.push(`missing ${blockmap} (differential download)`);
+      else upload.add(blockmap);
+    }
   }
   // Older electron-updater fields: they must describe the first file.
   if (files[0] && (info.path !== files[0].url || info.sha512 !== files[0].sha512)) {
     problems.push(`${feedName}: path/sha512 do not describe ${files[0].url}`);
   }
 
-  const urls = [...seen];
-  const need = (pattern, what) => {
-    if (!urls.some((u) => pattern.test(u))) problems.push(`${feedName} has no ${what}`);
-  };
-  if (platform === "mac") {
-    for (const arch of archs) {
-      // MacUpdater.filterFilesForArch picks by "arm64" in the name; x64 files must not contain it.
-      need(new RegExp(`-macos-${arch}\\.zip$`), `${arch} zip (what the Mac updater downloads)`);
-      need(new RegExp(`-macos-${arch}\\.dmg$`), `${arch} DMG`);
-      for (const ext of ["zip", "dmg"]) {
-        const name = `TidyTitles-${version}-macos-${arch}.${ext}`;
-        if (!present.has(`${name}.blockmap`)) problems.push(`missing ${name}.blockmap (differential download)`);
-      }
-    }
-  } else if (platform === "win") {
-    need(/-windows-setup\.exe$/, "Windows installer");
-    const exe = urls.find((u) => u.endsWith(".exe"));
-    if (exe && !present.has(`${exe}.blockmap`)) problems.push(`missing ${exe}.blockmap (differential download)`);
-  } else {
-    need(/\.AppImage$/, "AppImage");
-  }
-}
-
-// Every installer in the folder is uploaded too (a DMG is listed in the feed,
-// but upload it even if it were not).
-for (const name of present) {
-  if (/\.(dmg|zip|exe|AppImage)$/.test(name) && name.includes(version)) {
-    upload.add(name);
-    if (present.has(`${name}.blockmap`)) upload.add(`${name}.blockmap`);
+  for (const [name, description] of expected) {
+    if (!seen.has(name)) problems.push(`${feedName} has no ${description} (${name})`);
   }
 }
 
@@ -156,9 +148,7 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
-if (values.list) {
-  for (const name of [...upload].sort()) console.log(name);
-} else {
-  log(`check-update-feed: ${feedName} for ${version} matches ${upload.size - 1} files in ${dir}:`);
-  for (const name of [...upload].sort()) log(`  ${name}`);
+if (!values.list) {
+  console.log(`check-update-feed: ${feedName} for ${version} matches ${upload.size - 1} files in ${dir}:`);
 }
+for (const name of [...upload].sort()) console.log(values.list ? name : `  ${name}`);

@@ -8,8 +8,8 @@ import {
   type TemplateSet,
   type UpdateState,
 } from "../../../shared/ipc";
-import { getApi } from "../api";
 import { updateSummary } from "../updates";
+import { Check } from "./Check";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
 import { MetadataSettings } from "./MetadataSettings";
@@ -106,38 +106,12 @@ function SecretField({
         </button>
       </div>
       {link && (
-        <button type="button" className="link-button form-hint" onClick={() => void getApi().openExternal(link.href)}>
+        <button type="button" className="link-button form-hint" onClick={() => void window.tidytitles.openExternal(link.href)}>
           {link.text}
           <Icon name="external" size={12} />
         </button>
       )}
     </div>
-  );
-}
-
-function Check({
-  label,
-  checked,
-  onChange,
-  disabled,
-  hint,
-  testId,
-}: {
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  disabled?: boolean;
-  hint?: string;
-  testId?: string;
-}) {
-  return (
-    <label className={`check check-block${disabled ? " is-disabled" : ""}`}>
-      <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} data-testid={testId} />
-      <span>
-        {label}
-        {hint && <span className="form-hint block">{hint}</span>}
-      </span>
-    </label>
   );
 }
 
@@ -203,7 +177,7 @@ export function SettingsDialog({
   /** Update state; the "Check for updates automatically" setting is saved with the rest. */
   updates?: UpdateState | null;
 }) {
-  const api = getApi();
+  const api = window.tidytitles;
   // Stored in userData by main, not in config.toml.
   const [autoCheck, setAutoCheck] = useState<boolean>(updates?.autoCheck ?? true);
   const [payload, setPayload] = useState<SettingsPayload | null>(null);

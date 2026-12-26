@@ -85,7 +85,7 @@ const HDR_FORMATS: Record<string, string> = {
 };
 
 /** "5.1", or a codec glued to its channels: "DDP5.1", "AAC2.0", "TrueHD7.1". */
-const CHANNELS = /^(ddp|dd|aac|dts|e?ac3|truehd|flac|opus|l?pcm)?([2-9]\.[01])$/i;
+const CHANNELS = /^(ddp|dd\+?|aac|dts|e?ac3|truehd|flac|opus|l?pcm)?([2-9]\.[01])$/i;
 /** The channel layouts guessit knows; it reads "6.1" or "2.1" as something else. */
 const KNOWN_CHANNELS = new Set(["2.0", "5.1", "7.1"]);
 
@@ -117,13 +117,6 @@ export function releaseDetails(tokens: readonly ReleaseToken[], filename = ""): 
     const next = tokens[i + 1]?.text.toLowerCase();
     const prev = tokens[i - 1]?.text.toLowerCase();
 
-    // "DD+5.1" splits into "DD+5" and "1", which the parser leaves as words.
-    const plus = /^dd\+([2-9])$/i.exec(token.text);
-    if (plus && i > 0 && next !== undefined && /^[01]$/.test(next)) {
-      add(audio, "Dolby Digital Plus");
-      channels ??= `${plus[1]}.${next}`;
-      return;
-    }
     if (!token.tag) return;
 
     if (DIRECTORS.has(lower) && next === "cut") {
@@ -141,8 +134,9 @@ export function releaseDetails(tokens: readonly ReleaseToken[], filename = ""): 
 
     const glued = CHANNELS.exec(token.text);
     if (glued) {
+      if (!KNOWN_CHANNELS.has(glued[2]!)) return;
       if (glued[1]) add(audio, AUDIO_CODECS[glued[1].toLowerCase()]);
-      if (KNOWN_CHANNELS.has(glued[2]!)) channels ??= glued[2];
+      channels ??= glued[2];
       return;
     }
     if (Object.hasOwn(AUDIO_CODECS, lower)) {

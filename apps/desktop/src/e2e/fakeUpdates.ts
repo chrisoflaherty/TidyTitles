@@ -24,7 +24,7 @@ interface Pending<T> {
 
 export class ScriptedUpdateEngine implements UpdateEngine {
   private pendingCheck: Pending<{ version: string; available: boolean }> | null = null;
-  private pendingDownload: (Pending<void> & { onProgress: (percent: number) => void }) | null = null;
+  private pendingDownload: { resolve: () => void; onProgress: (percent: number) => void } | null = null;
   private installErrorListeners: ((error: unknown) => void)[] = [];
   installRequested = 0;
 
@@ -35,8 +35,8 @@ export class ScriptedUpdateEngine implements UpdateEngine {
   }
 
   download(onProgress: (percent: number) => void) {
-    return new Promise<void>((resolve, reject) => {
-      this.pendingDownload = { resolve, reject, onProgress };
+    return new Promise<void>((resolve) => {
+      this.pendingDownload = { resolve, onProgress };
     });
   }
 
@@ -74,11 +74,6 @@ export class ScriptedUpdateEngine implements UpdateEngine {
 
   finishDownload() {
     this.pendingDownload?.resolve();
-    this.pendingDownload = null;
-  }
-
-  failDownload() {
-    this.pendingDownload?.reject(new FakeEngineError("offline"));
     this.pendingDownload = null;
   }
 

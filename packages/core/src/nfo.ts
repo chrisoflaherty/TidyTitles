@@ -21,11 +21,10 @@
  * associated file). See `writeNfoFile`.
  */
 
-import { existsSync } from "node:fs";
-import { link, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { open, readdir, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import type { Episode, EpisodePart, Movie, TVShow } from "./models";
-import { fingerprintOf, temporaryNameFor, type FileFingerprint } from "./transfer";
+import { fingerprintOf, publishExclusive, temporaryNameFor, unchangedSince, type FileFingerprint } from "./transfer";
 import { VIDEO_EXTENSIONS } from "./scan";
 
 /** The kinds of NFO file. */
@@ -107,17 +106,7 @@ function episodeBlock(show: TVShow, season: number, part: EpisodePart): string {
 
 /** The NFO of an episode file; one `<episodedetails>` per episode it holds. */
 export function episodeNfo(episode: Episode): string {
-  const parts: EpisodePart[] =
-    episode.parts && episode.parts.length > 0
-      ? episode.parts
-      : [
-          {
-            episode: episode.episode,
-            title: episode.title,
-            ...(episode.airDate ? { airDate: episode.airDate } : {}),
-            ...(episode.overview ? { overview: episode.overview } : {}),
-          },
-        ];
+  const parts = episode.parts?.length ? episode.parts : [episode];
   return document(...parts.map((p) => episodeBlock(episode.show, episode.season, p)));
 }
 
@@ -147,13 +136,14 @@ export function nfoPathFor(videoPath: string): string {
 
 const SEASON_FOLDER = /^(?:(?:season|series|staffel|saison|temporada|stagione|seizoen)[\s._-]*\d{1,4}|s\d{1,4}|specials?)$/i;
 
-/** Lowercase letters and digits only, accents removed, for comparing names. */
+/** Compare complete words, ignoring accents and punctuation. */
 function nameKey(value: string): string {
   return value
     .normalize("NFKD")
     .replace(/\p{M}/gu, "")
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]/gu, "");
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
 }
 
 /**
@@ -168,18 +158,13 @@ export function showFolderFor(videoPath: string, showTitle: string): string | un
   if (SEASON_FOLDER.test(path.basename(folder))) folder = path.dirname(folder);
   if (path.dirname(folder) === folder) return undefined;
   const title = nameKey(showTitle);
-  if (title === "" || !nameKey(path.basename(folder)).includes(title)) return undefined;
+  if (title === "" || !` ${nameKey(path.basename(folder))} `.includes(` ${title} `)) return undefined;
   return folder;
 }
 
 /** True when `folder` (or a folder below it, two levels deep) holds a video file. */
 export async function folderHasVideos(folder: string, depth = 2): Promise<boolean> {
-  let entries;
-  try {
-    entries = await readdir(folder, { withFileTypes: true });
-  } catch {
-    return false;
-  }
+  const entries = await readdir(folder, { withFileTypes: true });
   for (const e of entries) {
     if (e.isFile() && VIDEO_EXTENSIONS.has(path.extname(e.name).toLowerCase())) return true;
   }
@@ -196,31 +181,35 @@ export async function folderHasVideos(folder: string, depth = 2): Promise<boolea
 // ---------------------------------------------------------------------------
 
 /**
- * Write `content` as a new file at `target`, never leaving a partial file
- * under that name: a temporary file first, then a hard link to the final
- * name, which fails if the name was taken meanwhile. With `replace`, an
- * existing file is replaced in one step instead. Returns the new file's
- * fingerprint.
+ * Stage the NFO, then claim the final name exclusively. With `replace`,
+ * an existing file is replaced in one step if its fingerprint still matches.
  */
 export async function writeNfoFile(target: string, content: string, replace: boolean): Promise<FileFingerprint | undefined> {
+  const original = replace ? fingerprintOf(target) : undefined;
   const temp = temporaryNameFor(target);
+  const handle = await open(temp, "wx");
+  let owned: FileFingerprint | undefined;
   try {
-    await writeFile(temp, content, { encoding: "utf8", flag: "wx" });
-    if (replace) {
-      await rename(temp, target);
-    } else {
-      try {
-        await link(temp, target);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "EEXIST") throw error;
-        // No hard links on this volume: check, then rename.
-        if (existsSync(target)) throw Object.assign(new Error(`${target} already exists`), { code: "EEXIST" });
-        await rename(temp, target);
-      }
+    try {
+      await handle.writeFile(content, "utf8");
+    } finally {
+      const s = await handle.stat({ bigint: true }).finally(() => handle.close());
+      owned = { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
     }
+    const current = fingerprintOf(temp);
+    if (!current || !unchangedSince(current, owned)) throw new Error("The temporary NFO file changed during writing");
+    if (original) {
+      const existing = fingerprintOf(target);
+      if (!existing || !unchangedSince(existing, original)) throw new Error("The NFO file changed during writing");
+      await rename(temp, target);
+      owned = undefined;
+      return current;
+    }
+    return await publishExclusive(temp, target, current);
   } finally {
-    await unlink(temp).catch(() => undefined);
+    if (owned) {
+      const current = fingerprintOf(temp);
+      if (current && unchangedSince(current, owned)) await unlink(temp).catch(() => undefined);
+    }
   }
-  return fingerprintOf(target);
 }

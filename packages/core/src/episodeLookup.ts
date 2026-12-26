@@ -44,22 +44,19 @@ export async function lookupEpisode(
   provider: TVProvider,
   showId: number,
   target: EpisodeTarget,
+  signal?: AbortSignal,
 ): Promise<Episode | undefined> {
-  let found: Array<Episode | undefined>;
-  switch (target.kind) {
-    case "numbered":
-      found = await Promise.all(
-        target.episodes.map((n) => provider.getEpisode(showId, target.season, n)),
-      );
-      break;
-    case "date":
-      return provider.getEpisodeByAirDate ? provider.getEpisodeByAirDate(showId, target.airDate) : undefined;
-    case "absolute": {
-      const byAbsolute = provider.getEpisodeByAbsoluteNumber?.bind(provider);
-      if (!byAbsolute) return undefined;
-      found = await Promise.all(target.episodes.map((n) => byAbsolute(showId, n)));
-      break;
-    }
+  signal?.throwIfAborted();
+  if (target.kind === "date") return provider.getEpisodeByAirDate?.(showId, target.airDate);
+
+  // The caller reserves one concurrency slot for the file, including all its parts.
+  const found: Array<Episode | undefined> = [];
+  for (const number of target.episodes) {
+    const episode = target.kind === "numbered"
+      ? await provider.getEpisode(showId, target.season, number)
+      : await provider.getEpisodeByAbsoluteNumber?.(showId, number);
+    signal?.throwIfAborted();
+    found.push(episode);
   }
   return combineEpisodes(found);
 }

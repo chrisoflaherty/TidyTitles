@@ -6,11 +6,10 @@
 
 import { useEffect, useId, useRef, useState } from "react";
 import type { EditableName } from "@tidytitles/core";
-import { getApi } from "../api";
 import { Dialog } from "./Dialog";
 
 export function EditNameDialog({ fileId, fileName, onClose }: { fileId: number; fileName: string; onClose: () => void }) {
-  const api = getApi();
+  const api = window.tidytitles;
   const id = useId();
   const [editable, setEditable] = useState<EditableName | null>(null);
   const [value, setValue] = useState("");

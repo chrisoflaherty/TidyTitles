@@ -23,7 +23,7 @@ import {
   InflightRequests,
   readJson,
   requestKey,
-  requireKey,
+  requireNumber,
   requireObject,
   requireString,
   sendRequest,
@@ -175,7 +175,6 @@ export class TVDBClient implements TVProvider {
     return this.pendingLogin ?? this.startLogin();
   }
 
-  /** Make an API request with caching and error handling. */
   private async request(endpoint: string, params: QueryParams = {}): Promise<JsonObject> {
     const token = await this.ensureToken();
 
@@ -184,7 +183,6 @@ export class TVDBClient implements TVProvider {
       return requireObject(cached, LABEL, "cached response");
     }
 
-    // Identical requests in flight at the same time share one network call.
     return this.inflight.run(requestKey(endpoint, params), () =>
       this.fetchJson(endpoint, params, token),
     );
@@ -224,13 +222,6 @@ export class TVDBClient implements TVProvider {
     return optionalArray(data.data, LABEL, "data").map((raw) => {
       const item = requireObject(raw, LABEL, "search result");
 
-      let showYear = 0;
-      if (truthy(item.year)) {
-        showYear = strictInt(item.year, "year");
-      } else if (truthy(item.first_air_time)) {
-        showYear = yearPrefix(item.first_air_time) ?? 0;
-      }
-
       const rawId = truthy(item.tvdb_id) ? item.tvdb_id : item.id;
       const id = typeof rawId === "string" ? strictInt(rawId, "tvdb_id") : rawId;
       if (typeof id !== "number") malformed(LABEL, 'missing "tvdb_id"');
@@ -244,7 +235,7 @@ export class TVDBClient implements TVProvider {
         id,
         title: name,
         originalTitle: original || name,
-        year: showYear,
+        year: truthy(item.year) ? strictInt(item.year, "year") : yearPrefix(item.first_air_time) ?? 0,
         network: optionalString(item.network),
         status: optionalString(item.status),
         genres: [],
@@ -259,26 +250,15 @@ export class TVDBClient implements TVProvider {
     const item = await this.seriesRecord(showId);
     if (!item) return undefined;
 
-    let showYear = 0;
-    if (truthy(item.year)) {
-      showYear = strictInt(item.year, "year");
-    } else if (truthy(item.firstAired)) {
-      showYear = yearPrefix(item.firstAired) ?? 0;
-    }
-
+    const year = truthy(item.year) ? strictInt(item.year, "year") : yearPrefix(item.firstAired) ?? 0;
     const genres = optionalArray(item.genres, LABEL, "genres").map((g) =>
       requireString(requireObject(g, LABEL, "genre"), "name", LABEL),
     );
 
-    const id = requireKey(item, "id", LABEL);
-    if (typeof id !== "number") malformed(LABEL, '"id" is not a number');
-
+    const id = requireNumber(item, "id", LABEL);
     const original = optionalString(item.name) ?? "";
     const name = await this.seriesName(showId, item, original);
-    const network =
-      truthy(item.originalNetwork) && isRecord(item.originalNetwork)
-        ? optionalString(item.originalNetwork.name)
-        : undefined;
+    const network = isRecord(item.originalNetwork) ? optionalString(item.originalNetwork.name) : undefined;
     const status = isRecord(item.status)
       ? optionalString(item.status.name)
       : optionalString(item.status);
@@ -287,7 +267,7 @@ export class TVDBClient implements TVProvider {
       id,
       title: name,
       originalTitle: optionalString(item.originalName) ?? (original || name),
-      year: showYear,
+      year,
       network,
       status,
       genres,
@@ -399,7 +379,7 @@ export class TVDBClient implements TVProvider {
     let raw = listing.find((ep) => ep.absoluteNumber === absoluteNumber && ep.seasonNumber !== 0);
     if (!raw && !listing.some((ep) => typeof ep.absoluteNumber === "number" && ep.absoluteNumber > 0)) {
       const inAbsolute = await findInAbsolute();
-      if (inAbsolute) raw = listing.find((ep) => ep.id === inAbsolute.id);
+      if (inAbsolute && isEpisodeId(inAbsolute.id)) raw = listing.find((ep) => ep.id === inAbsolute.id);
     }
     if (!raw) return undefined;
     const episode = await this.toEpisode(show, type, raw);
@@ -409,16 +389,8 @@ export class TVDBClient implements TVProvider {
   /** Throw when the show has no episodes at all in a season type other than aired. */
   private async requireOrder(show: TVShow, type: string): Promise<void> {
     if (type === TVDB_SEASON_TYPES.aired) return;
-    const firstPage = await this.memo.run(`order-check:${show.id}:${type}`, async () => {
-      try {
-        const data = await this.request(`/series/${show.id}/episodes/${type}`, { page: 0 });
-        return episodesOf(data) ?? [];
-      } catch (error) {
-        if (isFatal(error)) throw error;
-        return undefined;
-      }
-    });
-    if (firstPage && firstPage.length === 0) {
+    const firstPage = await this.firstPage(`/series/${show.id}/episodes/${type}`).catch(optionalLookupFailure);
+    if (firstPage && !episodesOf(firstPage)?.length) {
       const order = type === TVDB_SEASON_TYPES.dvd ? "DVD" : "absolute";
       throw new EpisodeOrderUnavailableError(
         TVDBClient.PROVIDER_NAME,
@@ -428,54 +400,40 @@ export class TVDBClient implements TVProvider {
     }
   }
 
-  /**
-   * Every episode of a listing, reading every page (once per run). With
-   * `language`, the translated listing. `undefined` when the request fails
-   * (as the Python client returned no episode), or, for a translated
-   * listing, when the response carries no episodes.
-   */
-  private listEpisodes(
-    showId: number,
-    type: string,
-    filter: QueryParams = {},
-    language?: string,
-  ): Promise<JsonObject[] | undefined> {
-    const endpoint = language
-      ? `/series/${showId}/episodes/${type}/${language}`
-      : `/series/${showId}/episodes/${type}`;
-    return this.memo.run(`list:${requestKey(endpoint, filter)}`, async () => {
-      const all: JsonObject[] = [];
-      try {
-        for (let page = 0; page < TVDB_MAX_PAGES; page++) {
-          const data = await this.request(endpoint, { page, ...filter });
-          const episodes = episodesOf(data);
-          if (episodes === undefined) {
-            if (language && page === 0) return undefined;
-            break;
-          }
-          all.push(...episodes);
-          if (episodes.length === 0 || !hasNextPage(data)) break;
-        }
-      } catch (error) {
-        if (isFatal(error) || !(error instanceof ProviderError)) throw error;
-        return undefined;
-      }
-      return all;
-    });
+  /** An order check and a complete listing share the unfiltered first page. */
+  private firstPage(endpoint: string): Promise<JsonObject> {
+    return this.memo.run(`first:${endpoint}`, () => this.request(endpoint, { page: 0 }));
   }
 
-  /** The `/series/{id}` record, once per run; `undefined` when the request fails. */
-  private seriesRecord(showId: number): Promise<JsonObject | undefined> {
-    return this.memo.run(`series:${showId}`, async () => {
-      let data: JsonObject;
-      try {
-        data = await this.request(`/series/${showId}`);
-      } catch (error) {
-        if (error instanceof ProviderError) return undefined;
-        throw error;
-      }
-      return data.data == null ? {} : requireObject(data.data, LABEL, "data");
+  private listEpisodes(showId: number, type: string, filter: QueryParams = {}): Promise<JsonObject[] | undefined> {
+    const endpoint = `/series/${showId}/episodes/${type}`;
+    return this.memo.run(`list:${requestKey(endpoint, filter)}`, () =>
+      this.readListing(endpoint, filter),
+    ).catch(optionalLookupFailure);
+  }
+
+  private async readListing(endpoint: string, filter: QueryParams = {}): Promise<JsonObject[]> {
+    const all: JsonObject[] = [];
+    for (let page = 0; page < TVDB_MAX_PAGES; page++) {
+      const data = page === 0 && Object.keys(filter).length === 0
+        ? await this.firstPage(endpoint)
+        : await this.request(endpoint, { page, ...filter });
+      const episodes = episodesOf(data);
+      if (!episodes?.length) break;
+      all.push(...episodes);
+      if (!hasNextPage(data)) break;
+    }
+    return all;
+  }
+
+  /** The `/series/{id}` record, once per run. Only request failures count as a miss. */
+  private async seriesRecord(showId: number): Promise<JsonObject | undefined> {
+    const data = await this.memo.run(`series:${showId}`, () => this.request(`/series/${showId}`)).catch((error) => {
+      if (error instanceof ProviderError) return undefined;
+      throw error;
     });
+    if (!data) return undefined;
+    return data.data == null ? {} : requireObject(data.data, LABEL, "data");
   }
 
   /** The first non-empty name in `translations` (a search result's map) for our languages. */
@@ -509,15 +467,9 @@ export class TVDBClient implements TVProvider {
   /** `data.name` of a translation record, once per run; `undefined` when missing or empty. */
   private translatedName(endpoint: string): Promise<string | undefined> {
     return this.memo.run(`translation:${endpoint}`, async () => {
-      try {
-        const data = await this.request(endpoint);
-        const inner = isRecord(data.data) ? data.data : {};
-        return optionalString(inner.name)?.trim() || undefined;
-      } catch (error) {
-        if (isFatal(error) || !(error instanceof ProviderError)) throw error;
-        return undefined;
-      }
-    });
+      const data = await this.request(endpoint);
+      return isRecord(data.data) ? optionalString(data.data.name)?.trim() || undefined : undefined;
+    }).catch(optionalLookupFailure);
   }
 
   /** Episode names by id from the translated listing, once per run. */
@@ -525,17 +477,17 @@ export class TVDBClient implements TVProvider {
     showId: number,
     type: string,
     language: string,
-  ): Promise<Map<unknown, string> | undefined> {
+  ): Promise<Map<number | string, string> | undefined> {
     return this.memo.run(`names:${showId}:${type}:${language}`, async () => {
-      const listing = await this.listEpisodes(showId, type, {}, language);
-      if (listing === undefined) return undefined;
-      const names = new Map<unknown, string>();
+      const listing = await this.readListing(`/series/${showId}/episodes/${type}/${language}`);
+      if (listing.length === 0) return undefined;
+      const names = new Map<number | string, string>();
       for (const ep of listing) {
         const name = optionalString(ep.name)?.trim();
-        if (name) names.set(ep.id, name);
+        if (name && isEpisodeId(ep.id)) names.set(ep.id, name);
       }
       return names;
-    });
+    }).catch(optionalLookupFailure);
   }
 
   /**
@@ -546,6 +498,8 @@ export class TVDBClient implements TVProvider {
    */
   private async episodeName(show: TVShow, type: string, raw: JsonObject): Promise<string> {
     const original = optionalString(raw.name)?.trim() ?? "";
+    const fallback = original || `Episode ${String(raw.number ?? "")}`.trim();
+    if (!isEpisodeId(raw.id)) return fallback;
     const series = await this.seriesRecord(show.id);
     const originalLanguage = series ? optionalString(series.originalLanguage) : undefined;
     const available = stringList(raw.nameTranslations);
@@ -555,13 +509,12 @@ export class TVDBClient implements TVProvider {
       // Without translation data, an English user keeps the default name.
       if (!available && language === "eng" && original) return original;
       const names = await this.translatedEpisodeNames(show.id, type, language);
-      let name = names?.get(raw.id);
-      if (names === undefined && raw.id != null) {
-        name = await this.translatedName(`/episodes/${String(raw.id)}/translations/${language}`);
-      }
+      const name = names
+        ? names.get(raw.id)
+        : await this.translatedName(`/episodes/${raw.id}/translations/${language}`);
       if (name) return name;
     }
-    return original || `Episode ${String(raw.number ?? "")}`.trim();
+    return fallback;
   }
 
   private async toEpisode(show: TVShow, type: string, raw: JsonObject): Promise<Episode> {
@@ -602,9 +555,17 @@ function hasNextPage(data: JsonObject): boolean {
   return isRecord(data.links) && typeof data.links.next === "string" && data.links.next !== "";
 }
 
-/** Errors that must reach the caller even where a failed lookup reads as "not found". */
-function isFatal(error: unknown): boolean {
-  return error instanceof AuthenticationError || error instanceof RateLimitError;
+function isEpisodeId(id: unknown): id is number | string {
+  if (typeof id === "number") return Number.isSafeInteger(id) && id > 0;
+  return typeof id === "string" && /^[1-9]\d*$/.test(id);
+}
+
+/** Preserve optional lookups' fallback behavior after the memo has evicted a failed request. */
+function optionalLookupFailure(error: unknown): undefined {
+  if (error instanceof AuthenticationError || error instanceof RateLimitError || !(error instanceof ProviderError)) {
+    throw error;
+  }
+  return undefined;
 }
 
 /** An array of strings (`nameTranslations`), or `undefined` when absent or not one. */

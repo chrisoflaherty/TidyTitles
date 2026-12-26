@@ -6,8 +6,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { WatchActivityEntry, WatchViewState } from "../../../shared/ipc";
-import { getApi } from "../api";
-import { formatCount, plural } from "../format";
+import { baseName, formatCount, plural } from "../format";
 import { ACTIVITY_LABELS, formatActivityTime, watchDetails, watchHeadline } from "../watch";
 import { Dialog } from "./Dialog";
 
@@ -25,11 +24,6 @@ const FILTERS: { id: Filter; label: string }[] = [
 /** Shown at most; the log keeps more. */
 const SHOWN = 500;
 
-function baseName(p: string): string {
-  const parts = p.split(/[\\/]/);
-  return parts[parts.length - 1] || p;
-}
-
 export function WatchActivityDialog({
   state,
   onClose,
@@ -39,7 +33,7 @@ export function WatchActivityDialog({
   onClose: () => void;
   onOpenSettings: () => void;
 }) {
-  const api = getApi();
+  const api = window.tidytitles;
   const [entries, setEntries] = useState<WatchActivityEntry[] | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
   const [note, setNote] = useState<string | null>(null);
@@ -55,8 +49,8 @@ export function WatchActivityDialog({
     };
   }, [api, activityCount]);
 
-  const shown = useMemo(
-    () => (entries ?? []).filter((e) => filter === "all" || e.kind === filter).slice(0, SHOWN),
+  const matches = useMemo(
+    () => (entries ?? []).filter((e) => filter === "all" || e.kind === filter),
     [entries, filter],
   );
 
@@ -115,8 +109,8 @@ export function WatchActivityDialog({
             ))}
           </ul>
           <p className="form-hint">
-            Watching runs only while TidyTitles is open; there is no background service or login item. Automatic renames
-            are in History and can be undone there. This log is kept until you quit.
+            Watching runs only while TidyTitles is open. You can undo recorded automatic renames in History.
+            This log is kept until you quit.
           </p>
         </div>
       )}
@@ -141,31 +135,26 @@ export function WatchActivityDialog({
       </div>
       {entries === null ? (
         <p className="muted">Loading…</p>
-      ) : shown.length === 0 ? (
+      ) : matches.length === 0 ? (
         <p className="muted" data-testid="watch-activity-empty">
           Nothing yet.
         </p>
       ) : (
         <ol className="watch-log" data-testid="watch-log">
-          {shown.map((e) => (
+          {matches.slice(0, SHOWN).map((e) => (
             <li key={e.id} className={`watch-entry kind-${e.kind}`} data-kind={e.kind} data-reason={e.reason}>
               <span className="watch-entry-time">{formatActivityTime(e.time)}</span>
               <span className="watch-entry-kind">{ACTIVITY_LABELS[e.kind]}</span>
               <span className="watch-entry-body">
                 {e.path && (
                   <span className="mono selectable watch-entry-name" title={e.path}>
-                    {baseName(e.path)}
+                    {baseName(e.path) || e.path}
                   </span>
                 )}
                 <span className="watch-entry-text">{e.text}</span>
-                {e.destination && e.kind !== "renamed" && (
+                {e.destination && (
                   <span className="form-hint block mono selectable" title={e.destination}>
-                    → {baseName(e.destination)}
-                  </span>
-                )}
-                {e.destination && e.kind === "renamed" && (
-                  <span className="form-hint block mono selectable" title={e.destination}>
-                    {e.destination}
+                    {e.kind === "renamed" ? e.destination : `→ ${baseName(e.destination) || e.destination}`}
                   </span>
                 )}
               </span>
@@ -173,7 +162,7 @@ export function WatchActivityDialog({
           ))}
         </ol>
       )}
-      {entries && entries.length > SHOWN && <p className="form-hint">Showing the latest {formatCount(SHOWN)}.</p>}
+      {matches.length > SHOWN && <p className="form-hint">Showing the latest {formatCount(SHOWN)}.</p>}
     </Dialog>
   );
 }

@@ -8,7 +8,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import type { MatchQuery, MatchQueryType, SelectableOption } from "@tidytitles/core";
 import type { MatchContext } from "../../../shared/ipc";
-import { getApi } from "../api";
 import {
   QUERY_TYPE_LABELS,
   formFromQuery,
@@ -27,7 +26,6 @@ type Message = { tone: "info" | "warning" | "error"; text: string };
 
 interface SearchState {
   searchId: string;
-  query: MatchQuery;
   options: SelectableOption[];
 }
 
@@ -50,7 +48,7 @@ export function ChangeMatchDialog({
   onClose: () => void;
   onClear: () => void;
 }) {
-  const api = getApi();
+  const api = window.tidytitles;
   const baseId = useId();
   const [context, setContext] = useState<MatchContext | null>(null);
   const [form, setForm] = useState<QueryForm | null>(null);
@@ -72,7 +70,7 @@ export function ChangeMatchDialog({
     setPending(null);
     switch (outcome.kind) {
       case "results":
-        setSearch({ searchId: outcome.searchId, query: outcome.query, options: outcome.options });
+        setSearch({ searchId: outcome.searchId, options: outcome.options });
         setSelected(0);
         setMessage(
           outcome.options.length === 0

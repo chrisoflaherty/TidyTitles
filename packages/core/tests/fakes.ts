@@ -20,7 +20,6 @@ import {
 import type { MusicParser } from "../src/musicParser";
 import type { MovieProvider, MusicProvider, TVProvider } from "../src/providers/base";
 
-// Fixtures (after tests/conftest.py)
 export const matrix: Movie = createMovie({
   id: 603,
   title: "The Matrix",

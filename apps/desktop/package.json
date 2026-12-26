@@ -17,6 +17,7 @@
     "electron-builder": "^26.18.0",
     "electron-updater": "^6.8.11",
     "electron-vite": "^6.0.0",
+    "js-yaml": "^4.3.2",
     "jsdom": "^29.1.1",
     "playwright-core": "^1.65.1",
     "react": "^19.3.1",
@@ -34,7 +35,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run",
     "test:e2e": "npm run build:e2e && vitest run -c vitest.e2e.config.ts",
-    "package": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --dir -c.electronDist=../../node_modules/electron/dist",
+    "package": "npm run build && node scripts/package.mjs --dir -c.electronDist=../../node_modules/electron/dist",
     "dist": "npm run build && electron-builder",
     "icons": "electron scripts/render-icon.mjs"
   }

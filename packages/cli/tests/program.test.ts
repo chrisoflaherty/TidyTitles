@@ -1,6 +1,8 @@
+import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import pkg from "../package.json" with { type: "json" };
 import { formatCount, formatHistoryTimestamp, parseHistoryTimestamp } from "../src/format";
+import { createRealPrompter } from "../src/prompts";
 import { colorEnabled } from "../src/ui";
 import {
   FakeMovieProvider,
@@ -70,6 +72,15 @@ describe("global options", () => {
   it("exits 2 when a required argument is missing", async () => {
     expect((await runIn(["rename"])).code).toBe(2);
   });
+});
+
+it("finishes a piped confirmation without waiting for the writer to close", async () => {
+  const stdin = new PassThrough();
+  const prompter = createRealPrompter({ stdin, stderr: new PassThrough(), stdinIsTTY: false });
+  const answer = prompter.confirm("Proceed?", { default: false });
+  stdin.write("invalid\ny\n");
+  expect(await answer).toBe(true);
+  expect(stdin.listenerCount("data")).toBe(0);
 });
 
 describe("colors and progress", () => {

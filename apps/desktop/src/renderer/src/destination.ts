@@ -47,6 +47,10 @@ function isInside(dir: string, target: string): boolean {
   return relativeTo(dir, target) !== target;
 }
 
+function folderLabel(path: string): string {
+  return baseName(path.replace(/[\\/]+$/, "")) || path;
+}
+
 export interface DestinationView {
   /** What to show: relative to the source folder, or "<output folder name>/<path inside it>". */
   text: string;
@@ -59,7 +63,9 @@ export function destinationView(source: string, destination: string, outputFolde
   const sourceDir = dirName(source);
   if (isInside(sourceDir, destination)) return { text: relativeTo(sourceDir, destination), elsewhere: false };
   if (outputFolder && isInside(outputFolder, destination)) {
-    return { text: `${baseName(outputFolder)}/${relativeTo(outputFolder, destination)}`, elsewhere: true };
+    const label = folderLabel(outputFolder);
+    const text = /[\\/]$/.test(label) ? destination : `${label}/${relativeTo(outputFolder, destination)}`;
+    return { text, elsewhere: true };
   }
   return { text: destination, elsewhere: true };
 }
@@ -70,7 +76,7 @@ export function outputSummary(output: OutputFolders | undefined): { text: string
   const set = (Object.keys(OUTPUT_KIND_LABELS) as OutputKindView[]).filter((k) => output[k].trim() !== "");
   if (set.length === 0) return null;
   return {
-    text: set.map((k) => `${OUTPUT_KIND_LABELS[k]} → ${baseName(output[k].trim())}`).join(", "),
+    text: set.map((k) => `${OUTPUT_KIND_LABELS[k]} → ${folderLabel(output[k].trim())}`).join(", "),
     detail: set.map((k) => `${OUTPUT_KIND_LABELS[k]}: ${output[k].trim()}`).join("\n"),
   };
 }

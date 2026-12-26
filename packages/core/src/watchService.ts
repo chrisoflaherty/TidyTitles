@@ -155,6 +155,8 @@ export class WatchQueue {
   clear(): void {
     if (this.timer !== undefined) this.clock.clearTimeout(this.timer);
     this.timer = undefined;
+    this.holdUntil = 0;
+    this.backoffMs = 0;
     this.ready = [];
     this.held = [];
   }
@@ -197,7 +199,8 @@ export class HistoryIdentities {
     let mtime: number;
     try {
       mtime = (await stat(this.config.historyFile)).mtimeMs;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       this.identities = new Set();
       this.loadedMtime = undefined;
       return;
@@ -241,19 +244,16 @@ export function outcomeEvents(result: WatchBatchResult, transfer: RenameSession[
         break;
       }
       case "unchanged":
-        events.push({ type: "unchanged", path: o.path });
-        break;
       case "changed":
-        events.push({ type: "changed", path: o.path });
-        break;
       case "gone":
-        events.push({ type: "gone", path: o.path });
+        events.push({ type: o.result, path: o.path });
         break;
       case "retry":
         break;
     }
   }
   if (result.historySaved > 0) events.push({ type: "history_saved", operations: result.historySaved });
+  if (result.historyError !== undefined) events.push({ type: "history_error", message: result.historyError });
   if (result.coverArt.length > 0) events.push({ type: "cover_art", files: result.coverArt });
   return events;
 }

@@ -7,7 +7,9 @@
  */
 
 import {
+  TAG_FIELDS,
   TagLayoutError,
+  replaceEntries,
   emptyRaw,
   parseNumberPair,
   parseYear,
@@ -36,8 +38,6 @@ const KEYS: Record<TagField, string[]> = {
   year: ["DATE", "YEAR"],
   genre: ["GENRE"],
 };
-
-const FIELDS = Object.keys(KEYS) as TagField[];
 
 /** Parse a comment list starting at `offset`; whatever follows is the trailer. */
 export function parseVorbisComments(buf: Buffer, offset = 0): VorbisComments {
@@ -91,7 +91,7 @@ function valueOf(comment: Buffer): string {
 
 function fieldOf(comment: Buffer): TagField | undefined {
   const key = keyOf(comment);
-  return FIELDS.find((f) => KEYS[f].includes(key));
+  return TAG_FIELDS.find((f) => KEYS[f].includes(key));
 }
 
 /** The values of the fields TidyTitles writes. */
@@ -111,12 +111,12 @@ export function vorbisValues(vc: VorbisComments): TagValues {
     ["disc", ["DISCTOTAL", "TOTALDISCS"]],
   ] as const) {
     const pair = parseNumberPair(first(KEYS[field][0]!));
-    if (!pair) continue;
-    if (pair.of === undefined) {
-      const total = Number(firstOf([...totals])?.trim());
-      if (Number.isInteger(total) && total > 0) pair.of = total;
+    const total = Number(firstOf([...totals])?.trim());
+    if (pair?.of === undefined && Number.isInteger(total) && total > 0) {
+      values[field] = { no: pair?.no ?? 0, of: total };
+    } else if (pair) {
+      values[field] = pair;
     }
-    values[field] = pair;
   }
   const year = parseYear(firstOf(KEYS.year));
   if (year !== undefined) values.year = year;
@@ -162,21 +162,6 @@ export function applyVorbisChanges(vc: VorbisComments, changes: FieldChanges): V
     const change = changes[field]!;
     return change.kind === "raw" ? change.entries : commentsFor(field, change.values);
   };
-  const done = new Set<TagField>();
-  const out: Buffer[] = [];
-  for (const c of vc.comments) {
-    const field = fieldOf(c);
-    if (!field || !changes[field]) {
-      out.push(c);
-      continue;
-    }
-    if (!done.has(field)) {
-      out.push(...replacement(field));
-      done.add(field);
-    }
-  }
-  for (const field of FIELDS) {
-    if (changes[field] && !done.has(field)) out.push(...replacement(field));
-  }
+  const out = replaceEntries(vc.comments, changes, fieldOf, (c) => c, replacement);
   return { vendor: vc.vendor, comments: out, trailer: vc.trailer };
 }

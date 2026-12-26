@@ -106,6 +106,9 @@ export function operationStatus(op: PlannedOperation | undefined, plan: PlanStat
   }
   switch (op.status) {
     case "completed": {
+      if (op.errorMessage) {
+        return { label: "Partial", tone: "warning", icon: "alert", rowTone: "warning", detail: op.errorMessage };
+      }
       const match = matchStatus(op);
       return { label: "Renamed", tone: "success", icon: "check", rowTone: match.rowTone, detail: `Renamed. ${match.detail}` };
     }

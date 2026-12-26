@@ -1,11 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { AuthenticationError, ProviderError, RateLimitError } from "../../src/errors";
-import { APICache } from "../../src/providers/cache";
 import { TMDBClient } from "../../src/providers/tmdb";
 import { mockFetch, queryOf } from "./mock-fetch";
+import { testCache } from "./test-cache";
 
 const V3_KEY = "0123456789abcdef0123456789abcdef"; // 32 chars
 const V4_TOKEN = `eyJhbGciOiJIUzI1NiJ9.${"x".repeat(200)}`;
@@ -302,28 +299,22 @@ describe("TMDBClient TV", () => {
   });
 
   it("fetches a season once for all of its episodes", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "tidytitles-tmdb-season-"));
-    try {
-      const { fetch, requests } = mockFetch([
-        { path: "/3/tv/1396", reply: { json: SHOW_DETAILS } },
-        {
-          path: "/3/tv/1396/season/1",
-          reply: {
-            json: {
-              episodes: Array.from({ length: 24 }, (_, i) => ({ ...EPISODE, episode_number: i + 1, name: `E${i + 1}` })),
-            },
+    const { fetch, requests } = mockFetch([
+      { path: "/3/tv/1396", reply: { json: SHOW_DETAILS } },
+      {
+        path: "/3/tv/1396/season/1",
+        reply: {
+          json: {
+            episodes: Array.from({ length: 24 }, (_, i) => ({ ...EPISODE, episode_number: i + 1, name: `E${i + 1}` })),
           },
         },
-      ]);
-      const client = new TMDBClient({ apiKey: V3_KEY, fetch, cache: new APICache({ cacheDir: dir }) });
-      // Concurrent calls share the in-flight requests; later ones hit the cache.
-      const first = await Promise.all([1, 2, 3, 4, 5, 6].map((e) => client.getEpisode(1396, 1, e)));
-      const rest = await Promise.all([7, 8, 24].map((e) => client.getEpisode(1396, 1, e)));
-      expect([...first, ...rest].map((e) => e?.title)).toEqual(["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E24"]);
-      expect(requests.map((r) => r.url.pathname)).toEqual(["/3/tv/1396", "/3/tv/1396/season/1"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+      },
+    ]);
+    const client = new TMDBClient({ apiKey: V3_KEY, fetch, cache: testCache() });
+    const first = await Promise.all([1, 2, 3, 4, 5, 6].map((e) => client.getEpisode(1396, 1, e)));
+    const rest = await Promise.all([7, 8, 24].map((e) => client.getEpisode(1396, 1, e)));
+    expect([...first, ...rest].map((e) => e?.title)).toEqual(["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E24"]);
+    expect(requests.map((r) => r.url.pathname)).toEqual(["/3/tv/1396", "/3/tv/1396/season/1"]);
   });
 });
 
@@ -412,19 +403,11 @@ describe("TMDBClient malformed payloads", () => {
 });
 
 describe("TMDBClient caching", () => {
-  let dir: string;
-  beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "tidytitles-tmdb-"));
-  });
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
   it("serves repeated requests from the cache, keyed by params", async () => {
     const { fetch, mock } = mockFetch([
       { path: "/3/search/movie", reply: { json: SEARCH_RESULTS } },
     ]);
-    const cache = new APICache({ cacheDir: dir });
+    const cache = testCache();
     const client = new TMDBClient({ apiKey: V3_KEY, fetch, cache });
 
     const first = await client.searchMovie("Alien", 1979);
@@ -447,7 +430,7 @@ describe("TMDBClient caching", () => {
 
   it("does not cache failures", async () => {
     const { fetch, mock } = mockFetch([{ path: /.*/, reply: { status: 500 } }]);
-    const client = new TMDBClient({ apiKey: V3_KEY, fetch, cache: new APICache({ cacheDir: dir }) });
+    const client = new TMDBClient({ apiKey: V3_KEY, fetch, cache: testCache() });
     await expect(client.searchMovie("x")).rejects.toThrow(ProviderError);
     await expect(client.searchMovie("x")).rejects.toThrow(ProviderError);
     expect(mock).toHaveBeenCalledTimes(2);

@@ -16,13 +16,11 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
-import type { TransferRecord } from "./transfer";
+import type { FileFingerprint, TransferRecord } from "./transfer";
 import type { MetadataUndoRecord, MetadataWriteResults } from "./metadataWrite";
 
-/** Type of media file. */
 export type MediaType = "movie" | "tv_episode" | "music" | "unknown";
 
-/** Status of a rename operation. */
 export type RenameStatus = "pending" | "completed" | "failed" | "skipped";
 
 /** Verification status for metadata from various sources. */
@@ -85,7 +83,6 @@ export interface Movie {
   verificationStatus?: VerificationStatus;
 }
 
-/** TV show metadata. */
 export interface TVShow {
   kind: "show";
   id: number;
@@ -99,7 +96,6 @@ export interface TVShow {
   provider: string;
 }
 
-/** TV episode metadata. */
 export interface Episode {
   kind: "episode";
   show: TVShow;
@@ -127,7 +123,6 @@ export interface EpisodePart {
   absoluteNumber?: number;
 }
 
-/** Music artist metadata. */
 export interface Artist {
   kind: "artist";
   /** MusicBrainz UUID, or "local" for artists built from file tags. */
@@ -189,7 +184,6 @@ export interface ParsedMusicInfo {
   source: string;
 }
 
-/** A media file to be renamed. */
 export interface MediaFile {
   path: string;
   parsedInfo: ParsedInfo;
@@ -209,8 +203,11 @@ export interface AssociatedFileRename {
   transfer?: TransferRecord;
 }
 
-/** A planned rename operation. */
 export interface RenameOperation {
+  /** A per-plan destination takes precedence over the session's configured folders. */
+  outputOverride?: string;
+  /** The settled watch file. Recheck it immediately before starting the transfer. */
+  expectedSource?: FileFingerprint;
   source: string;
   destination: string;
   mediaFile: MediaFile;

@@ -9,23 +9,12 @@
  */
 
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import electronPath from "electron";
-import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import type { ElectronApplication, Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { TidyTitlesApi } from "../src/shared/ipc";
-
-declare global {
-  interface Window {
-    readonly tidytitles: TidyTitlesApi;
-  }
-}
-
-const APP_DIR = path.resolve(import.meta.dirname, "..");
-const MAIN = path.join(APP_DIR, "out-e2e", "main", "index.js");
-const SHOTS = process.env.TIDYTITLES_SCREENSHOT_DIR ?? path.join(APP_DIR, "out-e2e", "screenshots");
+import { SHOTS, cleanup, createConfig, launchApp, screenshotThemes, stubOpenDialog } from "./harness";
 
 const MEDIA = {
   matrix: "The.Matrix.1999.1080p.BluRay.x264.mkv",
@@ -45,31 +34,7 @@ let mediaDir: string;
 let electronApp: ElectronApplication;
 let page: Page;
 
-async function setTheme(theme: "light" | "dark") {
-  await electronApp.evaluate(({ nativeTheme }, t) => {
-    nativeTheme.themeSource = t;
-  }, theme);
-  await page.waitForFunction(
-    (t) => window.matchMedia("(prefers-color-scheme: dark)").matches === (t === "dark"),
-    theme,
-  );
-  await page.waitForTimeout(150);
-}
-
-/** Screenshot the window in both themes, ending in light. */
-async function shoot(name: string) {
-  for (const theme of ["light", "dark"] as const) {
-    await setTheme(theme);
-    await page.screenshot({ path: path.join(SHOTS, `${name}-${theme}.png`) });
-  }
-  await setTheme("light");
-}
-
-async function stubOpenDialog(paths: string[]) {
-  await electronApp.evaluate(({ dialog }, filePaths) => {
-    dialog.showOpenDialog = (async () => ({ canceled: false, filePaths })) as typeof dialog.showOpenDialog;
-  }, paths);
-}
+const shoot = (name: string) => screenshotThemes(electronApp, page, name);
 
 function statusOf(name: string) {
   return page.getByTestId("file-row").filter({ hasText: name }).getByTestId("status-badge");
@@ -79,39 +44,16 @@ const media = (rel: string) => path.join(mediaDir, rel);
 
 beforeAll(async () => {
   tmp = await mkdtemp(path.join(os.tmpdir(), "tidytitles-e2e-"));
-  configDir = path.join(tmp, "config");
+  configDir = await createConfig(tmp);
   mediaDir = path.join(tmp, "Media Inbox");
-  await mkdir(configDir, { recursive: true });
   await mkdir(path.join(mediaDir, "music"), { recursive: true });
   await mkdir(SHOTS, { recursive: true });
-  // Keys only make the provider menu offer "Auto"; the e2e build never calls real services.
-  await writeFile(
-    path.join(configDir, "config.toml"),
-    '[api]\ntmdb_api_key = "e2e-not-a-real-key"\ntvdb_api_key = "e2e-not-a-real-key"\n',
-  );
   for (const rel of Object.values(MEDIA)) await writeFile(media(rel), "");
 
-  electronApp = await _electron.launch({
-    executablePath: electronPath as unknown as string,
-    args: [MAIN],
-    cwd: APP_DIR,
-    // Let nativeTheme drive prefers-color-scheme (Playwright would emulate "light").
-    colorScheme: null,
-    env: { ...process.env, TIDYTITLES_E2E: "1", TIDYTITLES_CONFIG_DIR: configDir, ELECTRON_RUN_AS_NODE: "" },
-  });
-  page = await electronApp.firstWindow();
-  await electronApp.evaluate(({ BrowserWindow }) => {
-    const win = BrowserWindow.getAllWindows()[0]!;
-    win.setContentSize(1180, 720);
-    win.center();
-  });
-  await page.waitForSelector(".app:not(.app-loading)");
+  ({ electronApp, page } = await launchApp(configDir));
 }, 60_000);
 
-afterAll(async () => {
-  await electronApp?.close();
-  if (tmp) await rm(tmp, { recursive: true, force: true });
-});
+afterAll(() => cleanup(electronApp, tmp));
 
 describe("TidyTitles desktop app", () => {
   it("runs with the security settings in effect", async () => {
@@ -142,7 +84,7 @@ describe("TidyTitles desktop app", () => {
 
   it("adds a folder (recursively) through the toolbar", async () => {
     await page.getByTestId("recursive").check();
-    await stubOpenDialog([mediaDir]);
+    await stubOpenDialog(electronApp, [mediaDir]);
     await page.getByTestId("add-folder").click();
     await page.getByTestId("file-row").nth(7).waitFor();
     expect(await page.getByTestId("file-row").count()).toBe(8);
@@ -183,14 +125,12 @@ describe("TidyTitles desktop app", () => {
     for (const [name, label] of Object.entries(expected)) {
       await expect(statusOf(name).textContent(), name).resolves.toBe(label);
     }
-    // Row tints follow the status meaning.
     const tones = await page.getByTestId("file-row").evaluateAll((rows) =>
       rows.map((r) => [r.textContent?.slice(0, 40), r.getAttribute("data-tone")]),
     );
     expect(tones.filter(([, t]) => t === "success")).toHaveLength(4);
     expect(tones.filter(([, t]) => t === "warning")).toHaveLength(1);
     expect(tones.filter(([, t]) => t === "danger")).toHaveLength(2);
-    // The subtitle moves with Inception.
     await expect(page.locator(".assoc-row").textContent()).resolves.toContain("Inception (2010).en.srt");
     await shoot("02-table-after-fetch");
   });
@@ -213,7 +153,6 @@ describe("TidyTitles desktop app", () => {
     expect(existsSync(media("poster.jpg"))).toBe(true);
     expect(existsSync(media(MEDIA.matrix))).toBe(false);
     expect(existsSync(media(MEDIA.inceptionSub))).toBe(false);
-    // Skipped files are untouched.
     expect(existsSync(media(MEDIA.unknown))).toBe(true);
     expect(existsSync(media(MEDIA.broken))).toBe(true);
 
@@ -310,7 +249,6 @@ describe("TidyTitles desktop app", () => {
     await dialog.getByTestId("placeholder-table").filter({ hasText: "{audio_channels}" }).waitFor();
     await shoot("05d-settings-naming-preset");
 
-    // Still editable: an edit turns the picker to Custom.
     const tv = dialog.getByTestId("template-tv");
     await tv.fill("{title} S{season2}E{episode2}");
     await expect(picker.inputValue()).resolves.toBe("custom");
@@ -322,12 +260,9 @@ describe("TidyTitles desktop app", () => {
     const toml = await readFile(path.join(configDir, "config.toml"), "utf8");
     expect(toml).toContain("Season {season2}/{title} ({year}) - s{season2}e{episode2}");
 
-    // Reopened, the dialog shows the saved preset; put the previous template back.
     await page.getByTestId("settings").click();
     await expect(dialog.getByTestId("naming-preset").inputValue()).resolves.toBe("plex");
-    await dialog.getByTestId("naming-preset").selectOption("default");
-    await dialog.getByTestId("template-movie").fill("{title} [{year}] {quality}");
-    await dialog.getByTestId("settings-save").click();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
     await dialog.waitFor({ state: "detached" });
   });
 
@@ -342,16 +277,7 @@ describe("TidyTitles desktop app", () => {
     ) as { width: number; height: number; x: number; y: number };
     expect(saved).toMatchObject({ width: 1000, height: 640, x: 80, y: 90 });
 
-    electronApp = await _electron.launch({
-      executablePath: electronPath as unknown as string,
-      args: [MAIN],
-      cwd: APP_DIR,
-    // Let nativeTheme drive prefers-color-scheme (Playwright would emulate "light").
-    colorScheme: null,
-      env: { ...process.env, TIDYTITLES_E2E: "1", TIDYTITLES_CONFIG_DIR: configDir, ELECTRON_RUN_AS_NODE: "" },
-    });
-    page = await electronApp.firstWindow();
-    await page.waitForSelector(".app:not(.app-loading)");
+    ({ electronApp, page } = await launchApp(configDir, { resize: false }));
     const bounds = await electronApp.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.getBounds());
     expect(bounds).toMatchObject({ width: 1000, height: 640, x: 80, y: 90 });
   });

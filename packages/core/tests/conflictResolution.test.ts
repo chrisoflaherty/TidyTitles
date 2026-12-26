@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  CONFLICT_STRATEGIES,
   findAvailablePath,
   parseConflictStrategy,
   previewConflicts,
@@ -66,8 +67,8 @@ describe("findAvailablePath", () => {
 });
 
 describe("resolveConflict", () => {
-  it("skip: no conflict", () => {
-    expect(resolveConflict(nonexistent, "skip")).toEqual({
+  it.each(CONFLICT_STRATEGIES)("%s: no conflict", (strategy) => {
+    expect(resolveConflict(nonexistent, strategy)).toEqual({
       path: nonexistent,
       wasModified: false,
     });
@@ -78,24 +79,10 @@ describe("resolveConflict", () => {
     expect(resolveConflict(existing, "skip")).toEqual({ path: existing, wasModified: false });
   });
 
-  it("overwrite: no conflict", () => {
-    expect(resolveConflict(nonexistent, "overwrite")).toEqual({
-      path: nonexistent,
-      wasModified: false,
-    });
-  });
-
   it("overwrite: with conflict", async () => {
     const existing = await touch("movie.mkv");
     expect(resolveConflict(existing, "overwrite")).toEqual({
       path: existing,
-      wasModified: false,
-    });
-  });
-
-  it("auto_version: no conflict", () => {
-    expect(resolveConflict(nonexistent, "auto_version")).toEqual({
-      path: nonexistent,
       wasModified: false,
     });
   });
@@ -128,8 +115,7 @@ describe("resolveConflict", () => {
 
 describe("ConflictStrategy", () => {
   it("uses the expected string values", () => {
-    const values: ConflictStrategy[] = ["skip", "overwrite", "auto_version"];
-    expect(values).toEqual(["skip", "overwrite", "auto_version"]);
+    expect(CONFLICT_STRATEGIES).toEqual(["skip", "overwrite", "auto_version"]);
   });
 
   it("parses from a string", () => {

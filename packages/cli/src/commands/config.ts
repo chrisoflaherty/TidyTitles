@@ -1,5 +1,3 @@
-/** `config show | set-key | set-template | init`. */
-
 import { existsSync } from "node:fs";
 import {
   CUSTOM_PRESET_NAME,
@@ -49,6 +47,7 @@ export async function configShowCommand(ctx: CommandContext, options: JsonOption
       tv: { episodeOrder: s.tv.episodeOrder },
       metadata: { language: s.metadata.language },
       writeMetadata: { ...s.writeMetadata },
+      watch: { ...s.watch },
     });
     return EXIT_OK;
   }

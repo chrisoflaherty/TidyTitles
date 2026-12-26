@@ -210,7 +210,7 @@ describe("buildProviders", () => {
     expect(isNullProvider(buildProviders(keys, { provider: "tmdb" }).musicProvider)).toBe(true);
   });
 
-  it("passes the fetch implementation and cache to the clients", async () => {
+  it("passes the fetch implementation to the movie client", async () => {
     const fetch = mockFetch([
       { path: "/3/search/movie", reply: { json: { results: [{ id: 603, title: "The Matrix", release_date: "1999-03-31" }] } } },
     ]);
@@ -402,6 +402,20 @@ describe("full flow", () => {
       ...options,
     });
   }
+
+  it("checks the explicit output folder through correction and execution", async () => {
+    const s = await session();
+    const disconnected = path.join(dir, "disconnected");
+    s.output.folders.movie = disconnected;
+    const options = { destinationDir: path.join(dir, "chosen") };
+    const ops = await s.plan([await touch(media, MATRIX_FILE)], options);
+    expect(s.outputDirFor(ops[0]!)).toBe(options.destinationDir);
+    const corrected = await s.corrector(ops, options).replan();
+    expect(existsSync(options.destinationDir)).toBe(false);
+    await s.execute(corrected);
+    expect(existsSync(path.join(options.destinationDir, "The Matrix (1999).mkv"))).toBe(true);
+    expect(existsSync(disconnected)).toBe(false);
+  });
 
   it("plan -> execute -> cover art -> history -> undo -> history cleared", async () => {
     const movie = await touch(media, MATRIX_FILE);

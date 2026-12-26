@@ -5,12 +5,12 @@
  * records, and NFO files.
  */
 
-import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { copyFile, link, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseFile } from "music-metadata";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigService, createDefaultSettings, type Settings } from "../src/config";
 import {
   createAlbum,
@@ -24,11 +24,21 @@ import {
   type RenameOperation,
   type Track,
 } from "../src/models";
-import { diffTagValues, tagValuesFromTrack } from "../src/musicTags";
+import { undoCreatedFiles, writeMetadataForOperations } from "../src/metadataWrite";
+import { diffTagValues, restoreTrackTags, tagValuesFromTrack, writeTrackTags } from "../src/musicTags";
+import * as nfo from "../src/nfo";
+import { showFolderFor, writeNfoFile } from "../src/nfo";
 import { RenameSession, undoLastRename } from "../src/session";
-import { readTags } from "../src/tags/index";
+import * as tags from "../src/tags/index";
+import { applyTagChanges, readTags } from "../src/tags/index";
+import * as transfer from "../src/transfer";
 import type { TransferMode } from "../src/transfer";
 import { FakeMusicParser, FakeMusicProvider } from "./fakes";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...fs, link: vi.fn(fs.link), readdir: vi.fn(fs.readdir) };
+});
 
 const FIXTURES = path.join(__dirname, "fixtures", "audio");
 
@@ -39,6 +49,7 @@ beforeEach(async () => {
   config = new ConfigService({ configDir: path.join(dir, "config"), cacheDir: path.join(dir, "cache"), env: {} });
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -113,6 +124,29 @@ describe("the values a match writes", () => {
   it("gives no track total for a multi-disc release (its track count covers every disc)", () => {
     const multi = { ...match, album: { ...match.album!, totalDiscs: 2 } };
     expect(tagValuesFromTrack(multi).track).toEqual({ no: 11 });
+  });
+
+  it.each(["tagged.flac", "tagged.ogg", "tagged.opus", "tagged.m4a"])("keeps totals with no track or disc number in %s", async (name) => {
+    const file = await fixture(name);
+    if (name.endsWith(".m4a")) {
+      await applyTagChanges(file, () => ({
+        track: { kind: "value", values: { track: { no: 0, of: 13 } } },
+        disc: { kind: "value", values: { disc: { no: 0, of: 2 } } },
+      }));
+    } else {
+      await applyTagChanges(file, () => ({
+        track: { kind: "raw", entries: [Buffer.from("TOTALTRACKS=13")] },
+        disc: { kind: "raw", entries: [Buffer.from("DISCTOTAL=2")] },
+      }));
+    }
+    const original = await readFile(file);
+    const { result, restore } = await writeTrackTags(file, { ...match, album: undefined });
+    expect(result.status).toBe("written");
+    const { common } = await parseFile(file);
+    expect(common.track).toEqual({ no: 11, of: 13 });
+    expect(common.disk).toEqual({ no: 1, of: 2 });
+    await restoreTrackTags(file, restore!);
+    expect((await readFile(file)).equals(original)).toBe(true);
   });
 
   it("never rewrites a right value or blanks a field", () => {
@@ -198,6 +232,35 @@ describe("music tags after a move", () => {
     expect((await readTags(source)).values.title).toBe("Bohemian Rhapsody");
   });
 
+  it("saves the restored fingerprint when a blocked move is the only undo, so the next attempt can move it back", async () => {
+    const source = await fixture("tagged.mp3", "old.mp3");
+    const original = await readFile(source);
+    const dest = path.join(dir, "new.mp3");
+    const ops = [op(source, dest, match)];
+    const s = session();
+    await s.execute(ops);
+    await s.saveHistory(ops);
+    await writeFile(source, "occupied");
+
+    const failed = await undoLastRename(config);
+    expect(failed.failed).toBe(1);
+    expect(failed.items[0]!.tags).toEqual({ status: "restored" });
+    expect(await readFile(source, "utf8")).toBe("occupied");
+    expect((await readFile(dest)).equals(original)).toBe(true);
+    const remaining = await config.getLastOperations();
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]!.tags).toBeUndefined();
+    expect(remaining[0]!.fingerprint).toEqual(transfer.fingerprintOf(dest));
+
+    await rm(source);
+    const retry = await undoLastRename(config);
+    expect(retry.undone).toBe(1);
+    expect(retry.items[0]!.tags).toBeUndefined();
+    expect((await readFile(source)).equals(original)).toBe(true);
+    expect(existsSync(dest)).toBe(false);
+    expect(await config.loadHistory()).toEqual([]);
+  });
+
   it("keeps the entry for a retry when putting the tags back fails halfway, and the file is unharmed", async () => {
     const source = await fixture("tagged.ogg", "in/a.ogg");
     const original = await readFile(source);
@@ -240,6 +303,7 @@ describe("music tags and transfer modes", () => {
     expect((await readFile(source)).equals(original)).toBe(true);
     expect((await readTags(dest)).values.title).toBe("Bohemian Rhapsody");
 
+    expect(ops[0]!.transfer!.sourceFingerprint).toEqual(transfer.fingerprintOf(source));
     // Undo removes the copy (it is recognized after the tag write).
     const result = await undoLastRename(config);
     expect(result.undone).toBe(1);
@@ -247,30 +311,39 @@ describe("music tags and transfer modes", () => {
     expect((await readFile(source)).equals(original)).toBe(true);
   });
 
-  it("never writes through a hard link", async () => {
+  it("never writes through a hard link", async ({ skip }) => {
     const source = await fixture("tagged.mp3", "in/a.mp3");
     const original = await readFile(source);
     const dest = path.join(dir, "in", "b.mp3");
     const s = session({ transferMode: "hardlink" });
     const ops = [op(source, dest, match)];
     await s.execute(ops);
-    if (ops[0]!.status !== "completed") return; // A volume without hard links (skipped there).
+    if (ops[0]!.status === "skipped" && ops[0]!.errorMessage === transfer.LINK_UNSUPPORTED_MESSAGE) skip();
+    expect(ops[0]!.status).toBe("completed");
     expect(ops[0]!.metadataWrites!.tags).toMatchObject({ status: "not_written", reason: "hard_link" });
     expect((await readFile(source)).equals(original)).toBe(true);
     expect((await readFile(dest)).equals(original)).toBe(true);
   });
 
-  it("leaves a moved file alone when it has other hard links", async () => {
+  it("previews a shared file according to whether the transfer will make an independent copy", async ({ skip }) => {
     const source = await fixture("tagged.mp3", "in/a.mp3");
     const other = path.join(dir, "elsewhere.mp3");
     try {
       await link(source, other);
-    } catch {
-      return; // No hard links on this volume.
+    } catch (error) {
+      if (["ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) skip();
+      throw error;
     }
     const original = await readFile(source);
     const dest = path.join(dir, "in", "b.mp3");
     const ops = [op(source, dest, match)];
+    await session().writeMetadataFor(ops, { preview: true });
+    expect(ops[0]!.metadataWrites!.tags).toMatchObject({ status: "not_written", reason: "shared_data" });
+    await session({ transferMode: "copy" }).writeMetadataFor(ops, { preview: true });
+    expect(ops[0]!.metadataWrites!.tags!.status).toBe("would_write");
+    vi.spyOn(transfer, "crossesVolumes").mockReturnValueOnce(true);
+    await session().writeMetadataFor(ops, { preview: true });
+    expect(ops[0]!.metadataWrites!.tags!.status).toBe("would_write");
     await session().execute(ops);
     expect(ops[0]!.metadataWrites!.tags).toMatchObject({ status: "not_written", reason: "shared_data" });
     expect((await readFile(dest)).equals(original)).toBe(true);
@@ -344,6 +417,45 @@ describe("music tags: what is not written", () => {
 });
 
 describe("a tag write that fails", () => {
+  it("refuses a replacement after transfer and before the first tag read", async () => {
+    const source = await fixture("tagged.mp3");
+    const dest = path.join(dir, "renamed.mp3");
+    const ops = [op(source, dest, match)];
+    const s = session();
+    await s.service.executeRename(ops);
+    const other = await fixture("tagged-v24.mp3");
+    const replacement = await readFile(other);
+    await rename(other, dest);
+    await s.writeMetadataFor(ops);
+    expect(ops[0]!.metadataWrites!.tags).toMatchObject({ status: "failed", reason: "changed_during_write" });
+    expect((await readFile(dest)).equals(replacement)).toBe(true);
+  });
+
+  it("refuses a replacement between the initial tag read and the rewrite", async () => {
+    const file = await fixture("tagged.mp3");
+    const other = await fixture("tagged-v24.mp3");
+    const replacement = await readFile(other);
+    const read = tags.readTags;
+    vi.spyOn(tags, "readTags").mockImplementationOnce(async (file) => {
+      const parsed = await read(file);
+      await rename(other, file);
+      return parsed;
+    });
+    const { result } = await writeTrackTags(file, match);
+    expect(result).toMatchObject({ status: "failed", reason: "changed_during_write" });
+    expect((await readFile(file)).equals(replacement)).toBe(true);
+  });
+
+  it("checks the recorded fingerprint inside tag restoration", async () => {
+    const file = await fixture("tagged.mp3");
+    const { restore } = await writeTrackTags(file, match);
+    const other = await fixture("tagged-v24.mp3");
+    const replacement = await readFile(other);
+    await rename(other, file);
+    await expect(restoreTrackTags(file, restore!)).rejects.toMatchObject({ reason: "changed_during_write" });
+    expect((await readFile(file)).equals(replacement)).toBe(true);
+  });
+
   it("leaves the renamed file exactly as it was and reports a typed reason; undo still works", async () => {
     const source = await fixture("tagged.m4a", "in/a.m4a");
     const original = await readFile(source);
@@ -351,7 +463,6 @@ describe("a tag write that fails", () => {
     const s = session();
     const ops = [op(source, dest, match)];
     await s.service.executeRename(ops);
-    const { writeMetadataForOperations } = await import("../src/metadataWrite");
     await writeMetadataForOperations(ops, {
       settings: s.writeMetadata,
       transferMode: "move",
@@ -376,7 +487,6 @@ describe("a tag write that fails", () => {
     const ops = [op(source, dest, match)];
     const s = session();
     await s.service.executeRename(ops);
-    const { writeMetadataForOperations } = await import("../src/metadataWrite");
     await writeMetadataForOperations(ops, {
       settings: s.writeMetadata,
       transferMode: "move",
@@ -413,6 +523,22 @@ describe("history files", () => {
     const history = await config.loadHistory();
     expect(history[0]!.operations[0]).toEqual({ source: "/a/x.mp3", destination: "/a/y.mp3", associatedFiles: [] });
     expect(history[0]!.operations[0]!.tags).toBeUndefined();
+
+    const s = session();
+    const ops = [
+      op(await fixture("tagged.mp3"), path.join(dir, "changed.mp3"), match),
+      op(await fixture("tagged.flac"), path.join(dir, "changed.flac"), { ...match, id: "local" }),
+    ];
+    await s.execute(ops);
+    await s.saveHistory(ops);
+    const result = await undoLastRename(config, { tagHooks: { onWrite: () => { throw new Error("disk full"); } } });
+    expect(result).toMatchObject({ undone: 1, failed: 1 });
+    const pending = await config.loadHistory();
+    expect(pending[1]).toEqual(history[0]);
+    expect(pending[0]!.operations).toHaveLength(1);
+    expect(pending[0]!.operations[0]!.tags).toEqual(ops[0]!.metadataUndo!.tags);
+    expect((await undoLastRename(config)).undone).toBe(1);
+    expect(await config.loadHistory()).toEqual(history);
   });
 
   it("drops a malformed tags record instead of failing", async () => {
@@ -491,6 +617,75 @@ function nfoSettings(conflict = "skip"): Settings {
 }
 
 describe("NFO files", () => {
+  it("requires a complete title in the show folder name", () => {
+    expect(showFolderFor(path.join(dir, "Series", "Season 1", "ER.mkv"), "ER")).toBeUndefined();
+    const folder = path.join(dir, "ER (1994)");
+    expect(showFolderFor(path.join(folder, "Season 1", "Pilot.mkv"), "ER")).toBe(folder);
+  });
+
+  it("protects every associated destination, even when the other video is processed first", async () => {
+    const target = path.join(dir, "New.nfo");
+    await writeFile(target, "mine");
+    const ops = [
+      op("a.mkv", path.join(dir, "New.mkv"), movie, { status: "completed" }),
+      op("b.mp4", path.join(dir, "New.mp4"), movie, {
+        status: "completed",
+        associatedFiles: [{ source: "b.nfo", destination: target, fileType: "nfo" }],
+      }),
+    ];
+    await writeMetadataForOperations(ops, { settings: nfoSettings().writeMetadata, transferMode: "move", overwrite: true });
+    for (const item of ops) expect(item.metadataWrites!.nfo![0]!.reason).toBe("associated_file");
+    expect(await readFile(target, "utf8")).toBe("mine");
+  });
+
+  it("leaves a pre-existing temporary file alone when exclusive creation fails", async () => {
+    const temp = path.join(dir, "already-there");
+    await writeFile(temp, "mine");
+    vi.spyOn(transfer, "temporaryNameFor").mockReturnValueOnce(temp);
+    await expect(writeNfoFile(path.join(dir, "new.nfo"), "new", false)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(temp, "utf8")).toBe("mine");
+  });
+
+  it("publishes an NFO without hard links and refuses a name already taken", async () => {
+    const target = path.join(dir, "new.nfo");
+    const unsupported = Object.assign(new Error("unsupported"), { code: "ENOTSUP" });
+    vi.mocked(link).mockRejectedValueOnce(unsupported).mockRejectedValueOnce(unsupported);
+    expect(await writeNfoFile(target, "ours", false)).toEqual(transfer.fingerprintOf(target));
+    await expect(writeNfoFile(target, "late", false)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(await readFile(target, "utf8")).toBe("ours");
+    expect(await files()).toEqual(["new.nfo"]);
+  });
+
+  it("does not fall back to an overwriting rename on I/O failure", async () => {
+    const code = "EIO";
+    const target = path.join(dir, "new.nfo");
+    vi.mocked(link).mockRejectedValueOnce(Object.assign(new Error(code), { code }));
+    await expect(writeNfoFile(target, "new", false)).rejects.toMatchObject({ code });
+    expect(await files()).toEqual([]);
+  });
+
+  it("rechecks tvshow.nfo after inspecting the show folder", async () => {
+    const target = path.join(dir, "tvshow.nfo");
+    const fingerprint = await writeNfoFile(target, "ours", false);
+    vi.spyOn(nfo, "folderHasVideos").mockImplementationOnce(async () => {
+      await writeFile(target, "edited while scanning");
+      return false;
+    });
+    const outcomes = await undoCreatedFiles([{ path: target, kind: "tvshow", fingerprint }]);
+    expect(outcomes).toMatchObject([{ status: "kept", reason: "changed" }]);
+    expect(await readFile(target, "utf8")).toBe("edited while scanning");
+  });
+
+  it("keeps tvshow.nfo if the show folder cannot be inspected", async () => {
+    const target = path.join(dir, "tvshow.nfo");
+    const fingerprint = await writeNfoFile(target, "ours", false);
+    await writeFile(path.join(dir, "episode.mkv"), "video");
+    vi.mocked(readdir).mockRejectedValueOnce(Object.assign(new Error("denied"), { code: "EACCES" }));
+    const outcomes = await undoCreatedFiles([{ path: target, kind: "tvshow", fingerprint }]);
+    expect(outcomes).toMatchObject([{ status: "failed", message: "denied" }]);
+    expect(await readFile(target, "utf8")).toBe("ours");
+  });
+
   it("writes a movie NFO next to the renamed movie, with valid XML whatever the metadata holds", async () => {
     const source = path.join(dir, "matrix.mkv");
     await writeFile(source, "video");
@@ -638,7 +833,7 @@ describe("NFO files", () => {
     expect(await files()).toEqual(["matrix.mkv"]);
   });
 
-  it.each(["copy", "hardlink"] as const)("writes NFO files next to the new name with %s, leaving the original folder alone", async (mode) => {
+  it.for(["copy", "hardlink"] as const)("writes NFO files next to the new name with %s, leaving the original folder alone", async (mode, { skip }) => {
     const source = path.join(dir, "in", "matrix.mkv");
     await mkdir(path.dirname(source), { recursive: true });
     await writeFile(source, "video");
@@ -646,7 +841,8 @@ describe("NFO files", () => {
     const ops = [op(source, dest, movie)];
     const s = session({ transferMode: mode, settings: nfoSettings() });
     await s.execute(ops);
-    if (ops[0]!.status !== "completed") return; // No hard links on this volume.
+    if (mode === "hardlink" && ops[0]!.status === "skipped" && ops[0]!.errorMessage === transfer.LINK_UNSUPPORTED_MESSAGE) skip();
+    expect(ops[0]!.status).toBe("completed");
     await s.saveHistory(ops);
     expect(await readFile(source, "utf8")).toBe("video");
     expect(existsSync(path.join(dir, "in", "The Matrix (1999).nfo"))).toBe(true);

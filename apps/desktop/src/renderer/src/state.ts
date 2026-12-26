@@ -22,14 +22,11 @@ export type Modal =
   | { kind: "renameResult"; outcome: Extract<RenameOutcome, { kind: "done" }> }
   | { kind: "undoResult"; outcome: Extract<UndoOutcome, { kind: "done" }> }
   | { kind: "error"; title: string; message: string }
-  /** The update dialog, opened by "Check for Updates…"; `sinceCheckId` is the check count when it opened. */
+  /** Only show results from checks newer than `sinceCheckId`. */
   | { kind: "updates"; sinceCheckId: number }
   | { kind: "confirmRestart" }
-  /** "Change Match" for a file in the list. */
   | { kind: "changeMatch"; fileId: number }
-  /** "Edit New Name" for a file in the list. */
   | { kind: "editName"; fileId: number }
-  /** What the watch folders did. */
   | { kind: "watchActivity" };
 
 export interface UiState {
@@ -210,7 +207,6 @@ export function availability(app: AppState | null) {
     add: idle,
     clear: idle && (app?.files.length ?? 0) > 0,
     fetch: idle && (app?.files.length ?? 0) > 0,
-    cancelFetch: app?.busy === "fetching",
     rename: idle && app?.plan === "planned" && pending,
     undo: idle && app?.lastRename != null,
     settings: idle,

@@ -255,13 +255,13 @@ The workflow then:
 1. **Checks** that the tag equals `v` + the version in `apps/desktop/package.json`, and fails otherwise.
 2. **Creates a draft GitHub release** named "TidyTitles *version*" with generated release notes, unless it already exists. A tag containing a hyphen becomes a **prerelease**. Use `-beta.N` (or `-alpha.N`) for prereleases: the updater does not offer other prerelease names (such as `-rc.1`) to beta testers, and `check-update-feed.mjs` rejects them.
 3. **Tests** on macOS, Windows, and Linux: `npm ci`, `npm run build`, `npm run typecheck`, `npm test` (Node 22).
-4. **Packages** on each system, checks the update feed with `scripts/check-update-feed.mjs` (the job fails on a missing or inconsistent file), and uploads the files it lists (replacing files of the same name if the job is re-run). For a beta version:
+4. **Packages** on each system, checks the update feed with `scripts/check-update-feed.mjs` (the job fails on a missing or inconsistent file), and uploads the files it lists (replacing files of the same name only while the release is a draft). For a beta version:
    - macOS: `TidyTitles-<version>-macos-arm64.dmg`, `…-macos-x64.dmg`, `…-macos-arm64.zip`, `…-macos-x64.zip`, a `.blockmap` for each of the four, and `beta-mac.yml`
    - Windows: `TidyTitles-<version>-windows-setup.exe`, `…-windows-setup.exe.blockmap`, and `beta.yml`
    - Linux: `TidyTitles-<version>-x86_64.AppImage` and `beta-linux.yml` (its block map is inside the AppImage)
 
    For a stable version the update-info files are `latest-mac.yml`, `latest.yml`, and `latest-linux.yml`. No two jobs write a file with the same name. `builder-debug.yml` is never uploaded.
-5. **Publishes** the draft once every packaging job and every test job has passed. Until then the release is invisible to the app's updater, so it never sees a half-uploaded release. If a job fails, fix it and re-run the workflow; the draft stays a draft.
+5. **Publishes** the draft once every packaging job and every test job has passed. Until then the release is invisible to the app's updater, so it never sees a half-uploaded release. If a job fails, fix it and re-run the workflow against the draft. Once published, the workflow refuses to replace the release assets. Use a new version for subsequent fixes.
 
 The macOS job signs and notarizes when the signing secrets are set (see [Code signing](#code-signing)) and otherwise builds with an ad-hoc signature, as before.
 

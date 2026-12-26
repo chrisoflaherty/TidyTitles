@@ -16,7 +16,6 @@ export interface ToolbarHandlers {
   onFetch: () => void;
   onCancelFetch: () => void;
   onRename: () => void;
-  onOptions: (options: Partial<RunOptions>) => void;
   /** Open the rename history. */
   onHistory?: () => void;
 }

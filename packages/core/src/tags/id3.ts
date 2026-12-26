@@ -13,9 +13,11 @@
  */
 
 import {
+  TAG_FIELDS,
   TagLayoutError,
+  replaceEntries,
   emptyRaw,
-  formatNumberPair,
+  formatTagValue,
   parseNumberPair,
   parseYear,
   type ByteSource,
@@ -62,8 +64,6 @@ function frameIds(field: TagField, major: number): string[] {
       return ["TCON"];
   }
 }
-
-const FIELDS: readonly TagField[] = ["title", "artist", "album", "albumArtist", "track", "disc", "year", "genre"];
 
 function readSyncsafe(buf: Buffer, offset: number): number | undefined {
   let value = 0;
@@ -230,24 +230,13 @@ function valuesOf(layout: Id3Layout): TagValues {
 }
 
 function fieldOf(id: string, major: number): TagField | undefined {
-  return FIELDS.find((f) => frameIds(f, major).includes(id));
+  return TAG_FIELDS.find((f) => frameIds(f, major).includes(id));
 }
 
 /** The frames that write a field's value. */
 function framesFor(field: TagField, values: TagValues, major: number): Buffer[] {
   const id = frameIds(field, major)[0]!;
-  let text: string | undefined;
-  switch (field) {
-    case "track":
-    case "disc":
-      text = values[field] ? formatNumberPair(values[field]) : undefined;
-      break;
-    case "year":
-      text = values.year !== undefined ? String(values.year) : undefined;
-      break;
-    default:
-      text = values[field];
-  }
+  const text = formatTagValue(field, values);
   return text === undefined || text === "" ? [] : [encodeTextFrame(id, text, major)];
 }
 
@@ -270,22 +259,7 @@ export async function parseMp3(src: ByteSource): Promise<ParsedTags> {
         const change = changes[field]!;
         return change.kind === "raw" ? change.entries : framesFor(field, change.values, layout.major);
       };
-      const done = new Set<TagField>();
-      const out: Buffer[] = [];
-      for (const frame of layout.frames) {
-        const field = fieldOf(frame.id, layout.major);
-        if (!field || !changes[field]) {
-          out.push(frame.raw);
-          continue;
-        }
-        if (!done.has(field)) {
-          out.push(...replacement(field));
-          done.add(field);
-        }
-      }
-      for (const field of FIELDS) {
-        if (changes[field] && !done.has(field)) out.push(...replacement(field));
-      }
+      const out = replaceEntries(layout.frames, changes, (f) => fieldOf(f.id, layout.major), (f) => f.raw, replacement);
       const content = Buffer.concat(out);
 
       const rest = { kind: "copy" as const, start: layout.tagSize, end: src.size };

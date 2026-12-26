@@ -90,6 +90,10 @@ describe("status presentation", () => {
   it("shows rename results and the not-fetched state", () => {
     expect(operationStatus(undefined, "none").label).toBe("Not fetched");
     expect(operationStatus(op(f, { status: "completed", metadata: { ...matrix, verificationStatus: "auto_matched" } }), "renamed")).toMatchObject({ label: "Renamed", rowTone: "success" });
+    const message = "Associated files: Pilot.en.srt missing";
+    expect(operationStatus(op(f, { status: "completed", errorMessage: message }), "renamed")).toMatchObject({
+      label: "Partial", rowTone: "warning", detail: message,
+    });
     expect(operationStatus(op(f, { status: "failed", errorMessage: "EACCES" }), "renamed")).toMatchObject({ label: "Failed", detail: "EACCES", rowTone: "danger" });
   });
 

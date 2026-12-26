@@ -66,7 +66,7 @@ export type NfoWriteStatus = "written" | "would_write" | "not_written" | "failed
  * Why an NFO was not written:
  * - "exists": a file of that name is already there (and the conflict
  *   strategy is not "overwrite")
- * - "associated_file": the video's own NFO moved with it to that name; it is never replaced
+ * - "associated_file": an associated file in this batch reserves that name
  * - "no_show_folder": the episode is not in a folder of its own show, so
  *   there is nowhere to put `tvshow.nfo`
  * - "write_failed"
@@ -129,11 +129,10 @@ async function writeOneNfo(
   kind: NfoKind,
   target: string,
   content: string,
-  op: RenameOperation,
+  associated: ReadonlySet<string>,
   options: WriteMetadataOptions,
 ): Promise<{ result: NfoWriteResult; created?: CreatedFileRecord }> {
-  const associated = op.associatedFiles.some((a) => key(a.destination) === key(target));
-  if (associated) return { result: { kind, path: target, status: "not_written", reason: "associated_file" } };
+  if (associated.has(key(target))) return { result: { kind, path: target, status: "not_written", reason: "associated_file" } };
   const exists = existsSync(target);
   if (exists && !options.overwrite) return { result: { kind, path: target, status: "not_written", reason: "exists" } };
   if (options.dryRun) return { result: { kind, path: target, status: "would_write", ...(exists ? { replaced: true } : {}) } };
@@ -150,11 +149,6 @@ async function writeOneNfo(
     }
     return { result: { kind, path: target, status: "failed", reason: "write_failed", message: errorText(error) } };
   }
-}
-
-/** The file whose metadata matters: the new name, or the original in a dry run. */
-function fileOf(op: RenameOperation, dryRun: boolean): string {
-  return dryRun ? op.source : op.destination;
 }
 
 /**
@@ -174,6 +168,7 @@ export async function writeMetadataForOperations(
   const eligible = operations.filter(
     (op) => op.status === "completed" || (dryRun && op.status === "pending"),
   );
+  const associated = new Set(operations.flatMap((op) => op.associatedFiles.map((a) => key(a.destination))));
   const showFolders = new Set<string>();
 
   for (const [i, op] of eligible.entries()) {
@@ -182,13 +177,14 @@ export async function writeMetadataForOperations(
     options.progressCallback?.(i + 1, eligible.length, `Writing metadata: ${path.basename(op.destination)}`);
     const results: MetadataWriteResults = {};
     const undo: MetadataUndoRecord = {};
-    const file = fileOf(op, dryRun);
     const mode = op.transfer?.mode ?? options.transferMode;
 
     if (settings.musicTags && metadata.kind === "track") {
-      const { result, restore } = await writeTrackTags(file, metadata, {
+      const { result, restore } = await writeTrackTags(dryRun ? op.source : op.destination, metadata, {
         dryRun,
         transferMode: mode,
+        destination: op.destination,
+        expected: dryRun ? undefined : op.transfer?.fingerprint,
         ...(options.tagHooks ? { hooks: options.tagHooks } : {}),
       });
       results.tags = result;
@@ -205,12 +201,11 @@ export async function writeMetadataForOperations(
         nfo.push(r.result);
         if (r.created) created.push(r.created);
       };
-      // The NFO goes next to the renamed video, under its new name.
       const target = nfoPathFor(op.destination);
       if (metadata.kind === "movie") {
-        add(await writeOneNfo("movie", target, movieNfo(metadata), op, options));
+        add(await writeOneNfo("movie", target, movieNfo(metadata), associated, options));
       } else {
-        add(await writeOneNfo("episode", target, episodeNfo(metadata), op, options));
+        add(await writeOneNfo("episode", target, episodeNfo(metadata), associated, options));
         const folder = showFolderFor(op.destination, metadata.show.title);
         if (!folder) {
           nfo.push({ kind: "tvshow", status: "not_written", reason: "no_show_folder" });
@@ -218,7 +213,7 @@ export async function writeMetadataForOperations(
           showFolders.add(key(folder));
           const show = path.join(folder, "tvshow.nfo");
           // tvshow.nfo is never replaced: other episodes rely on it.
-          add(await writeOneNfo("tvshow", show, tvShowNfo(metadata.show), op, { ...options, overwrite: false }));
+          add(await writeOneNfo("tvshow", show, tvShowNfo(metadata.show), associated, { ...options, overwrite: false }));
         }
       }
       results.nfo = nfo;
@@ -314,11 +309,19 @@ export async function undoCreatedFiles(records: readonly CreatedFileRecord[]): P
       outcomes.push({ ...base, status: "kept", reason: "changed" });
       continue;
     }
-    if (record.kind === "tvshow" && (await folderHasVideos(path.dirname(record.path)))) {
-      outcomes.push({ ...base, status: "kept", reason: "in_use" });
-      continue;
-    }
     try {
+      if (record.kind === "tvshow") {
+        if (await folderHasVideos(path.dirname(record.path))) {
+          outcomes.push({ ...base, status: "kept", reason: "in_use" });
+          continue;
+        }
+        // Walking the show folder may have taken time.
+        const afterScan = fingerprintOf(record.path);
+        if (!afterScan || !unchangedSince(afterScan, record.fingerprint)) {
+          outcomes.push({ ...base, status: "kept", reason: "changed" });
+          continue;
+        }
+      }
       await unlink(record.path);
       outcomes.push({ ...base, status: "removed" });
     } catch (error) {

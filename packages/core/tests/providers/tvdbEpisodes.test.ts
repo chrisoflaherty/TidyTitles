@@ -3,14 +3,11 @@
  * translations, against a scripted TVDB (no network).
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { EpisodeOrderUnavailableError, RateLimitError } from "../../src/errors";
-import { APICache } from "../../src/providers/cache";
 import { TVDBClient, type TVDBClientOptions } from "../../src/providers/tvdb";
 import { mockFetch, queryOf, type RecordedRequest, type Route } from "./mock-fetch";
+import { testCache } from "./test-cache";
 
 const LOGIN: Route = { method: "POST", path: "/v4/login", reply: { json: { data: { token: "t" } } } };
 
@@ -141,6 +138,47 @@ describe("TVDB episode orders", () => {
     expect(error).toMatchObject({ provider: "tvdb", order: "dvd" });
   });
 
+  it("checks an empty unfiltered listing only once without a disk cache", async () => {
+    const { fetch, requests } = tvdb({ listings: { dvd: [] } });
+    const c = client(fetch, { episodeOrder: "dvd" });
+    await expect(c.getEpisodeByAbsoluteNumber(100, 1)).rejects.toBeInstanceOf(EpisodeOrderUnavailableError);
+    await expect(c.getEpisode(100, 1, 1)).rejects.toBeInstanceOf(EpisodeOrderUnavailableError);
+    expect(paths(requests).filter((p) => p.endsWith("/dvd?page=0"))).toHaveLength(1);
+  });
+
+  it("propagates cache errors during an order check", async () => {
+    const { fetch } = tvdb({ listings: { dvd: [] } });
+    const c = client(fetch, {
+      episodeOrder: "dvd",
+      cache: {
+        get(_provider, endpoint, params) {
+          if (endpoint.endsWith("/dvd") && params.season === undefined) throw new Error("cache failed");
+        },
+        set() {},
+      },
+    });
+    await expect(c.getEpisode(100, 1, 1)).rejects.toThrow("cache failed");
+  });
+
+  it("retries failed series and listing requests on the same client", async () => {
+    let shows = 0;
+    let listings = 0;
+    const series = { id: 100, name: "Show", originalLanguage: "eng" };
+    const { fetch } = mockFetch([
+      LOGIN,
+      { path: "/v4/series/100", reply: () => ++shows === 1 ? { status: 503 } : { json: { data: series } } },
+      {
+        path: "/v4/series/100/episodes/official",
+        reply: () => ++listings === 1 ? { status: 503 } : { json: { data: { episodes: official } } },
+      },
+    ]);
+    const c = client(fetch);
+    expect(await c.getShow(100)).toBeUndefined();
+    expect(await c.getEpisode(100, 1, 1)).toBeUndefined();
+    expect((await c.getEpisode(100, 1, 1))?.title).toBe("S1E1");
+    expect([shows, listings]).toEqual([2, 2]);
+  });
+
   it("in absolute order, the episode number is the absolute number, named in season 1", async () => {
     const absolute = [{ id: 2002, seasonNumber: 1, number: 5, name: "Abs five" }];
     const { fetch } = tvdb({ listings: { official, absolute } });
@@ -250,6 +288,23 @@ describe("TVDB air dates and absolute numbers", () => {
     });
   });
 
+  it.each([undefined, null, ""])("never joins two episodes with missing IDs (%s)", async (id) => {
+    const series = "/v4/series/100";
+    const { fetch } = mockFetch([
+      LOGIN,
+      { path: series, reply: { json: { data: { id: 100, originalLanguage: "eng" } } } },
+      {
+        path: series + "/episodes/official",
+        reply: { json: { data: { episodes: [{ id, seasonNumber: 4, number: 2, name: "Unrelated" }] } } },
+      },
+      {
+        path: series + "/episodes/absolute",
+        reply: { json: { data: { episodes: [{ id, seasonNumber: 1, number: 27 }] } } },
+      },
+    ]);
+    expect(await client(fetch).getEpisodeByAbsoluteNumber(100, 27)).toBeUndefined();
+  });
+
   it("names an absolute number in DVD order when that is the order", async () => {
     const official = [...season(1, 2, 1000, 1)];
     const dvd = [
@@ -318,11 +373,12 @@ describe("TVDB translations", () => {
 
   it("fetches the translated listing once for all episodes of a show", async () => {
     const { fetch, requests } = tvdb({ series: anime, listings: { official }, episodeNames, seriesNames });
-    const c = client(fetch, { language: "de-DE" });
-    await Promise.all([c.getEpisode(100, 1, 1), c.getEpisode(100, 1, 1)]);
-    await c.getEpisode(100, 1, 1);
-    expect(paths(requests).filter((p) => p.includes("/episodes/official/deu"))).toHaveLength(1);
-    expect(paths(requests).filter((p) => p.includes("/series/100/translations/deu"))).toHaveLength(1);
+    const c = client(fetch, { language: "en-US" });
+    const pair = await Promise.all([c.getEpisode(100, 1, 1), c.getEpisode(100, 1, 2)]);
+    expect(pair.map((ep) => ep?.title)).toEqual(["English One", "English Two"]);
+    expect((await c.getEpisode(100, 1, 2))?.title).toBe("English Two");
+    expect(paths(requests).filter((p) => p.includes("/episodes/official/eng"))).toHaveLength(1);
+    expect(paths(requests).filter((p) => p.includes("/series/100/translations/eng"))).toHaveLength(1);
   });
 
   it("uses each episode's translation record when the translated listing has no episodes", async () => {
@@ -335,6 +391,42 @@ describe("TVDB translations", () => {
     });
     expect((await client(fetch, { language: "de-DE" }).getEpisode(100, 1, 1))?.title).toBe("Deutsch Eins");
     expect(paths(requests)).toContain("/v4/episodes/11/translations/deu");
+  });
+
+  it("does not assign an unrelated translation to an episode without an ID", async () => {
+    const { fetch } = mockFetch([
+      LOGIN,
+      { path: "/v4/series/100", reply: { json: { data: { id: 100, originalLanguage: "eng" } } } },
+      {
+        path: "/v4/series/100/episodes/official",
+        reply: { json: { data: { episodes: [{ seasonNumber: 1, number: 1, name: "Original" }] } } },
+      },
+      {
+        path: "/v4/series/100/episodes/official/deu",
+        reply: { json: { data: { episodes: [{ seasonNumber: 1, number: 2, name: "Unrelated" }] } } },
+      },
+    ]);
+    expect((await client(fetch, { language: "de-DE" }).getEpisode(100, 1, 1))?.title).toBe("Original");
+  });
+
+  it("falls back for a failed or empty translated listing and retries only failures", async () => {
+    let calls = 0;
+    const { fetch, requests } = mockFetch([
+      LOGIN,
+      { path: "/v4/series/100", reply: { json: { data: { id: 100, originalLanguage: "eng" } } } },
+      { path: "/v4/series/100/episodes/official", reply: { json: { data: { episodes: official } } } },
+      {
+        path: "/v4/series/100/episodes/official/deu",
+        reply: () => ++calls === 1 ? { status: 503 } : { json: { data: { episodes: [] } } },
+      },
+      { path: "/v4/episodes/11/translations/deu", reply: { json: { data: { name: "Deutsch Eins" } } } },
+    ]);
+    const c = client(fetch, { language: "de-DE" });
+    for (let i = 0; i < 3; i++) {
+      expect((await c.getEpisode(100, 1, 1))?.title).toBe("Deutsch Eins");
+    }
+    expect(calls).toBe(2);
+    expect(paths(requests).filter((p) => p === "/v4/episodes/11/translations/deu")).toHaveLength(1);
   });
 
   it("uses search result translations for show names", async () => {
@@ -361,14 +453,8 @@ describe("TVDB translations", () => {
 });
 
 describe("TVDB cache keys by language", () => {
-  let dir: string | undefined;
-  afterEach(() => {
-    if (dir) rmSync(dir, { recursive: true, force: true });
-  });
-
   it("keeps translated responses apart from each other in the file cache", async () => {
-    dir = mkdtempSync(path.join(tmpdir(), "tt-tvdb-lang-"));
-    const cache = new APICache({ cacheDir: dir });
+    const cache = testCache();
     const anime = { originalLanguage: "jpn", nameTranslations: ["eng", "deu", "fra"] };
     const first = tvdb({ series: anime, listings: {}, seriesNames: { deu: "DE", fra: "FR" } });
     expect((await client(first.fetch, { cache, language: "de-DE" }).getShow(100))?.title).toBe("DE");

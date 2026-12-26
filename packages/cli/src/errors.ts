@@ -1,6 +1,5 @@
 /** Errors the CLI raises for itself, each mapped to an exit code in `runCli`. */
 
-/** Exit codes. */
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 /** Bad command-line usage (Click's exit code for usage errors). */

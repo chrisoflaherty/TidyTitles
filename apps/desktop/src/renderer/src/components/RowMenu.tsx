@@ -81,8 +81,6 @@ export function RowMenu({ items, x, y, label, onAction, onClose }: RowMenuProps)
         move("last");
         break;
       case "Escape":
-        onClose(true);
-        break;
       case "Tab":
         onClose(true);
         break;

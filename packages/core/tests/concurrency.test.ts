@@ -39,7 +39,6 @@ describe("Limiter", () => {
     await expect(second).rejects.toThrow("stop");
     release();
     await first;
-    // The slot is free again.
     expect(await limiter.run(async () => "ok")).toBe("ok");
   });
 
@@ -70,6 +69,10 @@ describe("abortable", () => {
 });
 
 describe("mapConcurrent", () => {
+  it.each([0, -1, 1.5, NaN, Infinity])("rejects invalid limit %s", async (limit) => {
+    await expect(mapConcurrent([1], limit, async (x) => x)).rejects.toThrow(RangeError);
+  });
+
   it("keeps input order", async () => {
     const out = await mapConcurrent([30, 10, 20], 3, async (ms, i) => {
       await new Promise((r) => setTimeout(r, ms));

@@ -55,18 +55,21 @@ describe("overwrite strategy within a batch", () => {
     expect(contents.sort()).toEqual(["A", "B"]);
   });
 
-  it("never overwrites a file this batch already renamed", async () => {
+  it.each(["move", "copy", "hardlink"] as const)("%s never overwrites a file this batch already created", async (transferMode) => {
     const a = await touch(dir, "a.mkv", "A");
     const b = await touch(dir, "b.mkv", "B");
     // Two destinations that name the same file (as on a case-insensitive
     // volume): simulate with identical paths, as a plan built elsewhere could.
     const dest = path.join(dir, "Movie.mkv");
+    const info = (name: string) => ({ title: name, mediaType: "movie" as const, rawFilename: name });
     const ops = [
-      createRenameOperation({ source: a, destination: dest, mediaFile: { path: a, parsedInfo: { title: "a", mediaType: "movie", rawFilename: "a.mkv" } } }),
-      createRenameOperation({ source: b, destination: dest, mediaFile: { path: b, parsedInfo: { title: "b", mediaType: "movie", rawFilename: "b.mkv" } } }),
+      createRenameOperation({ source: a, destination: dest, mediaFile: { path: a, parsedInfo: info("a.mkv") } }),
+      createRenameOperation({ source: b, destination: dest, mediaFile: { path: b, parsedInfo: info("b.mkv") } }),
     ];
-    await new FileRenamer({ overwrite: true }).execute(ops);
+    await new FileRenamer({ overwrite: true, transferMode }).execute(ops);
     expect(await readFile(dest, "utf8")).toBe("A");
+    if (transferMode === "move") expect(existsSync(a)).toBe(false);
+    else expect(await readFile(a, "utf8")).toBe("A");
     expect(await readFile(b, "utf8")).toBe("B");
     expect(ops[1]!.status).toBe("skipped");
   });
@@ -184,14 +187,14 @@ describe("history shared by several processes", () => {
     const other = config();
     const newer = [{ source: "/a/one.mkv", destination: "/a/two.mkv", associatedFiles: [] }];
 
+    let saved: Promise<void> | undefined;
     await undoLastRename(cfg, {
       progressCallback: () => {
         // Another process (the CLI or the app) records a rename mid-undo.
-        void other.saveHistory(newer);
+        saved = other.saveHistory(newer);
       },
     });
-    // Let the other save finish.
-    await new Promise((r) => setTimeout(r, 200));
+    await saved;
     const history = await cfg.loadHistory();
     expect(history.map((e) => e.operations)).toEqual([newer]);
   });
@@ -234,7 +237,6 @@ describe("cover art", () => {
   });
 });
 
-
 describe.each(["copy", "hardlink"] as const)("overwrite strategy within a batch, %s mode", (transferMode) => {
   it("never overwrites a file that another operation in the batch still has to transfer", async () => {
     const a = await touch(dir, "Old.Name.2000.mkv", "A");
@@ -251,22 +253,6 @@ describe.each(["copy", "hardlink"] as const)("overwrite strategy within a batch,
     expect(await readFile(a, "utf8")).toBe("A");
     expect(await readFile(b, "utf8")).toBe("B");
     expect(ops[0]!.status).toBe("skipped");
-  });
-
-  it("never overwrites a file this batch already created", async () => {
-    const a = await touch(dir, "a.mkv", "A");
-    const b = await touch(dir, "b.mkv", "B");
-    const dest = path.join(dir, "Movie.mkv");
-    const info = (name: string) => ({ title: name, mediaType: "movie" as const, rawFilename: name });
-    const ops = [
-      createRenameOperation({ source: a, destination: dest, mediaFile: { path: a, parsedInfo: info("a.mkv") } }),
-      createRenameOperation({ source: b, destination: dest, mediaFile: { path: b, parsedInfo: info("b.mkv") } }),
-    ];
-    await new FileRenamer({ overwrite: true, transferMode }).execute(ops);
-    expect(await readFile(dest, "utf8")).toBe("A");
-    expect(await readFile(a, "utf8")).toBe("A");
-    expect(await readFile(b, "utf8")).toBe("B");
-    expect(ops[1]!.status).toBe("skipped");
   });
 
   it("undo after a later rename replaced the result leaves both files", async () => {

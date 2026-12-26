@@ -177,10 +177,9 @@ export function macBundlePath(execPath: string): string {
 
 export function readMacSignature(bundle: string, timeoutMs = 10_000): Promise<MacSignature> {
   return new Promise((resolve) => {
-    execFile("/usr/bin/codesign", ["--display", "--verbose=2", bundle], { timeout: timeoutMs }, (error, stdout, stderr) => {
+    execFile("/usr/bin/codesign", ["--display", "--verbose=2", bundle], { timeout: timeoutMs }, (_error, stdout, stderr) => {
       const text = `${String(stdout ?? "")}\n${String(stderr ?? "")}`;
-      const parsed = parseCodesignDisplay(text);
-      resolve(error && parsed === "unknown" ? "unknown" : parsed);
+      resolve(parseCodesignDisplay(text));
     });
   });
 }

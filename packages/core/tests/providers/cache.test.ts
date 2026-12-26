@@ -81,6 +81,22 @@ describe("timestamp helpers", () => {
     );
   });
 
+  it("rejects impossible calendar dates and offsets", () => {
+    for (const timestamp of [
+      "0000-01-01", "2026-02-30T00:00:00Z", "2025-02-29T12:00:00+01:00",
+      "2024-02-29T12:00:00+24:00", "2024-02-29T12:00:00-00:60", "2024-02-29T12:00:00+99:99",
+    ]) {
+      expect(parsePythonIsoDateTime(timestamp), timestamp).toBeUndefined();
+    }
+  });
+
+  it("keeps years below 100 in both local and offset timestamps", () => {
+    const date = "0001-02-03T04:05:06";
+    for (const suffix of ["", "Z", "+0100"]) {
+      expect(parsePythonIsoDateTime(date + suffix)).toBe(Date.parse(date + suffix));
+    }
+  });
+
   it("parses naive local, UTC, and offset timestamps", () => {
     const local = new Date(2026, 10, 14, 10, 0, 0, 1).getTime();
     expect(parsePythonIsoDateTime("2026-11-14T10:00:00.001500")).toBe(local);

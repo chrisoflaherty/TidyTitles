@@ -1,9 +1,9 @@
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AppController } from "../../src/main/controller";
-import { FakeTVProvider, createFakeSessionOverrides } from "../../src/e2e/fakes";
+import { FakeMovieProvider, FakeTVProvider, createFakeSessionOverrides } from "../../src/e2e/fakes";
 import { EVENTS, type AppState, type MatchSearchOutcome } from "../../src/shared/ipc";
 import { KEYS_TOML, createHarness, type Harness } from "./helpers";
 
@@ -81,7 +81,6 @@ describe("AppController: changing a match", () => {
     const busy = h.events.slice(states).filter((e) => e.channel === EVENTS.state).map((e) => (e.payload as AppState).busy);
     expect(busy).toContain("correcting");
     expect(h.controller.getState().busy).toBeNull();
-    // The search was used; a second choice from it is still allowed (same search).
     expect(h.controller.getState().status.text).toContain("Matched Unknown.Film.2021.mkv to The Matrix Reloaded");
   });
 
@@ -186,6 +185,28 @@ describe("AppController: changing a match", () => {
     });
   });
 
+  it("keeps the newest match search selectable if the earlier one resolves last", async () => {
+    await plan("Unknown.Film.2021.mkv");
+    const id = idOf("Unknown.Film.2021.mkv");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const search = vi.spyOn(FakeMovieProvider.prototype, "searchMovie").mockImplementationOnce(async () => {
+      await gate;
+      return [];
+    });
+    try {
+      const first = h.controller.searchMatches(id, { mediaType: "movie", title: "Other" });
+      const last = results(await h.controller.searchMatches(id, { mediaType: "movie", title: "Inception" }));
+      release();
+      expect(await first).toEqual({ kind: "unavailable" });
+      expect(await h.controller.chooseMatch(last.searchId, 0, { applyToSimilar: false })).toMatchObject({ kind: "applied" });
+      expect(path.basename(opOf("Unknown.Film.2021.mkv").destination)).toBe("Inception (2010).mkv");
+    } finally {
+      release();
+      search.mockRestore();
+    }
+  });
+
   it("refuses stale searches and corrections without a plan", async () => {
     await plan("Unknown.Film.2021.mkv");
     const id = idOf("Unknown.Film.2021.mkv");
@@ -198,7 +219,6 @@ describe("AppController: changing a match", () => {
     expect(await h.controller.chooseMatch(found.searchId, 0, { applyToSimilar: false })).toEqual({ kind: "unavailable" });
     expect(h.controller.getMatchContext(9999)).toEqual({ kind: "unavailable" });
 
-    // After a rename, the plan can no longer be corrected.
     h.controller.clearFiles();
     expect(h.controller.getMatchContext(id)).toEqual({ kind: "unavailable" });
     expect(await h.controller.clearMatch(id)).toEqual({ kind: "unavailable" });
@@ -229,7 +249,7 @@ describe("AppController: editing a new name", () => {
     await plan("Inception.2010.mkv", "Unknown.Film.2021.mkv");
     await writeFile(path.join(h.media, "Taken.mkv"), "keep");
     const id = idOf("Inception.2010.mkv");
-    const before = opOf("Inception.2010.mkv");
+    const before = structuredClone(opOf("Inception.2010.mkv"));
     await expect(h.controller.setFileName(id, "../escape")).resolves.toMatchObject({ kind: "invalid", problem: "invalid_characters" });
     await expect(h.controller.setFileName(id, "  ")).resolves.toMatchObject({ kind: "invalid", problem: "empty" });
     await expect(h.controller.setFileName(id, "Taken")).resolves.toMatchObject({ kind: "invalid", problem: "exists" });

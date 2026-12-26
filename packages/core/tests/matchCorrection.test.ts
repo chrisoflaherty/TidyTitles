@@ -285,6 +285,18 @@ describe("choosing a match", () => {
     expect(corrector.operations).toEqual(before);
   });
 
+  it("identifies the missing part of a numbered range without repeating lookups", async () => {
+    const file = await touch(dir, "Breaking.Bad.S01E01E02.mkv");
+    const tv = new EpisodeTVProvider({}, { [breakingBad.id]: episodesOf(breakingBad, 1) });
+    const { corrector } = await planned(service({ tvProvider: tv }), [file]);
+    const before = structuredClone(corrector.operations);
+    expect(await corrector.chooseMatch(0, corrector.query(0), breakingBad)).toEqual({
+      kind: "episode_not_found", season: 1, episode: 2,
+    });
+    expect(tv.episodeCalls).toEqual([[breakingBad.id, 1, 1], [breakingBad.id, 1, 2]]);
+    expect(corrector.operations).toEqual(before);
+  });
+
   it("asks for numbers when neither the query nor the file name has any", async () => {
     const file = await touch(dir, "Breaking.Bad.mkv");
     const tv = new EpisodeTVProvider({}, { [breakingBad.id]: episodesOf(breakingBad, 3) });
@@ -305,6 +317,47 @@ describe("choosing a match", () => {
     await expect(
       corrector.chooseMatch(0, { mediaType: "tv_episode", title: "Breaking Bad", season: 1, episode: 1 }, breakingBad),
     ).rejects.toThrow("503");
+    expect(corrector.operations).toEqual(before);
+  });
+
+  it("propagates an error on a similar episode without changing any file", async () => {
+    const files = [await touch(dir, "Breaking.Bad.S01E01.mkv"), await touch(dir, "Breaking.Bad.S01E02.mkv")];
+    const error = new ProviderError("TVDB API error: 503");
+    const tv = new EpisodeTVProvider({}, {
+      [breakingBad.id]: { ...episodesOf(breakingBad, 1), "1:2": error },
+    });
+    const { corrector } = await planned(service({ tvProvider: tv }), files);
+    const before = structuredClone(corrector.operations);
+    await expect(
+      corrector.chooseMatch(0, corrector.query(0), breakingBad, { applyToSimilar: true }),
+    ).rejects.toBe(error);
+    expect(corrector.operations).toEqual(before);
+  });
+
+  it.each([0, 1, 2])("starts no further lookups after cancellation at episode %i", async (abortAt) => {
+    const files = [
+      await touch(dir, "Breaking.Bad.S01E01.mkv"),
+      await touch(dir, "Breaking.Bad.S01E02E03.mkv"),
+      await touch(dir, "Breaking.Bad.S01E04.mkv"),
+    ];
+    const tv = new EpisodeTVProvider({}, { [breakingBad.id]: episodesOf(breakingBad, 4) });
+    const { corrector } = await planned(service({ tvProvider: tv, fetchConcurrency: 1 }), files);
+    const before = structuredClone(corrector.operations);
+    const controller = new AbortController();
+    const reason = new Error("cancelled");
+    const getEpisode = tv.getEpisode.bind(tv);
+    tv.getEpisode = async (show, season, number) => {
+      const result = await getEpisode(show, season, number);
+      if (number === abortAt) controller.abort(reason);
+      return result;
+    };
+    if (abortAt === 0) controller.abort(reason);
+    await expect(corrector.chooseMatch(0, corrector.query(0), breakingBad, {
+      applyToSimilar: true, signal: controller.signal,
+    })).rejects.toBe(reason);
+    // Allow any worker still finishing the aborted request to drain its queue.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(tv.episodeCalls.map(([, , number]) => number)).toEqual([1, 2].slice(0, abortAt));
     expect(corrector.operations).toEqual(before);
   });
 
@@ -422,11 +475,17 @@ describe("editing a new name", () => {
     await expect(corrector.setName(0, "The.Matrix.1999")).resolves.toMatchObject({ kind: "applied" });
   });
 
-  it("refuses an existing name even with the overwrite strategy", async () => {
-    const { corrector } = await matrixPlan({ conflictStrategy: "overwrite", fileRenamer: new FileRenamer({ overwrite: true }) });
-    await touch(dir, "Keep Me.mkv", "precious");
+  it.each(["", "..Archive"])("refuses overwriting a typed name in folder %j", async (folder) => {
+    const { corrector } = await matrixPlan({
+      conflictStrategy: "overwrite",
+      fileRenamer: new FileRenamer({ overwrite: true }),
+      templateEngine: new TemplateEngine({ movieTemplate: folder ? `${folder}/{title}` : "{title}" }),
+    });
+    const taken = await touch(path.join(dir, folder), "Keep Me.mkv", "precious");
+    await expect(corrector.editableName(0)).resolves.toMatchObject({ folder });
     await expect(corrector.setName(0, "Keep Me")).resolves.toMatchObject({ kind: "invalid", problem: "exists" });
-    expect(await readFile(path.join(dir, "Keep Me.mkv"), "utf8")).toBe("precious");
+    await corrector.service.executeRename(corrector.operations);
+    expect(await readFile(taken, "utf8")).toBe("precious");
   });
 
   it("has nothing to edit without a match", async () => {

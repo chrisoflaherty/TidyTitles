@@ -5,7 +5,7 @@
  * `fetch` so tests can mock it.
  */
 
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathStem, pathSuffix } from "./associatedFiles";
@@ -136,9 +136,12 @@ export class CoverArtDownloader {
    * (network, non-200 status, filesystem) returns undefined.
    */
   private async download(url: string, destPath: string): Promise<string | undefined> {
-    if (existsSync(destPath) && !this.overwrite) return destPath;
-
     try {
+      if (!this.overwrite) {
+        const existing = statSync(destPath, { throwIfNoEntry: false });
+        if (existing) return existing.isFile() ? destPath : undefined;
+      }
+
       const response = await this.fetchFn(url, {
         redirect: "follow",
         signal: AbortSignal.timeout(this.timeoutMs),
@@ -155,14 +158,13 @@ export class CoverArtDownloader {
       else if (contentType.includes("webp")) ext = ".webp";
       else ext = ".jpg";
 
-      let finalPath = destPath;
-      if (pathSuffix(finalPath).toLowerCase() !== ext) {
-        finalPath = withSuffix(finalPath, ext);
-        // The new name gets the same no-overwrite protection as the requested one.
-        if (existsSync(finalPath) && !this.overwrite) return finalPath;
+      const finalPath = pathSuffix(destPath).toLowerCase() === ext ? destPath : withSuffix(destPath, ext);
+      try {
+        await writeFile(finalPath, body, { flag: this.overwrite ? "w" : "wx" });
+      } catch (error) {
+        if (this.overwrite || (error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
+        return statSync(finalPath).isFile() ? finalPath : undefined;
       }
-
-      await writeFile(finalPath, body);
       return finalPath;
     } catch {
       return undefined;

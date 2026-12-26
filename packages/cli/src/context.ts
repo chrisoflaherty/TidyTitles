@@ -1,5 +1,3 @@
-/** What every command receives. */
-
 import path from "node:path";
 import {
   ConfigService,
@@ -47,7 +45,6 @@ export interface CliDeps {
   watch?: WatchOverrides;
 }
 
-/** Global options. */
 export interface GlobalOptions {
   configDir?: string;
   color?: boolean;
@@ -56,11 +53,9 @@ export interface GlobalOptions {
 export interface CommandContext {
   ui: Ui;
   deps: CliDeps;
-  env: Record<string, string | undefined>;
   stdinIsTTY: boolean;
   programName: string;
   signal: AbortSignal | undefined;
-  /** The config service for the global options. */
   config(globals: GlobalOptions): ConfigService;
 }
 
@@ -79,7 +74,6 @@ export function createContext(deps: CliDeps, ui: Ui): CommandContext {
   return {
     ui,
     deps,
-    env,
     stdinIsTTY: deps.stdinIsTTY ?? false,
     programName: deps.programName ?? "tidytitles",
     signal: deps.signal,

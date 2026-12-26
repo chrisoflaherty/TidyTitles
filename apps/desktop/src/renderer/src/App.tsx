@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useReducer, useRef, useState, type DragEvent } from "react";
 import type { MenuCommand, RunOptions } from "../../shared/ipc";
-import { getApi } from "./api";
 import { EmptyState } from "./components/EmptyState";
 import { FileTable } from "./components/FileTable";
-import { HistoryDialog } from "./components/HistoryDialog";
+import { HistoryDialog, UndoDescription } from "./components/HistoryDialog";
 import { Icon } from "./components/Icon";
 import { ConfirmDialog, ErrorDialog, RenameResultDialog, UndoResultDialog } from "./components/MessageDialogs";
 import { MetadataConfirmNote } from "./components/MetadataReport";
@@ -17,7 +16,7 @@ import { OptionsBar, Toolbar } from "./components/Toolbar";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { UpdateIndicator } from "./components/UpdateIndicator";
 import { outputFolderFor, TRANSFER_LABELS } from "./destination";
-import { formatTimestamp, plural } from "./format";
+import { plural } from "./format";
 import { availability, initialUiState, reducer } from "./state";
 import { WatchActivityDialog } from "./components/WatchActivityDialog";
 import { WatchIndicator } from "./components/WatchIndicator";
@@ -28,7 +27,7 @@ function hasFiles(event: DragEvent): boolean {
 }
 
 export function App() {
-  const api = getApi();
+  const api = window.tidytitles;
   const [ui, dispatch] = useReducer(reducer, initialUiState);
   const uiRef = useRef(ui);
   uiRef.current = ui;
@@ -95,7 +94,6 @@ export function App() {
   // Stable, so the (memoized) file list skips renders that only change the progress.
   const selectFile = useCallback((id: number | null) => dispatch({ type: "selectFile", id }), []);
   const removeFiles = useCallback((ids: number[]) => void api.removeFiles(ids), [api]);
-  // Row actions: correct a match or a new name.
   const rowAction = useCallback(
     (fileId: number, action: RowAction) => {
       const { modal, selection } = uiRef.current;
@@ -114,7 +112,10 @@ export function App() {
   const checkForUpdates = useCallback(() => {
     const { modal, selection, updates } = uiRef.current;
     if (!modal && !selection) {
-      dispatch({ type: "openModal", modal: { kind: "updates", sinceCheckId: updates?.checkId ?? 0 } });
+      // A manual check joins a running check or download without changing its ID.
+      const joining = updates?.status.kind === "checking" || updates?.status.kind === "downloading";
+      const sinceCheckId = joining ? updates.checkId - 1 : (updates?.checkId ?? 0);
+      dispatch({ type: "openModal", modal: { kind: "updates", sinceCheckId } });
     }
     void api.checkForUpdates();
   }, [api]);
@@ -147,16 +148,9 @@ export function App() {
     else if (outcome.kind === "error") showError("Couldn’t Rename Files", outcome.message);
   };
 
-  const doUndo = async () => {
+  const doUndo = async (timestamp?: string) => {
     dispatch({ type: "closeModal" });
-    const outcome = await api.undo();
-    if (outcome.kind === "done") dispatch({ type: "openModal", modal: { kind: "undoResult", outcome } });
-    else if (outcome.kind === "error") showError("Couldn’t Undo", outcome.message);
-  };
-
-  const doUndoEntry = async (timestamp: string) => {
-    dispatch({ type: "closeModal" });
-    const outcome = await api.undoEntry(timestamp);
+    const outcome = await (timestamp === undefined ? api.undo() : api.undoEntry(timestamp));
     if (outcome.kind === "done") dispatch({ type: "openModal", modal: { kind: "undoResult", outcome } });
     else if (outcome.kind === "error") showError("Couldn’t Undo", outcome.message);
   };
@@ -232,11 +226,11 @@ export function App() {
   const [seenActivity, setSeenActivity] = useState(0);
   // Files that finished arriving follow the drop rules too: taken only when a
   // drop would be accepted; otherwise they wait in main.
-  const watchWaiting = watch?.waiting ?? 0;
+  const watchWaiting = watch?.paused ? 0 : (watch?.waiting ?? 0);
   const appBusy = ui.app?.busy ?? null;
   useEffect(() => {
-    if (watchWaiting > 0 && canDrop()) void api.takeWatchArrivals(true);
-  }, [api, watchWaiting, appBusy, ui.modal, ui.selection]);
+    if (loaded && watchWaiting > 0 && canDrop()) void api.takeWatchArrivals(true);
+  }, [api, loaded, watchWaiting, appBusy, ui.modal, ui.selection]);
   const openWatchActivity = useCallback(() => {
     const { modal, selection } = uiRef.current;
     if (!modal && !selection) dispatch({ type: "openModal", modal: { kind: "watchActivity" } });
@@ -283,7 +277,6 @@ export function App() {
             onFetch: () => void fetchMetadata(),
             onCancelFetch: cancelFetch,
             onRename: askRename,
-            onOptions: setOptions,
             onHistory: openHistory,
           }}
         />
@@ -408,7 +401,7 @@ export function App() {
         <HistoryDialog
           busy={app.busy !== null}
           onClose={() => dispatch({ type: "closeModal" })}
-          onUndo={(entry) => void doUndoEntry(entry.timestamp)}
+          onUndo={(entry) => void doUndo(entry.timestamp)}
         />
       )}
       {ui.modal?.kind === "confirmRename" && (
@@ -459,12 +452,7 @@ export function App() {
           onCancel={() => dispatch({ type: "closeModal" })}
           testId="confirm-undo"
         >
-          <p>
-            Move {plural(app.lastRename.operations, "file")}
-            {app.lastRename.files > app.lastRename.operations ? ` (${plural(app.lastRename.files, "file")} including associated files)` : ""} back to
-            their original names.
-          </p>
-          <p className="muted">Renamed {formatTimestamp(app.lastRename.timestamp)}.</p>
+          <UndoDescription entry={app.lastRename} />
         </ConfirmDialog>
       )}
       {ui.modal?.kind === "renameResult" && (

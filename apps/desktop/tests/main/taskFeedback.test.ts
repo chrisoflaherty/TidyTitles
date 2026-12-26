@@ -45,7 +45,7 @@ function summary(over: Partial<OperationSummary> = {}): OperationSummary {
   return { total: 0, pending: 0, completed: 0, failed: 0, skipped: 0, ...over } as OperationSummary;
 }
 
-function renameDone(over: Partial<OperationSummary> = {}, associatedRenamed = 0): RenameOutcome {
+function renameDone(over: Partial<OperationSummary> = {}, associatedRenamed = 0): Extract<RenameOutcome, { kind: "done" }> {
   return {
     kind: "done",
     summary: summary(over),
@@ -129,6 +129,14 @@ describe("notification text", () => {
     });
   });
 
+  it.each([["copy", "copied"], ["hardlink", "linked"]] as const)("reports associated files in %s mode", (transferMode, verb) => {
+    const outcome = { ...renameDone({ completed: 1 }, 1), transferMode, historyError: "disk full" };
+    const notification = renameNotification(outcome);
+    expect(notification?.title).toBe("Rename Finished with Errors");
+    expect(notification?.body).toContain(`associated file ${verb}`);
+    expect(notification?.body).toContain("undo history could not be saved");
+  });
+
   it("reports a failed rename and says nothing for refused ones", () => {
     expect(renameNotification({ kind: "error", message: "Disk full" })).toEqual({
       title: "Couldn’t Rename Files",
@@ -204,8 +212,6 @@ describe("TaskFeedback", () => {
     feedback.onProgress(progress("rename", 2, 3));
     feedback.reapply();
     expect(sink.progress.at(-1)).toEqual(sink.progress.at(-2));
-    feedback.reset();
-    expect(sink.last).toEqual({ kind: "none" });
   });
 
   it("notifies only when the window is not focused", () => {

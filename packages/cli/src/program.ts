@@ -7,7 +7,6 @@
 
 import { Argument, Command, CommanderError, InvalidArgumentError, Option } from "commander";
 import {
-  ConfigError,
   EPISODE_ORDERS,
   MEDIA_TYPE_CHOICES,
   MissingApiKeyError,
@@ -120,7 +119,8 @@ What it does:
   default [watch] settle_seconds, normally 10), and it does not have a
   temporary download name (.part, .crdownload, .download, .!qB, .tmp, and
   similar) or a companion such as "Name.mkv.part" next to it. Nothing is ever
-  asked: this command never prompts.
+  asked: this command never prompts. Use absolute folder paths in config.toml.
+  On the command line, relative paths use the current working directory.
 
 Review (the default):
   Nothing is renamed. Each file is reported as "Ready for review" with its new
@@ -154,7 +154,7 @@ Output:
   no_match, lookup_failed, unverified, conflict, template_error,
   transfer_unavailable, rename_failed, not_renamable), unchanged, retry,
   changed, gone, unreadable, folder_missing, folder_restored, folder_error,
-  polling, history_saved, cover_art, stopped, and finally summary.
+  polling, history_saved, history_error, cover_art, stopped, and finally summary.
 
 Ctrl+C stops watching (exit 0); a rename in progress finishes first.
 
@@ -178,6 +178,28 @@ function parseLanguageOption(value: string): string {
   if (!code) throw new InvalidArgumentError('Use a language code such as "en-US", "de-DE", or "ja".');
   return code;
 }
+
+const mediaTypeOption = () =>
+  new Option("-t, --type <type>", "Media type (movie, tv, music, or auto-detect)")
+    .choices(MEDIA_TYPE_CHOICES)
+    .default("auto");
+const outputOption = () =>
+  new Option("-o, --output <dir>", "Output directory for renamed files (overrides the [output] folders)");
+const transferOption = () =>
+  new Option("--transfer <mode>", "How files get their new names: move, copy, or hardlink (default: [output] transfer_mode)")
+    .choices(TRANSFER_MODES);
+const providerOption = () =>
+  new Option("-p, --provider <provider>", "Metadata provider (tmdb, tvdb, musicbrainz, or auto based on config)")
+    .choices(PROVIDER_CHOICES)
+    .default("auto");
+const episodeOrderOption = () =>
+  new Option("--order <order>", "Episode order of season/episode numbers (default: [tv] episode_order)").choices(
+    EPISODE_ORDERS,
+  );
+const languageOption = () =>
+  new Option("--language <code>", "Metadata language, e.g. en-US, de-DE, ja (default: [metadata] language)").argParser(
+    parseLanguageOption,
+  );
 
 /** Program name and options that matter before parsing (colors for error output). */
 function preScan(argv: readonly string[]): { color: boolean } {
@@ -250,36 +272,17 @@ export function createProgram(
     .command("rename")
     .description("Rename media files in PATH (a file or directory).")
     .argument("<path>", "File or directory to process")
-    .addOption(
-      new Option("-t, --type <type>", "Media type (movie, tv, music, or auto-detect)")
-        .choices(MEDIA_TYPE_CHOICES)
-        .default("auto"),
-    )
+    .addOption(mediaTypeOption())
     .option("-r, --recursive", "Scan directories recursively")
-    .option("-o, --output <dir>", "Output directory for renamed files (overrides the [output] folders)")
-    .addOption(
-      new Option("--transfer <mode>", "How files get their new names: move, copy, or hardlink (default: [output] transfer_mode)")
-        .choices(TRANSFER_MODES),
-    )
+    .addOption(outputOption())
+    .addOption(transferOption())
     .option("-n, --dry-run", "Preview changes without renaming")
     .option("-y, --yes", "Skip confirmation prompt")
     .option("-a, --auto-select", "Automatically select first match when multiple results found")
-    .addOption(
-      new Option("-p, --provider <provider>", "Metadata provider (tmdb, tvdb, musicbrainz, or auto based on config)")
-        .choices(PROVIDER_CHOICES)
-        .default("auto"),
-    )
+    .addOption(providerOption())
     .option("-c, --cover-art", "Download cover art (posters/album covers) after renaming")
-    .addOption(
-      new Option("--order <order>", "Episode order of season/episode numbers (default: [tv] episode_order)").choices(
-        EPISODE_ORDERS,
-      ),
-    )
-    .addOption(
-      new Option("--language <code>", "Metadata language, e.g. en-US, de-DE, ja (default: [metadata] language)").argParser(
-        parseLanguageOption,
-      ),
-    )
+    .addOption(episodeOrderOption())
+    .addOption(languageOption())
     .option("--write-tags", "Write the match's tags into renamed music files (default: [write_metadata] music_tags)")
     .option("--no-write-tags", "Do not write tags into music files in this run")
     .option("--write-nfo", "Write NFO files for Kodi, Jellyfin, and Emby (default: [write_metadata] nfo)")
@@ -317,11 +320,10 @@ Without --yes you are asked "Proceed with undo?"; when stdin is not a terminal
 the y/n answer is read from stdin. Exits 1 when any file could not be moved back
 (the history then keeps only those files, so undo can be retried).
 
-Copies and hard links are undone by deleting them; the originals are never
-touched. A file is moved back or deleted only if it is still the file the
-rename produced: one that was replaced or edited since, a copy whose original
-is gone, or (in entries from older versions) a file a later rename touched is
-left in place and reported as "left in place".
+Undo removes a copy only when it can verify that both the copy and the
+original are unchanged. It removes a hard link only if the original name
+still points to the same file. Undo leaves replaced files in place, along
+with files from older entries that a later rename touched.
 
 Examples:
   $ tidytitles undo --list
@@ -333,36 +335,17 @@ Examples:
     .command("watch")
     .description("Watch folders for new media files; report them, or with --auto rename the unambiguous ones.")
     .argument("[folders...]", "Folders to watch (default: [watch] folders in config.toml)")
-    .addOption(
-      new Option("-t, --type <type>", "Media type (movie, tv, music, or auto-detect)")
-        .choices(MEDIA_TYPE_CHOICES)
-        .default("auto"),
-    )
+    .addOption(mediaTypeOption())
     .option("-r, --recursive", "Include subfolders (default: [watch] recursive)")
     .option("--no-recursive", "Only the folders themselves, not their subfolders")
     .option("--auto", "Automatic mode: rename files with exactly one match without asking")
     .option("--existing", "Also process the files already in the folders")
     .option("--settle <seconds>", "Seconds a file must stay unchanged (default: [watch] settle_seconds)", parseSettleSeconds)
-    .option("-o, --output <dir>", "Output directory for renamed files (overrides the [output] folders)")
-    .addOption(
-      new Option("--transfer <mode>", "How files get their new names: move, copy, or hardlink (default: [output] transfer_mode)")
-        .choices(TRANSFER_MODES),
-    )
-    .addOption(
-      new Option("-p, --provider <provider>", "Metadata provider (tmdb, tvdb, musicbrainz, or auto based on config)")
-        .choices(PROVIDER_CHOICES)
-        .default("auto"),
-    )
-    .addOption(
-      new Option("--order <order>", "Episode order of season/episode numbers (default: [tv] episode_order)").choices(
-        EPISODE_ORDERS,
-      ),
-    )
-    .addOption(
-      new Option("--language <code>", "Metadata language, e.g. en-US, de-DE, ja (default: [metadata] language)").argParser(
-        parseLanguageOption,
-      ),
-    )
+    .addOption(outputOption())
+    .addOption(transferOption())
+    .addOption(providerOption())
+    .addOption(episodeOrderOption())
+    .addOption(languageOption())
     .option("--json", "Print one JSON object per line")
     .addHelpText("after", WATCH_HELP)
     .action(
@@ -488,10 +471,6 @@ export async function runCli(argv: readonly string[], deps: CliDeps): Promise<nu
     }
     if (error instanceof MissingApiKeyError) {
       ui.error(missingKeyMessage(error, ctx.programName));
-      return EXIT_ERROR;
-    }
-    if (error instanceof ConfigError) {
-      ui.error(error.message);
       return EXIT_ERROR;
     }
     ui.error(error instanceof Error ? error.message : String(error));

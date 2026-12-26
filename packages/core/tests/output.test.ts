@@ -1,9 +1,10 @@
 /** Output folders: settings, per-kind destinations, and the checks before anything moves. */
 
-import { chmod, mkdir, mkdtemp, readdir, rm, rmdir, writeFile } from "node:fs/promises";
+import type { PathLike, StatOptions } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, rmdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigService, createDefaultSettings, parseSettings, type Settings } from "../src/config";
 import { ConfigError } from "../src/errors";
 import {
@@ -15,6 +16,23 @@ import {
 } from "../src/output";
 import { createSession } from "../src/session";
 import { FakeMovieProvider, FakeMusicParser, FakeTVProvider, breakingBad, matrix, pilot, touch } from "./fakes";
+
+const folders = vi.hoisted(() => ({ errors: new Map<string, string>(), otherVolume: "" }));
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...fs,
+    statSync(file: PathLike, options?: StatOptions) {
+      const code = folders.errors.get(String(file));
+      if (code) throw Object.assign(new Error(code), { code });
+      const info = fs.statSync(file, options);
+      if (file === folders.otherVolume && info) {
+        info.dev = typeof info.dev === "bigint" ? info.dev + 1n : info.dev + 1;
+      }
+      return info;
+    },
+  };
+});
 
 let dir: string;
 let media: string;
@@ -28,6 +46,8 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  folders.errors.clear();
+  folders.otherVolume = "";
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -126,6 +146,17 @@ describe("checkOutputFolder", () => {
     await expect(checkOutputFolder("relative/path", "tv")).rejects.toMatchObject({ reason: "not_absolute" });
   });
 
+  it.each([
+    ["ENOTDIR", "not_directory"],
+    ["EACCES", "not_writable"],
+    ["EIO", "not_writable"],
+  ])("distinguishes %s from a missing configured folder", async (code, reason) => {
+    folders.errors.set(media, code);
+    await expect(checkOutputFolder(media, "tv")).rejects.toMatchObject({
+      reason, kind: "tv", folder: media, cause: { code },
+    });
+  });
+
   it.skipIf(!permissionsApply)("reports a folder that cannot be written to (skipped on Windows and as root)", async () => {
     const locked = path.join(dir, "locked");
     await mkdir(locked);
@@ -148,7 +179,7 @@ describe("sessions with output folders", () => {
     await mkdir(movies);
     await mkdir(shows);
     const movie = await touch(media, "The.Matrix.1999.mkv", "M");
-    const srt = await touch(media, "The.Matrix.1999.en.srt", "S");
+    await touch(media, "The.Matrix.1999.en.srt", "S");
     const episode = await touch(media, "Breaking.Bad.S01E01.mkv", "E");
     const s = await session((settings) => {
       settings.output.movie = movies;
@@ -168,7 +199,6 @@ describe("sessions with output folders", () => {
     await s.execute(ops);
     expect(await names(media)).toEqual([]);
     expect(await names(movies)).toEqual(["The Matrix (1999).en.srt", "The Matrix (1999).mkv"]);
-    void srt;
   });
 
   it("refuses to plan with a missing folder and moves nothing", async () => {
@@ -237,7 +267,18 @@ describe("sessions with output folders", () => {
     const file = await touch(dir, "out");
     const s = await session(() => {}, { outputDir: file });
     await expect(s.plan([movie])).rejects.toMatchObject({ reason: "not_directory", kind: undefined });
-    await writeFile(file, "still here");
+    expect(await readFile(file, "utf8")).toBe("out");
+  });
+
+  it("rejects an inaccessible override while planning", async () => {
+    const movie = await touch(media, "The.Matrix.1999.mkv", "M");
+    const outputDir = path.join(dir, "out");
+    folders.errors.set(outputDir, "EACCES");
+    const s = await session(() => {}, { outputDir });
+    await expect(s.plan([movie])).rejects.toMatchObject({
+      name: "OutputFolderError", reason: "not_writable", folder: outputDir, cause: { code: "EACCES" },
+    });
+    expect(await names(dir)).not.toContain("out");
   });
 });
 
@@ -246,14 +287,16 @@ describe("applyTransferChecks", () => {
     const movie = await touch(media, "The.Matrix.1999.mkv", "M");
     const s = await session(() => {});
     const ops = await s.plan([movie]);
-    // Pretend the destination is on another volume.
-    ops[0]!.destination = path.join(dir, "elsewhere", "x.mkv");
+    folders.otherVolume = path.join(dir, "elsewhere");
+    await mkdir(folders.otherVolume);
+    ops[0]!.destination = path.join(folders.otherVolume, "x.mkv");
     applyTransferChecks(ops, "copy");
     expect(ops[0]!.status).toBe("pending");
-    ops[0]!.status = "skipped";
-    ops[0]!.skipReason = "cross_device_link";
+    applyTransferChecks(ops, "hardlink");
+    expect(ops[0]).toMatchObject({ status: "skipped", skipReason: "cross_device_link" });
     applyTransferChecks(ops, "move");
     expect(ops[0]).toMatchObject({ status: "pending" });
     expect(ops[0]!.skipReason).toBeUndefined();
+    expect(ops[0]!.errorMessage).toBeUndefined();
   });
 });

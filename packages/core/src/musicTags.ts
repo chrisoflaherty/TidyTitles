@@ -22,9 +22,9 @@ import {
   TagLayoutError,
   applyTagChanges,
   canWriteTags,
-  formatNumberPair,
+  fingerprintFromStat,
+  formatTagValue,
   readTags,
-  setMtimeNs,
   type FieldChanges,
   type ParsedTags,
   type RewriteHooks,
@@ -32,7 +32,7 @@ import {
   type TagFormat,
   type TagValues,
 } from "./tags/index";
-import type { FileFingerprint } from "./transfer";
+import { crossesVolumes, unchangedSince, type FileFingerprint } from "./transfer";
 
 export type { TagField, TagFormat, TagValues } from "./tags/index";
 
@@ -111,7 +111,7 @@ function text(value: string | undefined): string | undefined {
   return v ? v : undefined;
 }
 
-/** The values a provider match has. Empty for a match built from the file's tags. */
+/** The usable values on a track. Only provider matches are eligible for writing. */
 export function tagValuesFromTrack(track: Track): TagValues {
   const values: TagValues = {};
   const title = text(track.title);
@@ -144,18 +144,6 @@ export function isProviderTrack(track: Track): boolean {
   return track.id !== "local";
 }
 
-function display(field: TagField, values: TagValues): string | undefined {
-  switch (field) {
-    case "track":
-    case "disc":
-      return values[field] ? formatNumberPair(values[field]) : undefined;
-    case "year":
-      return values.year !== undefined ? String(values.year) : undefined;
-    default:
-      return values[field];
-  }
-}
-
 /**
  * The fields to write: those the match has whose value differs from the
  * file's. Returns the values to write (a missing track or disc total keeps
@@ -165,8 +153,8 @@ export function diffTagValues(current: TagValues, desired: TagValues): { values:
   const values: TagValues = {};
   const changes: TagChange[] = [];
   const note = (field: TagField) => {
-    const change: TagChange = { field, to: display(field, values)! };
-    const from = display(field, current);
+    const change: TagChange = { field, to: formatTagValue(field, values)! };
+    const from = formatTagValue(field, current);
     if (from !== undefined) change.from = from;
     changes.push(change);
   };
@@ -208,6 +196,10 @@ export interface WriteTrackTagsOptions {
   dryRun?: boolean;
   /** "hardlink": never write (the original would change too). */
   transferMode?: "move" | "copy" | "hardlink";
+  /** Planned output, to distinguish same-volume moves from independent copies in a preview. */
+  destination?: string;
+  /** The file the transfer placed at this path. */
+  expected?: FileFingerprint;
   hooks?: RewriteHooks;
 }
 
@@ -227,11 +219,14 @@ export async function writeTrackTags(
   const desired = tagValuesFromTrack(track);
   let current: ParsedTags;
   let nlink: bigint;
-  let mtimeNs: string;
+  let expected: FileFingerprint;
   try {
     const s = await lstat(file, { bigint: true });
     nlink = s.nlink;
-    mtimeNs = String(s.mtimeNs);
+    expected = fingerprintFromStat(s);
+    if (!s.isFile() || (options.expected && !unchangedSince(expected, options.expected))) {
+      throw new RewriteError("changed_during_write", "The file changed before its tags could be read");
+    }
     current = await readTags(file);
   } catch (error) {
     return { result: failure(error) };
@@ -239,18 +234,22 @@ export async function writeTrackTags(
   const { values, changes } = diffTagValues(current.values, desired);
   const format = current.format;
   if (changes.length === 0) return { result: { status: "unchanged", changes: [], format } };
+  if (nlink > 1n) {
+    const independent = options.dryRun &&
+      (options.transferMode === "copy" || (options.destination && crossesVolumes(file, options.destination)));
+    if (!independent) return { result: { status: "not_written", reason: "shared_data", changes: [], format } };
+  }
   if (options.dryRun) return { result: { status: "would_write", changes, format } };
-  if (nlink > 1n) return { result: { status: "not_written", reason: "shared_data", changes: [], format } };
 
   const fieldChanges: FieldChanges = {};
   for (const c of changes) fieldChanges[c.field] = { kind: "value", values };
   try {
-    const { before, fingerprint } = await applyTagChanges(file, () => fieldChanges, { hooks: options.hooks });
+    const { before, fingerprint } = await applyTagChanges(file, () => fieldChanges, { expected, hooks: options.hooks });
     const fields: TagRestoreRecord["fields"] = {};
     for (const c of changes) fields[c.field] = before.raw[c.field].map((b) => b.toString("base64"));
     return {
       result: { status: "written", changes, format },
-      restore: { format, regionSize: before.regionSize, fields, mtimeNs, fingerprint },
+      restore: { format, regionSize: before.regionSize, fields, mtimeNs: expected.mtimeNs, fingerprint },
     };
   } catch (error) {
     return { result: { ...failure(error), format } };
@@ -259,32 +258,28 @@ export async function writeTrackTags(
 
 /**
  * Put back the tags a write replaced. The file must be the one the write
- * produced (checked by the caller). Afterward the modification time is set
- * back to what it was before the write. Returns the file's new fingerprint.
+ * produced. When provided, its recorded fingerprint is checked again at
+ * rewrite time. Returns the restored file's fingerprint, with its original
+ * modification time where the filesystem supports it.
  * @throws TagLayoutError, RewriteError, or a filesystem error; the file is
  *   then as it was.
  */
 export async function restoreTrackTags(
   file: string,
-  record: Pick<TagRestoreRecord, "format" | "regionSize" | "fields" | "mtimeNs">,
+  record: Omit<TagRestoreRecord, "fingerprint"> & { fingerprint?: FileFingerprint },
   hooks?: RewriteHooks,
 ): Promise<FileFingerprint> {
   const changes: FieldChanges = {};
   for (const [field, entries] of Object.entries(record.fields) as [TagField, string[]][]) {
     changes[field] = { kind: "raw", entries: entries.map((e) => Buffer.from(e, "base64")) };
   }
-  let { fingerprint } = await applyTagChanges(
+  const { fingerprint } = await applyTagChanges(
     file,
     (current) => {
       if (current.format !== record.format) throw new TagLayoutError("The file is no longer in the format its tags were written in");
       return changes;
     },
-    { targetRegionSize: record.regionSize, ...(hooks ? { hooks } : {}) },
+    { expected: record.fingerprint, targetRegionSize: record.regionSize, restoreMtimeNs: record.mtimeNs, hooks },
   );
-  if (record.mtimeNs) {
-    await setMtimeNs(file, record.mtimeNs);
-    const s = await lstat(file, { bigint: true });
-    fingerprint = { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
-  }
   return fingerprint;
 }

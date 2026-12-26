@@ -37,17 +37,16 @@ describe("InflightRequests", () => {
       return Promise.resolve(calls);
     };
     const [a, b] = [inflight.run("k", start), inflight.run("k", start)];
-    expect(inflight.size).toBe(1);
     expect(await a).toBe(1);
     expect(await b).toBe(1);
-    expect(inflight.size).toBe(0);
     expect(await inflight.run("k", start)).toBe(2);
   });
 
   it("shares a rejection too, then lets the next call try again", async () => {
     const inflight = new InflightRequests<number>();
-    const failing = () => Promise.reject(new Error("down"));
+    const failing = vi.fn(() => Promise.reject(new Error("down")));
     const results = await Promise.allSettled([inflight.run("k", failing), inflight.run("k", failing)]);
+    expect(failing).toHaveBeenCalledTimes(1);
     expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
     expect(await inflight.run("k", () => Promise.resolve(7))).toBe(7);
   });
@@ -106,6 +105,18 @@ describe("identical requests in flight share one network call", () => {
     ]);
     expect(requests).toHaveLength(1);
     expect(results.map((r) => r[0]?.id)).toEqual(["r1", "r1", "r1"]);
+  });
+});
+
+it("reports a timeout while reading the body as a transport failure", async () => {
+  const cause = new DOMException("Request aborted", "TimeoutError");
+  const response = new Response();
+  vi.spyOn(response, "json").mockRejectedValue(cause);
+  const client = new TMDBClient({ apiKey: V3_KEY, fetch: async () => response });
+  await expect(client.searchMovie("Alien")).rejects.toMatchObject({
+    name: "ProviderError",
+    message: expect.stringMatching(/response body.*timed out/i),
+    cause,
   });
 });
 

@@ -1,10 +1,4 @@
-/**
- * Associated file detection and handling.
- *
- * Ported from the original Python app's `core/associated_files.py`.
- */
-
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import type { AssociatedFileType } from "./models";
@@ -97,11 +91,6 @@ export function getExtensionsFromSettings({
   return extensions;
 }
 
-/** All default associated-file extensions. */
-function defaultExtensions(): Set<string> {
-  return getExtensionsFromSettings();
-}
-
 /**
  * Find files associated with a media file.
  *
@@ -115,9 +104,8 @@ function defaultExtensions(): Set<string> {
  */
 export async function findAssociatedFiles(
   mediaPath: string,
-  extensions?: ReadonlySet<string>,
+  extensions: ReadonlySet<string> = getExtensionsFromSettings(),
 ): Promise<AssociatedFile[]> {
-  const exts = extensions ?? defaultExtensions();
   const media = path.normalize(mediaPath);
   const baseName = pathStem(media);
   const parentDir = path.dirname(media);
@@ -126,9 +114,9 @@ export async function findAssociatedFiles(
 
   // Files with the same base name. As in the Python, this existence check
   // follows the filesystem's case rules.
-  for (const ext of exts) {
+  for (const ext of extensions) {
     const potential = path.join(parentDir, `${baseName}${ext}`);
-    if (potential !== media && existsSync(potential)) {
+    if (potential !== media && statSync(potential, { throwIfNoEntry: false })?.isFile()) {
       associated.push({ path: potential, fileType: getFileType(potential) });
     }
   }
@@ -147,7 +135,7 @@ export async function findAssociatedFiles(
 
       if (pathStem(file).startsWith(`${baseName}.`)) {
         const ext = pathSuffix(file).toLowerCase();
-        if (exts.has(ext)) {
+        if (extensions.has(ext) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
           associated.push({ path: file, fileType: getFileType(file) });
         }
       }

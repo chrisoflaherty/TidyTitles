@@ -198,10 +198,7 @@ function nfoToJson(nfo: NfoWriteResult): Record<string, unknown> {
   };
 }
 
-/** Base name of a path. */
-export function base(p: string): string {
-  return path.basename(p);
-}
+export const base = path.basename;
 
 /**
  * How to show a rename destination: the path relative to the folder the file

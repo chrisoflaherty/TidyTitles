@@ -28,13 +28,13 @@ import { abortable, mapConcurrent } from "./concurrency";
 import { checkFileName, stemWithout, type FileNameProblem } from "./customName";
 import {
   mediaFileExtension,
+  type Episode,
   type MatchedMetadata,
   type MediaType,
-  type Movie,
-  type Track,
 } from "./models";
-import { episodeTarget, lookupEpisode, type EpisodeTarget } from "./episodeLookup";
+import { combineEpisodes, episodeTarget, lookupEpisode, type EpisodeTarget } from "./episodeLookup";
 import { isMusicFile } from "./musicParser";
+import type { TVProvider } from "./providers/base";
 import {
   isNullProvider,
   type PlannedMediaFile,
@@ -298,6 +298,26 @@ function tvTarget(file: PlannedMediaFile, query = file.correction?.query): Episo
   return named;
 }
 
+/** Keep the missing number for the correction dialog without retrying an entire range. */
+async function lookupChoice(
+  provider: TVProvider,
+  showId: number,
+  target: EpisodeTarget,
+  signal?: AbortSignal,
+): Promise<Episode | Exclude<ChooseMatchResult, { kind: "applied" }>> {
+  if (target.kind !== "numbered") {
+    return (await lookupEpisode(provider, showId, target, signal)) ?? { kind: "needs_episode" };
+  }
+  const found: Episode[] = [];
+  for (const episode of target.episodes) {
+    signal?.throwIfAborted();
+    const part = await provider.getEpisode(showId, target.season, episode);
+    if (!part) return { kind: "episode_not_found", season: target.season, episode };
+    found.push(part);
+  }
+  return combineEpisodes(found) ?? { kind: "needs_episode" };
+}
+
 interface Snapshot {
   file: PlannedMediaFile;
   matchedMetadata: PlannedMediaFile["matchedMetadata"];
@@ -322,10 +342,6 @@ function restore(saved: Snapshot): void {
     if (saved[key] === undefined) delete file[key];
     else (file as unknown as Record<string, unknown>)[key] = saved[key];
   }
-}
-
-function samePath(a: string, b: string): boolean {
-  return path.normalize(a) === path.normalize(b);
 }
 
 /**
@@ -408,6 +424,7 @@ export class PlanCorrector {
     option: SelectableOption,
     { applyToSimilar = false, signal }: ChooseMatchOptions = {},
   ): Promise<ChooseMatchResult> {
+    signal?.throwIfAborted();
     const file = this.file(index);
     const q = normalizeMatchQuery(query);
 
@@ -417,29 +434,23 @@ export class PlanCorrector {
     if (option.kind === "show") {
       const target = tvTarget(file, q);
       if (!target) return { kind: "needs_episode" };
-      const episode = await abortable(lookupEpisode(this.service.tvProvider, option.id, target), signal);
-      if (!episode) {
-        // A date or an absolute number this show does not have: ask for the numbers.
-        if (target.kind !== "numbered") return { kind: "needs_episode" };
-        return { kind: "episode_not_found", season: target.season, episode: target.episodes[0]! };
-      }
+      const episode = await abortable(lookupChoice(this.service.tvProvider, option.id, target, signal), signal);
+      if (episode.kind !== "episode") return episode;
       updates.push({ index, metadata: { ...episode, verificationStatus: "manual_selection" }, query: q });
 
       if (applyToSimilar) {
         const others = this.similarFiles(index);
         const found = await abortable(
           mapConcurrent(others, this.service.fetchConcurrency, async (j) => {
-            try {
-              return await lookupEpisode(this.service.tvProvider, option.id, tvTarget(this.file(j))!);
-            } catch (error) {
-              if (signal?.aborted) throw error;
-              return undefined;
-            }
+            signal?.throwIfAborted();
+            const target = tvTarget(this.file(j))!;
+            const episode = await lookupEpisode(this.service.tvProvider, option.id, target, signal);
+            return { target, episode };
           }),
           signal,
         );
         others.forEach((j, k) => {
-          const episodeJ = found[k];
+          const { target, episode: episodeJ } = found[k]!;
           if (!episodeJ) {
             unmatched.push(j);
             return;
@@ -451,15 +462,15 @@ export class PlanCorrector {
               mediaType: "tv_episode",
               title: q.title,
               year: q.mediaType === "tv_episode" ? q.year : undefined,
-              season: episodeJ.season,
-              episode: episodeJ.episode,
+              // Resolved numbers would turn a date or absolute range into a manual override.
+              season: target.kind === "numbered" ? target.season : undefined,
+              episode: target.kind === "date" ? undefined : target.episodes[0],
             }),
           });
         });
       }
     } else {
-      const metadata: Movie | Track = { ...(option as Movie | Track), verificationStatus: "manual_selection" };
-      updates.push({ index, metadata, query: q });
+      updates.push({ index, metadata: { ...option, verificationStatus: "manual_selection" }, query: q });
     }
     signal?.throwIfAborted();
 
@@ -504,12 +515,13 @@ export class PlanCorrector {
     const templateName = stemWithout(destination, extension);
     const destDir = this.destinationDirFor(file);
     const folder = path.relative(destDir, path.dirname(destination));
+    const outside = folder === ".." || folder.startsWith(`..${path.sep}`) || path.isAbsolute(folder);
     const customName = file.correction?.customName;
     return {
       name: customName ?? templateName,
       templateName,
       extension,
-      folder: folder.startsWith("..") || path.isAbsolute(folder) ? "" : folder,
+      folder: outside ? "" : folder,
       custom: customName !== undefined,
     };
   }
@@ -542,7 +554,11 @@ export class PlanCorrector {
 
     const destDir = this.destinationDirFor(file);
     const intended = path.join(destDir, editable.folder, check.name + editable.extension);
-    if (!samePath(intended, file.path) && !isCaseOnlyRename(file.path, intended) && existsSync(intended)) {
+    if (
+      path.normalize(intended) !== path.normalize(file.path) &&
+      !isCaseOnlyRename(file.path, intended) &&
+      existsSync(intended)
+    ) {
       return {
         kind: "invalid",
         problem: "exists",

@@ -6,10 +6,10 @@
 
 import { readdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { nodeWatchFileSystem, type WatchClock, type WatchFileSystem, type WatchMode } from "@tidytitles/core";
 import { watchNotification } from "../../src/main/taskFeedback";
-import { WatchManager } from "../../src/main/watchManager";
+import { WATCH_BATCH_SIZE, WatchManager } from "../../src/main/watchManager";
 import { EVENTS, type WatchViewState } from "../../src/shared/ipc";
 import { KEYS_TOML, createHarness, type Harness } from "./helpers";
 
@@ -143,6 +143,68 @@ describe("WatchManager", () => {
     expect(manager.getState().waiting).toBe(0);
   });
 
+  it.each(["review", "automatic"] as const)("reports files excluded by the media filter in %s mode", async (mode) => {
+    const { manager, clock, finished } = await setup({ mode });
+    h.controller.setOptions({ mediaType: "music" });
+    const movie = await h.touch("The.Matrix.mkv");
+    await clock.run(6_000);
+    expect(await manager.take(true)).toEqual({ kind: "done", renamed: 0, review: 0 });
+    expect(h.controller.getState().files).toHaveLength(0);
+    expect(manager.getActivity()[0]).toMatchObject({ kind: "skipped", path: movie, text: expect.stringContaining("filter") });
+    expect(manager.getActivity().some((entry) => entry.kind === "review")).toBe(false);
+    expect(manager.getState().totals).toEqual({ renamed: 0, review: 0, skipped: 1 });
+    expect(finished).toEqual([]);
+  });
+
+  it("leaves the next automatic batch queued when paused during a batch", async () => {
+    const { manager, clock } = await setup({ mode: "automatic" });
+    await Promise.all(Array.from({ length: WATCH_BATCH_SIZE + 1 }, (_, i) => h.touch(`Movie.${i}.mkv`)));
+    await clock.run(10_000);
+    expect(manager.getState().waiting).toBe(WATCH_BATCH_SIZE + 1);
+    const run = vi.spyOn(h.controller, "runWatchBatch").mockImplementation(async (files) => {
+      await manager.setPaused(true);
+      return {
+        outcomes: files.map(({ path }) => ({ path, result: "gone" as const })),
+        operations: [], historySaved: 0, coverArt: [],
+      };
+    });
+    await manager.take(true);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(manager.getState()).toMatchObject({ paused: true, waiting: 1 });
+    await manager.setPaused(false);
+    await manager.take(true);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(manager.getState().waiting).toBe(0);
+  });
+
+  it.each(["review", "off"] as const)("honors an external switch to %s while a file waits", async (choice) => {
+    const { manager, clock } = await setup({ mode: "automatic" });
+    await h.touch("Inception.2010.mkv");
+    await clock.run(6_000);
+    expect(manager.getState().waiting).toBe(1);
+    const settings = await h.config.load();
+    if (choice === "off") settings.watch.enabled = false;
+    else settings.watch.mode = "review";
+    await h.config.save(settings);
+    expect(await manager.take(true)).toEqual({ kind: "done", renamed: 0, review: choice === "review" ? 1 : 0 });
+    expect(await names()).toEqual(["Inception.2010.mkv"]);
+    expect(manager.getState()).toMatchObject({ enabled: choice !== "off", waiting: 0 });
+  });
+
+  it("reports an automatic move when history fails and never queues it for retry", async () => {
+    const { manager, clock, finished } = await setup({ mode: "automatic" });
+    vi.spyOn(h.config, "saveHistory").mockRejectedValueOnce(new Error("disk full"));
+    await h.touch("Inception.2010.mkv");
+    await clock.run(6_000);
+    expect(await manager.take(true)).toEqual({ kind: "done", renamed: 1, review: 0 });
+    expect(finished).toEqual([{ renamed: 1, review: 0 }]);
+    expect(manager.getActivity()[0]).toMatchObject({ kind: "renamed", text: expect.stringContaining("disk full") });
+    expect(h.controller.getState()).toMatchObject({ lastRename: null, status: { tone: "warning" } });
+    expect(await names()).toEqual(["Inception (2010).mkv"]);
+    await clock.run(6_000);
+    expect(manager.getState()).toMatchObject({ waiting: 0, retrying: 0 });
+  });
+
   it("leaves files present at start alone until asked", async () => {
     const { manager, clock } = await setup({ existing: ["Inception.2010.mkv"] });
     await clock.run(10_000);
@@ -175,6 +237,14 @@ describe("WatchManager", () => {
     expect(manager.getState().waiting).toBe(1);
   });
 
+  it("rejects relative roots loaded outside the settings dialog", async () => {
+    const { manager } = await setup();
+    h.controller.currentSettings.watch.folders = ["incoming", h.media];
+    await manager.apply();
+    expect(manager.getState()).toMatchObject({ enabled: false, folders: [] });
+    expect(manager.getActivity()[0]).toMatchObject({ kind: "folder", path: "incoming", text: expect.stringContaining("absolute") });
+  });
+
   it("stops watching when turned off in the settings", async () => {
     const { manager, clock } = await setup();
     const settings = await h.config.load();
@@ -194,6 +264,12 @@ describe("WatchManager", () => {
     await rename(path.join(h.media, "Inception.2010.mkv.part"), path.join(h.media, "Inception.2010.mkv"));
     await clock.run(6_000);
     expect(manager.getState()).toMatchObject({ waiting: 1, temporary: 0 });
+    await rename(path.join(h.media, "Inception.2010.mkv"), path.join(h.media, "Inception.2010.mkv.part"));
+    expect(await manager.take(true)).toEqual({ kind: "done", renamed: 0, review: 0 });
+    await clock.run(6_000);
+    expect(manager.getState()).toMatchObject({ waiting: 0, temporary: 1 });
+    expect(await names()).toEqual(["Inception.2010.mkv.part"]);
+    expect(await h.config.loadHistory()).toEqual([]);
   });
 });
 

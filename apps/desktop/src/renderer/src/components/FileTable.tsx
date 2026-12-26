@@ -94,7 +94,6 @@ function newNameCell(op: PlannedOperation | undefined, plan: AppState["plan"], o
   );
 }
 
-/** One file of the list. */
 interface Item {
   file: FileEntry;
   op: PlannedOperation | undefined;
@@ -321,7 +320,6 @@ export const FileTable = memo(function FileTable({ app, selectedFileId, onSelect
   for (let i = start; i < end; i++) rendered.push(i);
   rendered.push(...pinned.filter((i) => i >= end));
 
-  // The open actions menu.
   const [menu, setMenu] = useState<{ id: number; x: number; y: number } | null>(null);
   const actionable = canCorrect(app) && onAction !== undefined;
   useEffect(() => {
@@ -347,7 +345,6 @@ export const FileTable = memo(function FileTable({ app, selectedFileId, onSelect
     [],
   );
 
-  // Track the viewport.
   const onScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;

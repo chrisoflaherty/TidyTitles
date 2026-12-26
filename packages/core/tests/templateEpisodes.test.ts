@@ -38,12 +38,14 @@ describe("multi-episode names", () => {
   it("lists every number when the episodes are not contiguous", () => {
     const file = multi(ep(1, "A"), ep(3, "C"));
     expect(render("S{season2}E{episode2}", file)).toBe("S01E01E03.mkv");
+    expect(render("S{season2}E<{episode2}>", file)).toBe("S01E01E03.mkv");
     expect(render("{season}x{episode2}", file)).toBe("1x01-03.mkv");
   });
 
   it("applies formatters to each number", () => {
     const file = multi(ep(1, "A"), ep(2, "B"));
     expect(render("S{season2}E{episode|pad:3}", file)).toBe("S01E001-E002.mkv");
+    expect(render("<S{season2}E{episode|pad:3}>", file)).toBe("S01E001-E002.mkv");
     expect(render("{episode_title|upper}", file)).toBe("A & B.mkv");
   });
 

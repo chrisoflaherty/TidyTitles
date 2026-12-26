@@ -109,8 +109,11 @@ describe("existingPaths", () => {
   });
 
   it("looks at no more than the limit", async () => {
-    const many = Array.from({ length: MAX_OPENED_PATHS + 5 }, () => path.join(dir, "a.mkv"));
-    await expect(existingPaths(many)).resolves.toHaveLength(1);
+    const file = path.join(dir, "a.mkv");
+    const last = path.join(dir, "Shows");
+    const many = Array<string>(MAX_OPENED_PATHS - 1).fill(file);
+    many.push(last, path.join(dir, "link.mkv"));
+    await expect(existingPaths(many)).resolves.toEqual([file, last]);
   });
 });
 

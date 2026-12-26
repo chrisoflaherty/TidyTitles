@@ -21,7 +21,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
-  findAssociatedFiles,
   generateAssociatedDestination,
   getExtensionsFromSettings,
   pathStem,
@@ -421,8 +420,6 @@ interface FetchRun {
   decide<T>(index: number, step: () => Promise<T>): Promise<T>;
   /** Mark that file `index` will not decide, so later files need not wait for it. */
   pass(index: number): void;
-  /** The file whose `decide` step is running (steps run one at a time). */
-  deciding(): PlannedMediaFile | undefined;
   /** Album verification shared by the files of one album (see `albumGroupKey`). */
   albumChecks: Map<string, Promise<AlbumCheck>>;
   /** How many files with complete tags share each album key. */
@@ -524,7 +521,6 @@ function samePath(a: string, b: string): boolean {
 // RenameService
 // ---------------------------------------------------------------------------
 
-/** Main service orchestrating the rename workflow. */
 export class RenameService {
   readonly parser: FilenameParser;
   readonly movieProvider: MovieProvider;
@@ -654,6 +650,8 @@ export class RenameService {
 
     for (const [i, mediaFile] of mediaFiles.entries()) {
       const out = outcomes[i]!;
+      delete mediaFile.matchedMetadata;
+      delete mediaFile.correction;
       delete mediaFile.lookupError;
       delete mediaFile.selectionSkipped;
       if (out.matchedMetadata) mediaFile.matchedMetadata = out.matchedMetadata;
@@ -691,8 +689,6 @@ export class RenameService {
       }
     }
 
-    let deciding: PlannedMediaFile | undefined;
-
     return {
       memory: new SelectionMemory(),
       signal,
@@ -702,15 +698,12 @@ export class RenameService {
         try {
           if (index > 0) await abortable(turnDone[index - 1]!, signal);
           signal.throwIfAborted();
-          deciding = mediaFiles[index];
           return await step();
         } finally {
-          deciding = undefined;
           release[index]!();
         }
       },
       pass: (index) => release[index]!(),
-      deciding: () => deciding,
       albumChecks: new Map(),
       albumSizes,
     };
@@ -725,7 +718,7 @@ export class RenameService {
    */
   private async select(
     options: SelectableOption[],
-    filename: string,
+    mediaFile: PlannedMediaFile,
     run: FetchRun,
   ): Promise<SelectionResult> {
     const earlier = run.memory.recall(options);
@@ -734,9 +727,7 @@ export class RenameService {
     let answer: SelectionResult;
     run.progress.hold();
     try {
-      answer = await this.selectionCallback!(options, filename, {
-        path: run.deciding()?.path ?? filename,
-      });
+      answer = await this.selectionCallback!(options, mediaFileName(mediaFile), { path: mediaFile.path });
     } catch (error) {
       throw new SelectionCallbackFailure(error);
     } finally {
@@ -761,7 +752,7 @@ export class RenameService {
       return;
     }
 
-    const choice = await run.decide(index, () => this.select(movies, mediaFileName(mediaFile), run));
+    const choice = await run.decide(index, () => this.select(movies, mediaFile, run));
     if (isValidIndex(choice, movies.length)) {
       out.matchedMetadata = { ...movies[choice]!, verificationStatus: "manual_selection" };
     } else {
@@ -791,7 +782,7 @@ export class RenameService {
       selected = shows[0];
       run.pass(index);
     } else {
-      const choice = await run.decide(index, () => this.select(shows, mediaFileName(mediaFile), run));
+      const choice = await run.decide(index, () => this.select(shows, mediaFile, run));
       if (isValidIndex(choice, shows.length)) {
         selected = shows[choice];
         userSelected = true;
@@ -802,7 +793,7 @@ export class RenameService {
     if (!selected) return;
 
     const showId = selected.id;
-    const episode = await run.net(() => lookupEpisode(this.tvProvider, showId, target));
+    const episode = await run.net(() => lookupEpisode(this.tvProvider, showId, target, run.signal));
     if (episode) {
       out.matchedMetadata = {
         ...episode,
@@ -886,6 +877,7 @@ export class RenameService {
           (r) => normalizeForMatch(r.title) === albumTitle && normalizeForMatch(r.artist.name) === artist,
         );
         if (!release) return { kind: "not_found" };
+        run.signal.throwIfAborted();
         const tracks = await provider.getReleaseTracks!(release.id);
         return { kind: "tracks", tracks };
       })
@@ -938,7 +930,7 @@ export class RenameService {
         return;
       }
 
-      const choice = await this.select(tracks, mediaFileName(mediaFile), run);
+      const choice = await this.select(tracks, mediaFile, run);
       if (isValidIndex(choice, tracks.length)) {
         out.matchedMetadata = { ...tracks[choice]!, verificationStatus: "from_provider" };
         run.memory.rememberAlbum(dir, tracks[choice]!);
@@ -993,7 +985,8 @@ export class RenameService {
   /**
    * Plan rename operations. Files without a match (or whose lookup failed,
    * or whose template fails to render) become "skipped" operations whose
-   * destination is the source, so they stay visible.
+   * destination is the source, so they stay visible. Duplicate destinations
+   * keep their intended path so callers can identify every competing file.
    *
    * @param destinationDir Put renamed files here (one folder, or one per
    *   file); default: next to the original.
@@ -1011,11 +1004,12 @@ export class RenameService {
       mediaFile: PlannedMediaFile,
       skipReason: SkipReason,
       errorMessage: string,
+      destination = mediaFile.path,
     ): PlannedOperation => {
       const op: PlannedOperation = {
         ...createRenameOperation({
           source: mediaFile.path,
-          destination: mediaFile.path,
+          destination,
           mediaFile,
           status: "skipped",
           errorMessage,
@@ -1094,14 +1088,11 @@ export class RenameService {
       const destDir =
         (typeof destinationDir === "function" ? destinationDir(mediaFile) : destinationDir) ??
         path.dirname(mediaFile.path);
-      const newPath = this.resolveDestination(
-        mediaFile.path,
-        path.join(destDir, newName),
-        reserved,
-      );
+      const desired = path.join(destDir, newName);
+      const newPath = this.resolveDestination(mediaFile.path, desired, reserved);
       if (newPath === undefined) {
         operations.push(
-          skipped(mediaFile, "duplicate_destination", DUPLICATE_DESTINATION_MESSAGE),
+          skipped(mediaFile, "duplicate_destination", DUPLICATE_DESTINATION_MESSAGE, desired),
         );
         continue;
       }
@@ -1124,7 +1115,6 @@ export class RenameService {
               newBaseName,
               originalStem,
             );
-            // Associated files always go next to the main file's destination.
             const assocDest = this.resolveDestination(
               assoc.path,
               path.join(path.dirname(newPath), path.basename(generated)),

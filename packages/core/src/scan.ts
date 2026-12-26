@@ -65,11 +65,6 @@ export interface ScanOptions {
   extensions?: ReadonlySet<string>;
 }
 
-/** Python's `sorted(paths)` on strings: plain code-unit order, no locale. */
-function compareCodeUnits(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 async function walk(
   dir: string,
   extensions: ReadonlySet<string>,
@@ -116,7 +111,7 @@ export async function scanDirectory(
   const extensions = options.extensions ?? extensionsForMediaType(options.mediaType);
   const files: string[] = [];
   await walk(path.resolve(directory), extensions, options.recursive ?? false, files);
-  return files.sort(compareCodeUnits);
+  return files.sort();
 }
 
 export interface CollectOptions extends ScanOptions {
@@ -171,5 +166,5 @@ export async function collectMediaFiles(
     }
   }
 
-  return files.sort(compareCodeUnits);
+  return files.sort();
 }

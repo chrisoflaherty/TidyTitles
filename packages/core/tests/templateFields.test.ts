@@ -121,6 +121,24 @@ describe("tags fill what the provider lacks", () => {
     expect(filled.album?.totalDiscs).toBe(2);
   });
 
+  it("uses tag details when the match has no release", () => {
+    const tags = createParsedMusicInfo({ albumArtist: "Various Artists", totalTracks: 12, totalDiscs: 3 });
+    const filled = withTagDetails({ ...track, album: undefined }, tags);
+    expect(one("{album_artist}/{disc_multi}{track2} of {track_total} on {disc_total}").renderTrack(filled))
+      .toBe("Various Artists/206 of 12 on 3");
+    const totalsOnly = withTagDetails({ ...track, album: undefined }, createParsedMusicInfo({ totalTracks: 12 }));
+    expect(one("{album_artist}/{track_total}").renderTrack(totalsOnly)).toBe("Pink Floyd/12");
+  });
+
+  it("falls back to the album artist tag, then track artist, when MusicBrainz has no credit", () => {
+    const album = { ...wall, artist: createArtist({ id: "", name: "Unknown Artist" }) };
+    const noCredit = { ...track, album };
+    const tags = createParsedMusicInfo({ albumArtist: "Various Artists", totalTracks: 2 });
+    const filled = withTagDetails(noCredit, tags);
+    expect(one("{album_artist}/{track_total}").renderTrack(filled)).toBe("Various Artists/26");
+    expect(one("{album_artist}").renderTrack(noCredit)).toBe("Pink Floyd");
+  });
+
   it("never replaces provider values", () => {
     const tags = createParsedMusicInfo({ albumArtist: "Someone Else", genre: "Pop", totalTracks: 1, totalDiscs: 1 });
     const filled = withTagDetails(track, tags);

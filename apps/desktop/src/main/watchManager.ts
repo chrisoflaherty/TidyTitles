@@ -28,17 +28,20 @@ import {
   WatchQueue,
   extensionsForMediaType,
   handledPaths,
-  isInsideOrEqual,
   type PlannedOperation,
   type ReadyFile,
   type Settings,
   type WatchClock,
   type WatchEvent,
   type WatchFileSystem,
+  type WatchFileOutcome,
   type WatchSettings,
 } from "@tidytitles/core";
 import type { WatchActivityEntry, WatchTakeOutcome, WatchViewState } from "../shared/ipc";
 import type { AppController } from "./controller";
+import { plural } from "./counts";
+
+type ReviewFile = Extract<WatchFileOutcome, { result: "review" }>;
 
 /** Files per automatic batch. */
 export const WATCH_BATCH_SIZE = 100;
@@ -58,12 +61,6 @@ export interface WatchManagerOptions {
   /** Watcher timings (tests). */
   timings?: { rescanMs?: number; pollingRescanMs?: number; checkMs?: number; initialBackoffMs?: number };
   platform?: NodeJS.Platform;
-}
-
-const COUNT = new Intl.NumberFormat("en-US");
-
-function plural(n: number, one: string, many = `${one}s`): string {
-  return `${COUNT.format(n)} ${n === 1 ? one : many}`;
 }
 
 /** What makes a running watcher obsolete when it changes. */
@@ -119,6 +116,12 @@ export class WatchManager {
     this.stopWatcher();
     this.queue.clear();
     if (watch.enabled && watch.folders.length > 0) {
+      const invalid = watch.folders.find((folder) => !path.isAbsolute(folder));
+      if (invalid !== undefined) {
+        this.log({ kind: "folder", path: invalid, text: "Watching disabled. Watch folders must use absolute paths." });
+        this.changed();
+        return;
+      }
       this.watcher = new FolderWatcher({
         folders: watch.folders,
         recursive: watch.recursive,
@@ -143,7 +146,7 @@ export class WatchManager {
     const watcher = this.watcher;
     if (!watcher) return;
     await this.history.refresh().catch(() => undefined);
-    if (watcher === this.watcher) await watcher.start();
+    if (watcher === this.watcher && !this.paused) await watcher.start();
   }
 
   private stopWatcher(): void {
@@ -186,7 +189,7 @@ export class WatchManager {
     const watch = this.settings.watch;
     const counts = this.watcher?.counts() ?? { arriving: 0, temporary: 0, existing: 0, queued: 0 };
     return {
-      enabled: watch.enabled && watch.folders.length > 0,
+      enabled: this.watcher !== null,
       paused: this.paused,
       mode: watch.mode,
       folders: this.watcher?.folderInfo() ?? [],
@@ -237,6 +240,10 @@ export class WatchManager {
     if (!accept || this.taking || this.controller.isBusy || this.paused) return { kind: "busy" };
     this.taking = true;
     try {
+      if (watcherKey(this.settings.watch) !== this.key) {
+        await this.apply();
+        return { kind: "nothing" };
+      }
       return this.settings.watch.mode === "automatic" ? await this.takeAutomatic() : await this.takeForReview(this.queue.take(MAX_WATCH_ADD));
     } finally {
       this.taking = false;
@@ -245,28 +252,40 @@ export class WatchManager {
   }
 
   /** Add files to the list and fetch, as if the user had dropped them and clicked Fetch. */
-  private async takeForReview(files: readonly ReadyFile[], renamed = 0, logged = false): Promise<WatchTakeOutcome> {
-    const listed = this.controller.listedPaths();
-    const paths: string[] = [];
-    for (const f of files) {
-      try {
-        await stat(f.path);
-      } catch {
-        this.watcher?.forget(f.path);
-        continue;
-      }
-      if (!listed.has(f.path)) paths.push(f.path);
+  private async takeForReview(files: readonly (ReadyFile | ReviewFile)[], renamed = 0): Promise<WatchTakeOutcome> {
+    const candidates: (ReadyFile | ReviewFile)[] = [];
+    for (const file of files) {
+      if ((await stat(file.path).catch(() => undefined))?.isFile()) candidates.push(file);
+      else this.watcher?.forget(file.path);
     }
-    // Known from now on: renamed later from the list, they are not new files.
-    await this.watcher?.markHandled(paths);
+    const paths = candidates.map((file) => file.path);
     let review = 0;
     if (paths.length > 0) {
-      const added = await this.controller.addPaths(paths, { filterExplicitFiles: true });
-      review = added.added;
-      // Automatic batches already logged why each file waits for review.
-      if (!logged) for (const p of paths) this.log({ kind: "review", path: p, reason: "review_mode", text: "Added to the list for review" });
+      const added = new Set<string>();
+      await this.controller.addPaths(paths, { onAdded: (file) => added.add(file) });
+      review = added.size;
+      for (const file of candidates) {
+        const p = file.path;
+        if (!added.has(p)) {
+          this.totals.skipped += 1;
+          this.log({ kind: "skipped", path: p, text: "Not added for review. Check the media type filter and files already listed." });
+        } else if ("reason" in file) {
+          const { operation, reason, message } = file;
+          this.log({
+            kind: "review",
+            path: p,
+            reason,
+            ...(operation?.status === "pending" && operation.destination !== p ? { destination: operation.destination } : {}),
+            text: `Waiting for review: ${WATCH_REVIEW_TEXT[reason]}${reason === "rename_failed" && message ? ` (${message})` : ""}`,
+          });
+        } else {
+          this.log({ kind: "review", path: p, reason: "review_mode", text: "Added to the list for review" });
+        }
+      }
+      // A skipped arrival must not be re-delivered on every rescan.
+      await this.watcher?.markHandled(paths);
       this.totals.review += review;
-      if (added.added > 0) await this.controller.fetch();
+      if (review > 0) await this.controller.fetch();
     }
     if (renamed > 0 || review > 0) this.options.finished({ renamed, review });
     return { kind: "done", renamed, review };
@@ -274,16 +293,20 @@ export class WatchManager {
 
   private async takeAutomatic(): Promise<WatchTakeOutcome> {
     let renamed = 0;
-    const forReview: ReadyFile[] = [];
-    while (this.queue.size > 0 && !this.disposed) {
+    const forReview: (ReadyFile | ReviewFile)[] = [];
+    while (this.queue.size > 0 && !this.disposed && !this.paused) {
       const batch = this.queue.take(WATCH_BATCH_SIZE);
-      const result = await this.controller.runWatchBatch(batch, "automatic");
+      const result = await this.controller.runWatchBatch(batch);
       if (!result) {
         this.queue.putBack(batch);
+        await this.apply();
+        if (!this.paused && this.settings.watch.mode === "review") {
+          forReview.push(...this.queue.take(MAX_WATCH_ADD));
+        }
         break;
       }
       const byPath = new Map(batch.map((f) => [f.path, f]));
-      await this.watcher?.markHandled(handledPaths(result.outcomes));
+      await this.watcher?.markHandled(handledPaths(result.outcomes.filter((o) => o.result !== "review")));
       const retry: ReadyFile[] = [];
       let retryMessage = "";
       for (const o of result.outcomes) {
@@ -295,18 +318,15 @@ export class WatchManager {
               kind: "renamed",
               path: o.path,
               destination: o.operation.destination,
-              text: `Renamed to ${path.basename(o.operation.destination)}`,
+              text: [
+                `Renamed to ${path.basename(o.operation.destination)}`,
+                o.operation.errorMessage,
+                result.historyError !== undefined ? `Could not save undo history: ${result.historyError}` : undefined,
+              ].filter(Boolean).join(". "),
             });
             break;
           case "review":
-            forReview.push(byPath.get(o.path)!);
-            this.log({
-              kind: "review",
-              path: o.path,
-              reason: o.reason,
-              ...(o.operation?.status === "pending" && o.operation.destination !== o.path ? { destination: o.operation.destination } : {}),
-              text: `Waiting for review: ${WATCH_REVIEW_TEXT[o.reason]}${o.reason === "rename_failed" && o.message ? ` (${o.message})` : ""}`,
-            });
+            forReview.push(o);
             break;
           case "unchanged":
             this.log({ kind: "skipped", path: o.path, text: "Already has its new name" });
@@ -336,8 +356,7 @@ export class WatchManager {
       this.changed();
     }
     // Files that need the user: into the list, fetched for review.
-    const outcome = await this.takeForReview(forReview, renamed, true);
-    return outcome;
+    return this.takeForReview(forReview, renamed);
   }
 
   // -------------------------------------------------------------------------
@@ -396,11 +415,6 @@ export class WatchManager {
       this.emitTimer = null;
       if (!this.disposed) this.options.emit(this.getState());
     }, 200);
-  }
-
-  /** True when `p` is inside a watch folder (tests). */
-  isWatched(p: string): boolean {
-    return this.settings.watch.folders.some((f) => isInsideOrEqual(p, f, this.options.platform));
   }
 }
 

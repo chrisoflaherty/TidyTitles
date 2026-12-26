@@ -61,7 +61,6 @@ export function sealPage(page: Buffer): Buffer {
 }
 
 export interface OggPage {
-  start: number;
   /** Total length: header, segment table, and data. */
   length: number;
   headerType: number;
@@ -72,7 +71,7 @@ export interface OggPage {
 }
 
 /** Parse the page at `buf[offset]`; undefined when the buffer holds less than a page. */
-export function parsePage(buf: Buffer, offset: number, filePosition: number): OggPage | undefined {
+export function parsePage(buf: Buffer, offset: number): OggPage | undefined {
   if (offset + 27 > buf.length) return undefined;
   if (buf.toString("latin1", offset, offset + 4) !== "OggS") throw new TagLayoutError("Lost sync in the Ogg stream");
   if (buf[offset + 4] !== 0) throw new TagLayoutError("Unknown Ogg page version");
@@ -83,7 +82,6 @@ export function parsePage(buf: Buffer, offset: number, filePosition: number): Og
   const length = 27 + segments + dataLength;
   if (offset + length > buf.length) return undefined;
   return {
-    start: filePosition,
     length,
     headerType: buf[offset + 5]!,
     serial: buf.readUInt32LE(offset + 14),
@@ -100,7 +98,7 @@ async function readPage(src: ByteSource, position: number): Promise<OggPage> {
   const table = await src.read(position + 27, segments);
   const dataLength = [...table].reduce((n, v) => n + v, 0);
   const whole = await src.read(position, 27 + segments + dataLength);
-  const page = parsePage(whole, 0, position);
+  const page = parsePage(whole, 0);
   if (!page) throw new TagLayoutError("Truncated Ogg stream");
   return page;
 }
@@ -196,7 +194,6 @@ export async function parseOgg(src: ByteSource): Promise<ParsedTags> {
     }
     pos += page.length;
   }
-  if (current.length > 0) throw new TagLayoutError("Unexpected Ogg header layout");
   const headerEnd = pos;
 
   const magic = codec === "vorbis" ? VORBIS_COMMENT_MAGIC : OPUS_TAGS_MAGIC;
@@ -212,18 +209,22 @@ export async function parseOgg(src: ByteSource): Promise<ParsedTags> {
     values: vorbisValues(vc),
     raw: vorbisRaw(vc),
     regionSize: headerEnd - headerStart,
-    plan(changes: FieldChanges): RewritePlan {
+    plan(changes: FieldChanges, options = {}): RewritePlan {
       const newComment = Buffer.concat([magic, serializeVorbisComments(applyVorbisChanges(vc, changes))]);
       const newPackets = [newComment, ...packets.slice(1)];
       const segments = newPackets.reduce((n, p) => n + Math.floor(p.length / 255) + 1, 0);
-      let pages = paginate(newPackets, serial, firstSeq, pageCount);
-      let seqDelta = 0;
-      if (!pages) {
-        const needed = Math.ceil(segments / 255);
-        pages = paginate(newPackets, serial, firstSeq, needed);
-        if (!pages) throw new TagLayoutError("Could not lay out the Ogg headers");
-        seqDelta = needed - pageCount;
+      // Undo knows the original region size. Each page contributes a fixed
+      // 27-byte header in addition to the packets and one byte per segment.
+      let wanted = pageCount;
+      if (options.targetRegionSize !== undefined) {
+        const payload = newPackets.reduce((n, p) => n + p.length, 0);
+        const original = (options.targetRegionSize - payload - segments) / 27;
+        if (Number.isInteger(original) && original > 0) wanted = original;
       }
+      const pages = paginate(newPackets, serial, firstSeq, wanted)
+        ?? paginate(newPackets, serial, firstSeq, Math.ceil(segments / 255));
+      if (!pages) throw new TagLayoutError("Could not lay out the Ogg headers");
+      const seqDelta = pages.length - pageCount;
       const header = Buffer.concat(pages);
       return {
         segments: [

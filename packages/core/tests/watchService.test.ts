@@ -6,21 +6,20 @@
  * mode renames only what is unambiguous.
  */
 
-import { existsSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigService, createDefaultSettings, type Settings } from "../src/config";
 import { ProviderError } from "../src/errors";
 import { createMovie } from "../src/models";
 import type { MovieProvider } from "../src/providers/base";
 import { MEDIA_EXTENSIONS } from "../src/scan";
 import { RenameSession, undoLastRename } from "../src/session";
-import { automaticBlocker } from "../src/watchBatch";
+import { automaticBlocker, processWatchBatch, watchSessionSettings } from "../src/watchBatch";
 import type { WatchMode } from "../src/watchConfig";
 import type { WatchEvent } from "../src/watchEvents";
-import { nodeWatchFileSystem, type WatchFileSystem } from "../src/watcher";
+import { fileIdentity, nodeWatchFileSystem, type WatchFileSystem } from "../src/watcher";
 import { HistoryIdentities, WatchQueue, WatchService } from "../src/watchService";
 import {
   FakeMovieProvider,
@@ -68,7 +67,6 @@ interface Setup {
   mode?: WatchMode;
   movies?: MovieProvider;
   settings?: Partial<Settings>;
-  recursive?: boolean;
   initialBackoffMs?: number;
 }
 
@@ -80,13 +78,13 @@ function service(setup: Setup = {}): WatchService {
     new FakeMovieProvider({ Inception: [inception], "The Matrix": [matrix, matrixReloaded] });
   const s = new WatchService({
     folders: [inbox],
-    recursive: setup.recursive ?? true,
+    recursive: true,
     mode,
     settleMs: SETTLE,
     extensions: MEDIA_EXTENSIONS,
     excludedFolders: [settings.output.movie, settings.output.tv, settings.output.music],
     createSession: async () =>
-      new RenameSession(mode === "automatic" ? { ...settings, conflictResolution: "skip", overwrite: false } : settings, {
+      new RenameSession(watchSessionSettings(settings, mode), {
         config,
         requireApiKeys: false,
         cache: false,
@@ -150,6 +148,22 @@ describe("automatic mode", () => {
     expect(await names()).toEqual(["Inception.2010.1080p.mkv"]);
   });
 
+  it("reports completed renames separately when saving undo history fails", async () => {
+    const save = vi.spyOn(config, "saveHistory").mockRejectedValue(new Error("history locked"));
+    const s = service({ initialBackoffMs: 100 });
+    await s.start();
+    await writeFile(path.join(inbox, "Inception.2010.mkv"), "original");
+    await run(s, SETTLE * 3);
+    expect(await readFile(path.join(inbox, "Inception (2010).mkv"), "utf8")).toBe("original");
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(ofType("history_saved")).toEqual([]);
+    expect(ofType("history_error")).toEqual([{ type: "history_error", message: "history locked" }]);
+    expect(ofType("renamed")).toHaveLength(1);
+    expect(s.totals.renamed).toBe(1);
+    expect(ofType("retry")).toEqual([]);
+    expect(ofType("looking_up")).toHaveLength(1);
+  });
+
   it("never renames a file with several matches (never the first of several)", async () => {
     const s = service();
     await s.start();
@@ -174,7 +188,7 @@ describe("automatic mode", () => {
     "never renames onto a taken name, whatever the conflict strategy (%s)",
     async (strategy) => {
       await writeFile(path.join(inbox, "Inception (2010).mkv"), "ALREADY HERE");
-      const s = service({ settings: { conflictResolution: strategy } });
+      const s = service({ settings: { conflictResolution: strategy, overwrite: true } });
       await s.start();
       await writeFile(path.join(inbox, "Inception.2010.mkv"), "NEW");
       await run(s, SETTLE + 8_000);
@@ -191,9 +205,12 @@ describe("automatic mode", () => {
     await writeFile(path.join(inbox, "Inception.2010.mkv"), "A");
     await writeFile(path.join(inbox, "Inception.2010.720p.mp4.mkv"), "B");
     await run(s, SETTLE + 8_000);
-    const contents = await Promise.all((await names()).map((n) => readFile(path.join(inbox, n), "utf8")));
-    expect(contents.sort()).toEqual(["A", "B"]);
-    expect(ofType("review").map((e) => e.reason)).toContain("conflict");
+    expect(await names()).toEqual(["Inception.2010.720p.mp4.mkv", "Inception.2010.mkv"]);
+    expect(await readFile(path.join(inbox, "Inception.2010.mkv"), "utf8")).toBe("A");
+    expect(await readFile(path.join(inbox, "Inception.2010.720p.mp4.mkv"), "utf8")).toBe("B");
+    expect(ofType("review").map((e) => e.reason)).toEqual(["conflict", "conflict"]);
+    expect(ofType("renamed")).toEqual([]);
+    expect(await config.loadHistory()).toEqual([]);
   });
 
   it("never renames unconfirmed music tags", async () => {
@@ -244,6 +261,17 @@ describe("automatic mode", () => {
     expect(await names()).toEqual(["Inception (2010).mkv"]);
   });
 
+  it("excludes partial downloads from explicit existing-file processing", async () => {
+    const partial = path.join(inbox, "Inception.2010.mkv.part");
+    await writeFile(partial, "partial");
+    const s = service();
+    await s.start();
+    expect(s.processExisting()).toBe(0);
+    await run(s, SETTLE * 2);
+    expect(await names()).toEqual(["Inception.2010.mkv.part"]);
+    expect(ofType("looking_up")).toEqual([]);
+  });
+
   it("leaves files present at start alone, and processes them when asked", async () => {
     await writeFile(path.join(inbox, "Inception.2010.mkv"), "old");
     const s = service();
@@ -281,7 +309,15 @@ describe("automatic mode", () => {
     const s = service();
     await s.start();
     await writeFile(path.join(inbox, "Inception.2010.mkv"), "x");
-    await writeFile(path.join(inbox, "Inception.2010.en.srt"), "subs");
+    const subtitles = path.join(inbox, "Inception.2010.en.srt");
+    await writeFile(subtitles, "subs");
+    await run(s, SETTLE);
+    await appendFile(subtitles, " still changing");
+    const modified = new Date(clock.now());
+    await utimes(subtitles, modified, modified);
+    await run(s, 8_000);
+    expect(ofType("changed")).toEqual([{ type: "changed", path: path.join(inbox, "Inception.2010.mkv") }]);
+    expect(await names()).toEqual(["Inception.2010.en.srt", "Inception.2010.mkv"]);
     await run(s, SETTLE + 8_000);
     expect(await names()).toEqual(["Inception (2010).en.srt", "Inception (2010).mkv"]);
   });
@@ -312,10 +348,10 @@ describe("automatic mode", () => {
     let down = true;
     let calls = 0;
     const movies: MovieProvider = {
-      async searchMovie() {
+      async searchMovie(title) {
         calls += 1;
         if (down) throw new ProviderError("TMDB API error: 503 Service Unavailable");
-        return [inception];
+        return [title === "Inception" ? inception : matrix];
       },
       async getMovie() {
         return undefined;
@@ -331,7 +367,7 @@ describe("automatic mode", () => {
     expect(first.retryAt - clock.now()).toBeGreaterThan(20_000);
 
     // More files arriving meanwhile wait too: no extra calls before the wait ends.
-    await writeFile(path.join(inbox, "Inception.Again.2010.mkv"), "y");
+    await writeFile(path.join(inbox, "The.Matrix.1999.mkv"), "y");
     await run(s, 20_000);
     expect(calls).toBe(1);
     await run(s, 15_000);
@@ -342,9 +378,7 @@ describe("automatic mode", () => {
 
     down = false;
     await run(s, 65_000);
-    expect(await names()).toContain("Inception (2010).mkv");
-    expect(await names()).toEqual(expect.arrayContaining(["Inception.2010.mkv".replace(".2010.mkv", " (2010).mkv")]));
-    expect(existsSync(path.join(inbox, "Inception.2010.mkv"))).toBe(false);
+    expect(await names()).toEqual(["Inception (2010).mkv", "The Matrix (1999).mkv"]);
   });
 
   it("stops cleanly while a lookup is running, touching nothing", async () => {
@@ -371,6 +405,62 @@ describe("automatic mode", () => {
     release();
     await stopped;
     expect(await names()).toEqual(["Inception.2010.mkv"]);
+  });
+});
+
+describe("automatic transfer checks", () => {
+  async function batch() {
+    const session = new RenameSession(watchSessionSettings(createDefaultSettings(), "automatic"), {
+      config,
+      requireApiKeys: false,
+      cache: false,
+      providers: { movieProvider: new FakeMovieProvider({ Inception: [inception], "The Matrix": [matrix] }) },
+    });
+    const files = await Promise.all(["Inception.2010.mkv", "The.Matrix.1999.mkv"].map(async (name) => {
+      const source = path.join(inbox, name);
+      await writeFile(source, "original");
+      return { path: source, identity: fileIdentity(await diskNoEvents.stat(source)) };
+    }));
+    return { session, files };
+  }
+
+  it("honors cancellation during the last pre-transfer check", async () => {
+    const { session, files } = await batch();
+    const execute = vi.spyOn(session, "execute");
+    const abort = new AbortController();
+    let checks = 0;
+    await expect(processWatchBatch(session, files, {
+      mode: "automatic",
+      settleMs: SETTLE,
+      signal: abort.signal,
+      fs: {
+        async stat(p) {
+          if (p === files[1]!.path && ++checks === 2) abort.abort();
+          return diskNoEvents.stat(p);
+        },
+      },
+    })).rejects.toMatchObject({ name: "AbortError" });
+    expect(execute).not.toHaveBeenCalled();
+    expect(await names()).toEqual(["Inception.2010.mkv", "The.Matrix.1999.mkv"]);
+  });
+
+  it("leaves a source replaced during a later file's checks for a new settle period", async () => {
+    const { session, files } = await batch();
+    let checks = 0;
+    const result = await processWatchBatch(session, files, {
+      mode: "automatic",
+      settleMs: SETTLE,
+      fs: {
+        async stat(p) {
+          if (p === files[1]!.path && ++checks === 2) await writeFile(files[0]!.path, "replacement");
+          return diskNoEvents.stat(p);
+        },
+      },
+    });
+    expect(await readFile(files[0]!.path, "utf8")).toBe("replacement");
+    expect(await names()).toEqual(["Inception.2010.mkv", "The Matrix (1999).mkv"]);
+    expect(result.outcomes).toContainEqual({ path: files[0]!.path, result: "changed" });
+    expect(result.historySaved).toBe(1);
   });
 });
 
@@ -416,6 +506,16 @@ describe("a batch of hundreds of files", () => {
 });
 
 describe("WatchQueue", () => {
+  it("clears both the retry deadline and the backoff when reconfigured", () => {
+    const q = new WatchQueue({ clock, initialBackoffMs: 100 });
+    q.retryLater([{ path: "/old", identity: "1" }]);
+    q.clear();
+    const fresh = [{ path: "/new", identity: "2" }];
+    q.add(fresh);
+    expect(q.take()).toEqual(fresh);
+    expect(q.retryLater(fresh)).toBe(clock.now() + 100);
+  });
+
   it("doubles the wait after each failure in a row, up to the limit, and resets after a success", () => {
     const c = new FakeClock(0);
     const q = new WatchQueue({ clock: c, initialBackoffMs: 1_000, maxBackoffMs: 5_000 });

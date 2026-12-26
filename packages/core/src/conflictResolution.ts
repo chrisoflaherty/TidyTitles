@@ -1,9 +1,3 @@
-/**
- * Conflict resolution strategies for file renaming.
- *
- * Ported from the original Python app's `core/conflict_resolution.py`.
- */
-
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { pathStem, pathSuffix } from "./associatedFiles";

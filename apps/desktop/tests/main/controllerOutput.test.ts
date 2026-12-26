@@ -1,9 +1,9 @@
 /** AppController: output folders, transfer modes, and undo of older history entries. */
 
 import { existsSync } from "node:fs";
-import { mkdir, readdir, readFile, rmdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { KEYS_TOML, createHarness, type Harness } from "./helpers";
 
 let h: Harness;
@@ -17,11 +17,25 @@ const outputToml = (folders: { movie?: string; tv?: string; music?: string }, mo
 async function plan(harness: Harness, names: string[]) {
   for (const name of names) await harness.touch(name);
   await harness.controller.addPaths([harness.media]);
-  const outcome = await harness.controller.fetch();
-  return outcome;
+  return harness.controller.fetch();
 }
 
 describe("AppController: output folders", () => {
+  it("drops the preview when opening Settings loads external changes", async () => {
+    h = await createHarness(KEYS_TOML);
+    await plan(h, ["Inception.2010.mkv"]);
+    await h.controller.getSettingsPayload();
+    expect(h.controller.getState().plan).toBe("planned");
+
+    const folder = path.join(h.dir, "elsewhere");
+    await mkdir(folder);
+    await writeFile(h.config.configFile, outputToml({ movie: folder }));
+    await h.controller.getSettingsPayload();
+    expect(h.controller.getState()).toMatchObject({ plan: "none", output: { movie: folder }, operations: null });
+    expect(await h.controller.rename()).toEqual({ kind: "nothing" });
+    expect(await readdir(h.media)).toEqual(["Inception.2010.mkv"]);
+  });
+
   it("shows the output folders in the state and plans into them", async () => {
     h = await createHarness();
     const movies = path.join(h.dir, "Movies");
@@ -104,6 +118,7 @@ describe("AppController: transfer modes", () => {
     ]);
     expect(h.controller.getState().files.map((f) => f.path)).toEqual(before);
     expect(h.controller.getState().status.text).toMatch(/^Copied 1 file/);
+    expect(h.controller.getState().lastRename?.transfer).toBe("copy");
 
     const undo = await h.controller.undo();
     expect(undo).toMatchObject({ kind: "done", undone: 1, kept: 0 });
@@ -125,6 +140,54 @@ describe("AppController: transfer modes", () => {
 });
 
 describe("AppController: history", () => {
+  it("keeps completed moves visible when undo history could not be written", async () => {
+    h = await createHarness(KEYS_TOML);
+    await plan(h, ["Inception.2010.mkv"]);
+    vi.spyOn(h.config, "saveHistory").mockRejectedValueOnce(new Error("History is locked"));
+    expect(await h.controller.rename()).toMatchObject({
+      kind: "done", summary: { completed: 1 }, historySaved: 0, historyError: "History is locked",
+    });
+    expect(h.controller.getState()).toMatchObject({
+      plan: "renamed", files: [{ name: "Inception (2010).mkv" }], status: { tone: "warning" }, lastRename: null,
+    });
+    expect(await readdir(h.media)).toEqual(["Inception (2010).mkv"]);
+    expect(await h.controller.rename()).toEqual({ kind: "nothing" });
+  });
+
+  it("reports a failed subtitle separately and saves the completed movie for undo", async () => {
+    h = await createHarness(KEYS_TOML);
+    await plan(h, ["Inception.2010.mkv", "Inception.2010.en.srt"]);
+    await rm(path.join(h.media, "Inception.2010.en.srt"));
+    expect(await h.controller.rename()).toMatchObject({
+      kind: "done", summary: { completed: 1, failed: 0 }, associatedRenamed: 0, historySaved: 1,
+      associatedFailures: [{ name: "Inception.2010.mkv", message: expect.stringContaining(".srt") }],
+    });
+    expect(h.controller.getState().status.tone).toBe("warning");
+    expect(await h.controller.undo()).toMatchObject({ kind: "done", undone: 1 });
+    expect(await readdir(h.media)).toEqual(["Inception.2010.mkv"]);
+  });
+
+  it("follows the restored main file when a changed subtitle is left alone", async () => {
+    h = await createHarness(KEYS_TOML);
+    await plan(h, ["Inception.2010.mkv", "Inception.2010.en.srt"]);
+    await h.controller.rename();
+    const newSub = await h.touch("replacement");
+    await rename(newSub, path.join(h.media, "Inception (2010).en.srt"));
+    expect(await h.controller.undo()).toMatchObject({ kind: "done", kept: 1 });
+    expect(h.controller.getState()).toMatchObject({ plan: "none", files: [{ name: "Inception.2010.mkv" }] });
+    expect((await readdir(h.media)).sort()).toEqual(["Inception (2010).en.srt", "Inception.2010.mkv"]);
+  });
+
+  it("does not move the main row back when only a subtitle was restored", async () => {
+    h = await createHarness(KEYS_TOML);
+    await plan(h, ["Inception.2010.mkv", "Inception.2010.en.srt"]);
+    await h.controller.rename();
+    await rm(path.join(h.media, "Inception (2010).mkv"));
+    expect(await h.controller.undo()).toMatchObject({ kind: "done", undone: 1 });
+    expect(h.controller.getState().files[0]?.name).toBe("Inception (2010).mkv");
+    expect(await readdir(h.media)).toEqual(["Inception.2010.en.srt"]);
+  });
+
   it("lists the history and undoes an older entry, leaving the later one", async () => {
     h = await createHarness(KEYS_TOML);
     await plan(h, ["Inception.2010.720p.mkv"]);

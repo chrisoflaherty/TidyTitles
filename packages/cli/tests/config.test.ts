@@ -1,17 +1,13 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { FakePrompter, createSandbox, runIn, writeKeys, type Sandbox } from "./helpers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { FakePrompter, createTestSandbox, runIn, writeKeys, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
 
 beforeEach(async () => {
-  sb = await createSandbox();
-});
-
-afterEach(async () => {
-  await sb.cleanup();
+  sb = await createTestSandbox();
 });
 
 const configFile = () => path.join(sb.configDir, "config.toml");
@@ -67,6 +63,21 @@ describe("config show", () => {
     const r = await config(["show", "--json"], { env: { FILE_RENAMER_API__TMDB_API_KEY: "ENVSECRET" } });
     expect(JSON.parse(r.stdout).apiKeys.tmdb).toBe("configured");
     expect(r.stdout).not.toContain("ENVSECRET");
+  });
+
+  it("--json includes the configured watch settings", async () => {
+    await writeKeys(sb.configDir, {}, `[watch]
+enabled = true
+folders = [${JSON.stringify(sb.media)}]
+recursive = false
+mode = "automatic"
+settle_seconds = 12
+`);
+    const r = await config(["show", "--json"]);
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout).watch).toEqual({
+      enabled: true, folders: [sb.media], recursive: false, mode: "automatic", settleSeconds: 12,
+    });
   });
 
   it("reports a broken config file in one line and exits 1", async () => {
