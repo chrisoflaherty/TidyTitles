@@ -377,6 +377,8 @@ export interface BuildRenameServiceOptions {
   /** Providers to use. Default `buildProviders(settings)`. */
   providers?: Pick<ProviderSet, "movieProvider" | "tvProvider" | "musicProvider">;
   selectionCallback?: SelectionCallback;
+  /** See `RenameServiceOptions.pickExactMatch`. Default false, whatever the settings say. */
+  pickExactMatch?: boolean;
   /** Renamer to use. Default `buildFileRenamer(settings, { dryRun })`. */
   fileRenamer?: FileRenamer;
   dryRun?: boolean;
@@ -405,6 +407,7 @@ export function buildRenameService(
     associatedFilesSettings: { ...settings.associatedFiles },
     conflictStrategy: resolveConflictStrategy(settings),
     selectionCallback: options.selectionCallback,
+    pickExactMatch: options.pickExactMatch,
   });
 }
 
@@ -800,6 +803,13 @@ export interface SessionOptions {
   transferMode?: TransferMode;
   selectionCallback?: SelectionCallback;
   /**
+   * Take the only movie with the file's title and year instead of asking.
+   * Default false, whatever `[metadata] pick_exact_match` says: only the
+   * desktop app's own fetch passes that setting on. The CLI and the watch
+   * folders, which may rename without a review, never do.
+   */
+  pickExactMatch?: boolean;
+  /**
    * Throw MissingApiKeyError (see `checkApiKeys`) when required keys are
    * missing. Default true (Python CLI). Pass false to run with null
    * providers instead (Python GUI).
@@ -942,6 +952,7 @@ export class RenameSession {
     this.service = buildRenameService(settings, {
       providers: this.providers,
       selectionCallback: options.selectionCallback,
+      pickExactMatch: options.pickExactMatch,
       dryRun: this.dryRun,
       transferMode: options.transferMode,
       parser: options.parser,

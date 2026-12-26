@@ -58,6 +58,7 @@
  *
  * [metadata]
  * language = "en-US"          # TMDB language code; TVDB names are translated to match
+ * pick_exact_match = false    # desktop app: do not ask when one movie has the same title and year
  *
  * [write_metadata]
  * music_tags = false          # write the match's tags into renamed music files
@@ -235,6 +236,11 @@ export interface TVSettings {
 export interface MetadataSettings {
   /** Language for titles: a TMDB code such as "en-US" (default) or "de-DE". */
   language: string;
+  /**
+   * Desktop app: when a movie search finds several results, take the only
+   * one with the file's title and year instead of asking. Default false.
+   */
+  pickExactMatch: boolean;
 }
 
 export interface Settings {
@@ -317,6 +323,7 @@ const metadataSchema = z.object({
     .trim()
     .refine(isMetadataLanguageCode, 'must be a language code such as "en-US" or "de"')
     .default(DEFAULT_METADATA_LANGUAGE),
+  pick_exact_match: bool(false),
 });
 
 const writeMetadataSchema = z.object({
@@ -403,7 +410,7 @@ function fromRaw(raw: RawSettings): Settings {
     },
     history: { maxEntries: raw.history.max_entries },
     tv: { episodeOrder: raw.tv.episode_order },
-    metadata: { language: raw.metadata.language },
+    metadata: { language: raw.metadata.language, pickExactMatch: raw.metadata.pick_exact_match },
     writeMetadata: { musicTags: raw.write_metadata.music_tags, nfo: raw.write_metadata.nfo },
     watch: watchFromRaw(raw.watch),
   };
@@ -614,6 +621,7 @@ export function settingsToToml(settings: Settings): string {
     "",
     "[metadata]",
     `language = ${tomlString(s.metadata.language)}`,
+    `pick_exact_match = ${s.metadata.pickExactMatch}`,
     "",
     "[write_metadata]",
     `music_tags = ${s.writeMetadata.musicTags}`,

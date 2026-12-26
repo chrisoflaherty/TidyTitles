@@ -38,8 +38,19 @@ describe("Settings: episode order and metadata language", () => {
     await userEvent.click(screen.getByTestId("settings-save"));
     await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
     const saved = api.saveSettings.mock.calls[0]![0];
-    expect(saved.metadata).toEqual({ language: "ja-JP" });
+    expect(saved.metadata).toEqual({ language: "ja-JP", pickExactMatch: false });
     expect(saved.tv).toEqual({ episodeOrder: "absolute" });
+  });
+
+  it("offers to take an exact movie match without asking, off by default", async () => {
+    const { api } = createFakeApi();
+    await openProviders();
+    const box = screen.getByRole("checkbox", { name: /exactly one result has the same title and year/ }) as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    await userEvent.click(box);
+    await userEvent.click(screen.getByTestId("settings-save"));
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
+    expect(api.saveSettings.mock.calls[0]![0].metadata).toEqual({ language: "en-US", pickExactMatch: true });
   });
 
   it("works out which TV service Auto uses", () => {
@@ -47,6 +58,16 @@ describe("Settings: episode order and metadata language", () => {
     expect(effectiveTvProvider(settings)).toBe("tmdb");
     expect(effectiveTvProvider({ ...settings, api: { ...settings.api, tvdbApiKey: "k" } })).toBe("tvdb");
     expect(effectiveTvProvider({ ...settings, tvProvider: "tmdb", api: { ...settings.api, tvdbApiKey: "k" } })).toBe("tmdb");
+  });
+});
+
+describe("status of an exact match", () => {
+  it("differs from a single result and says how to correct it", () => {
+    const planned = op(file(1, "The Matrix (1999).mkv"));
+    planned.mediaFile.matchedMetadata = { ...planned.mediaFile.matchedMetadata!, verificationStatus: "exact_match" };
+    const view = operationStatus(planned, "planned");
+    expect(view.label).toBe("Exact match");
+    expect(view.detail).toMatch(/several results.*Change Match/);
   });
 });
 

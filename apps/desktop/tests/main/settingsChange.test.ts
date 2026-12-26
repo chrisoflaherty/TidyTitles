@@ -12,6 +12,7 @@ const FETCH_SETTINGS = [
   "musicProvider",
   "tv.episodeOrder",
   "metadata.language",
+  "metadata.pickExactMatch",
   // Not lookups, but not about names or places either: these stay as they were.
   "dryRun",
   "overwrite",

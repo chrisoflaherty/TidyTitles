@@ -4,6 +4,7 @@ import {
   type EditableSettings,
   type SettingsPayload,
 } from "../../../shared/ipc";
+import { Check } from "./Check";
 
 type EpisodeOrder = (typeof EPISODE_ORDER_CHOICES)[number];
 
@@ -31,7 +32,7 @@ export function effectiveTvProvider(draft: EditableSettings): "tvdb" | "tmdb" {
   return hasKey[other] ? other : preferred;
 }
 
-/** Episode order and metadata language: `[tv] episode_order` and `[metadata] language`. */
+/** Episode order, metadata language, and exact matches: `[tv] episode_order` and the `[metadata]` table. */
 export function MetadataSettings({
   draft,
   payload,
@@ -91,6 +92,13 @@ export function MetadataSettings({
         Titles come in this language when {providerName} has a translation, otherwise in English, then in the
         original language. Files named with a date or with only an episode number (anime) are matched too.
       </p>
+      <Check
+        label="Choose the match automatically when exactly one result has the same title and year"
+        hint="Movies only. You are asked less often, and these files are marked Exact match so you can check them before renaming."
+        checked={draft.metadata.pickExactMatch}
+        onChange={(pickExactMatch) => update((d) => ({ ...d, metadata: { ...d.metadata, pickExactMatch } }))}
+        testId="pick-exact-match"
+      />
     </fieldset>
   );
 }
