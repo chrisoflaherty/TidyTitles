@@ -136,13 +136,15 @@ describe("AssociatedFileFinder", () => {
     ].filter((name) => process.platform !== "win32" || !name.includes(":"));
     for (const name of names) await writeFile(path.join(dir, name), "");
     await mkdir(path.join(dir, "Folder.mkv"));
-    if (process.platform !== "win32") await symlink("missing", path.join(dir, "Broken.mkv"));
+    // Windows makes links only with extra rights.
+    const links = process.platform === "win32" ? [] : ["Broken.mkv"];
+    for (const name of links) await symlink("missing", path.join(dir, name));
     const finder = new AssociatedFileFinder();
     const free = freeIn(finder);
     await finder.find(path.join(dir, "The Matrix.mkv"), getExtensionsFromSettings());
 
     const spellings = (n: string) => [n, n.toUpperCase(), n.toLowerCase(), n.normalize("NFD"), n.normalize("NFC")];
-    for (const name of [...names, "Folder.mkv", "Broken.mkv", "Zerow.mkv", "STRASSE.mkv"].flatMap(spellings)) {
+    for (const name of [...names, "Folder.mkv", ...links, "Zerow.mkv", "STRASSE.mkv"].flatMap(spellings)) {
       expect(await free(path.join(dir, name)), name).toBe(false);
     }
     for (const name of ["The Matrix (1).mkv", "The Matrix.srt", "Other.mkv"]) {
