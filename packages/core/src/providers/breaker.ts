@@ -17,13 +17,13 @@
 import type { FetchFn } from "./base";
 
 export interface ConnectionBreakerOptions {
-  /** Outage length that opens the breaker, in milliseconds (default 90,000). */
+  /** Outage length that opens the breaker, in milliseconds (default 300,000). */
   openAfterMs?: number;
   /** Wait between tests of the connection while open, in milliseconds (default 5,000). */
   probeIntervalMs?: number;
 }
 
-export const DEFAULT_OPEN_AFTER_MS = 90_000;
+export const DEFAULT_OPEN_AFTER_MS = 300_000;
 export const DEFAULT_PROBE_INTERVAL_MS = 5_000;
 
 export class ConnectionBreaker {
