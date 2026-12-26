@@ -281,7 +281,7 @@ export class WatchManager {
     let review = 0;
     if (paths.length > 0) {
       const added = new Set<string>();
-      await this.controller.addPaths(paths, { keepMatches: true, onAdded: (file) => added.add(file) });
+      await this.controller.addPaths(paths, { onAdded: (file) => added.add(file) });
       review = added.size;
       for (const file of candidates) {
         const p = file.path;

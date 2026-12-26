@@ -6,6 +6,8 @@ import { App } from "../../src/renderer/src/App";
 import { FileTable } from "../../src/renderer/src/components/FileTable";
 import { SelectionDialog, describeOption } from "../../src/renderer/src/components/SelectionDialog";
 import { SettingsDialog } from "../../src/renderer/src/components/SettingsDialog";
+import { StatusBar } from "../../src/renderer/src/components/StatusBar";
+import { availability } from "../../src/renderer/src/state";
 import { EVENTS, type SelectionRequest } from "../../src/shared/ipc";
 import { appState, createFakeApi, file, matrix, op, pilot, settingsPayload } from "./fixtures";
 
@@ -37,6 +39,24 @@ describe("FileTable", () => {
     expect(rows[1]!.textContent).toContain("Unchanged");
     expect(document.querySelector(".assoc-row")!.textContent).toContain("Breaking Bad - S01E01 - Pilot.en.srt");
     expect(rows[0]!.querySelector('[title="/media/The.Matrix.1999.mkv"]')).not.toBeNull();
+  });
+
+  it("keeps each file's own name when files were added to the plan, and holds Rename back", () => {
+    const added = file(4, "A.New.File.mkv");
+    const app = appState({ ...plannedState, plan: "incomplete", files: [added, ...files] });
+    render(
+      <>
+        <FileTable app={app} selectedFileId={null} onSelect={() => {}} onRemove={() => {}} onAction={() => {}} />
+        <StatusBar app={app} progress={null} onCancelFetch={() => {}} />
+      </>,
+    );
+    const rows = screen.getAllByTestId("file-row");
+    expect(rows.map((row) => within(row).getByTestId("status-badge").textContent)).toEqual(["Not fetched", "Selected", "No match", "Auto-matched"]);
+    expect(rows[1]!.textContent).toContain("The Matrix (1999).mkv");
+    expect(document.querySelectorAll(".assoc-row")).toHaveLength(1);
+    expect(screen.queryAllByTestId("row-actions")).toEqual([]);
+    expect(document.querySelector(".status-counts")!.textContent).toBe("4 files · 1 not fetched");
+    expect(availability(app)).toMatchObject({ rename: false, fetch: true });
   });
 
   it("moves the selection with the arrow keys and removes with Delete", () => {

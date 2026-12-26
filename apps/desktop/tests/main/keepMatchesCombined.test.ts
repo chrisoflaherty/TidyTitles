@@ -125,7 +125,7 @@ async function touch(file: string) {
 }
 async function arrive(controller: AppController, files: string[]) {
   await Promise.all(files.map(touch));
-  await controller.addPaths(files, { keepMatches: true });
+  await controller.addPaths(files);
   return (await controller.fetch({ keepMatches: true })).kind;
 }
 const checking = (c: AppController) =>
@@ -190,6 +190,7 @@ describe("files added for review, with everything else", () => {
     let interrupted = 0;
     let edited = 0;
     let retried = 0;
+    let taken = 0;
     musicDelay = () => random(4);
     for (let round = 0; round < ROUNDS; round++) {
       const media = path.join(dir, `media-${round}`);
@@ -207,6 +208,11 @@ describe("files added for review, with everything else", () => {
       }
       const stepwise = (await open(conflict)).controller;
       const flaky = round % 2 === 1;
+      // Another file with a name of the list's, there from the start and gone at the end.
+      const extra = path.join(media, "Twin 0 720p.mkv");
+      await touch(extra);
+      await stepwise.addPaths([extra]);
+      await stepwise.fetch();
       const edits: ((c: AppController) => Promise<unknown>)[] = [];
       for (let i = 0; i < files.length; ) {
         const batch = files.slice(i, (i += 1 + random(4)));
@@ -214,7 +220,18 @@ describe("files added for review, with everything else", () => {
         failing = flaky && i < files.length && random(3) === 0 ? [/music/, /Ambig/, /Movie/][random(3)] : undefined;
         if (failing) retried += 1;
         if (stepwise.getState().operations && checking(stepwise) > 0) interrupted += 1;
-        expect(await arrive(stepwise, batch)).toBe("done");
+        if (random(2)) expect(await arrive(stepwise, batch)).toBe("done");
+        else {
+          // Added by the user, who takes a file off the list before the fetch.
+          await stepwise.addPaths(batch);
+          if (stepwise.getState().files.some((f) => f.path === extra)) await stepwise.removeFiles([idOf(stepwise, extra)]);
+          const removed = stepwise.getState();
+          if (removed.plan === "incomplete") {
+            taken += 1;
+            expect(removed.operations!.map((op) => op.source)).not.toContain(extra);
+          }
+          expect((await stepwise.fetch()).kind).toBe("done");
+        }
         const target = batch[random(batch.length)]!;
         // A corrected file is not retried, so only correct what is settled.
         const settled = !flaky && (random(2) === 0 || target.endsWith(".mkv"));
@@ -227,6 +244,7 @@ describe("files added for review, with everything else", () => {
           edited += 1;
         }
       }
+      if (stepwise.getState().files.some((f) => f.path === extra)) await stepwise.removeFiles([idOf(stepwise, extra)]);
       const whole = (await open(conflict)).controller;
       await whole.addPaths(files);
       await whole.fetch();
@@ -234,8 +252,8 @@ describe("files added for review, with everything else", () => {
       await Promise.all([checked(stepwise), checked(whole)]);
       expect(stepwise.getState().operations, `round ${round}`).toEqual(whole.getState().operations);
     }
-    if (process.env.KEEP_ROUNDS) process.stderr.write(`${JSON.stringify({ ROUNDS, interrupted, edited, retried })}\n`);
-    expect(Math.min(interrupted, edited, retried)).toBeGreaterThan(0);
+    if (process.env.KEEP_ROUNDS) process.stderr.write(`${JSON.stringify({ ROUNDS, interrupted, edited, retried, taken })}\n`);
+    expect(Math.min(interrupted, edited, retried, taken)).toBeGreaterThan(0);
 
     /** Typed names collide now and then. */
     function n(file: string) {

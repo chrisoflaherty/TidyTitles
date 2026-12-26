@@ -288,11 +288,14 @@ export const FileTable = memo(function FileTable({ app, earlyNames, selectedFile
   }));
 
   const items: Item[] = useMemo(
-    () =>
-      files.map((file, i) => {
-        const op = operations?.[i];
+    () => {
+      // Files added to a plan have no operation until the next fetch.
+      const bySource = plan === "incomplete" ? new Map(operations?.map((op) => [op.source, op])) : null;
+      return files.map((file, i) => {
+        const op = bySource ? bySource.get(file.path) : operations?.[i];
         return { file, op, rows: 1 + (op && plan !== "none" ? op.associatedFiles.length : 0) };
-      }),
+      });
+    },
     [files, operations, plan],
   );
   const indexById = useMemo(() => new Map(items.map((item, i) => [item.file.id, i])), [items]);
@@ -515,7 +518,7 @@ export const FileTable = memo(function FileTable({ app, earlyNames, selectedFile
         key={`f${item.file.id}`}
         file={item.file}
         op={item.op}
-        early={plan === "none" ? earlyNames?.get(item.file.id) : undefined}
+        early={plan === "none" || (plan === "incomplete" && !item.op) ? earlyNames?.get(item.file.id) : undefined}
         plan={plan}
         output={app.output}
         transfer={app.options.transferMode}

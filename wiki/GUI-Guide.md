@@ -21,7 +21,7 @@ With an empty list, the window shows how to start:
 
 ![The empty window with Add Files and Add Folder buttons and the three steps: add, fetch metadata, review and rename](../docs/images/desktop-empty-state.png)
 
-There are several ways to add files. Each one adds to the list; nothing is removed.
+There are several ways to add files. Each one adds to the list; nothing is removed. If the list was already fetched, the new names, your answers, and the names you typed stay. The added files show **Not fetched**; click **Fetch Metadata** to look them up, then rename everything together.
 
 - **Drag and drop** files or folders from Finder, File Explorer, or your file manager anywhere onto the window.
 - **Open them with TidyTitles from outside the window**, even when it is not running yet:
@@ -100,9 +100,9 @@ Each match shows its title and year, and details such as the release date, netwo
 
 - **Select** (or Enter, or double-click a match) uses the selected match.
 - **Skip This File** (or Esc) leaves the file unchanged; it is marked **No match**.
-- **Cancel All** stops the whole fetch. If the question is about a file from a watch folder, the files already fetched keep their new names; the new one is tried again when the next file arrives.
+- **Cancel All** stops the whole fetch. If files were added to a list that was already fetched, by you or from a watch folder, the others keep their new names; the added ones are tried again at the next fetch.
 
-You are asked each question once per fetch. When later files produce the same list of matches (every episode of one show, or two copies of a movie), your answer, or your skip, is applied to them too. For music, once you pick a track, other files in the same folder take the match on the same album without asking. Click **Fetch Metadata** again to be asked afresh.
+You are asked each question once per fetch. When later files produce the same list of matches (every episode of one show, or two copies of a movie), your answer, or your skip, is applied to them too. For music, once you pick a track, other files in the same folder take the match on the same album without asking. Click **Fetch Metadata** again to be asked afresh (right after you add files, it looks up only what is new; click it once more to look up the whole list).
 
 If none of the matches is right, skip the file and fix it afterward with **Change Match…** (see [Fix a match or a name](#fix-a-match-or-a-name)).
 

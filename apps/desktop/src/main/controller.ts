@@ -205,8 +205,7 @@ export class AppController {
   private readonly linkFree = new Set<string>();
   /**
    * Corrects the current plan (set by a successful fetch). While `plan` is
-   * "none", it holds matches that wait for a usable output folder, or for
-   * the lookup of files added for review.
+   * "none", it holds matches that wait for a usable output folder.
    */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
@@ -339,16 +338,15 @@ export class AppController {
    * Add files and folders. Folders are scanned (recursively when the option
    * is on) for the selected media type's extensions. `filterExplicitFiles`
    * also applies the extension filter to files named directly (drag and
-   * drop does this, as in the Python GUI). `keepMatches` holds the matches
-   * of the current plan for `fetch({ keepMatches: true })`.
+   * drop does this, as in the Python GUI). A plan that was not renamed yet
+   * stays, "incomplete" until the next fetch looks up the new files.
    */
   async addPaths(
     paths: readonly string[],
     {
       filterExplicitFiles = true,
-      keepMatches = false,
       onAdded,
-    }: { filterExplicitFiles?: boolean; keepMatches?: boolean; onAdded?: (file: string) => void } = {},
+    }: { filterExplicitFiles?: boolean; onAdded?: (file: string) => void } = {},
   ): Promise<AddResult> {
     if (this.busy) return { added: 0, total: this.files.length };
     this.busy = "adding";
@@ -372,14 +370,21 @@ export class AppController {
       }
       this.sortFiles();
       if (added > 0) {
-        const { session, corrector } = this;
-        const keep = keepMatches && this.heldOperations !== null;
+        const { session, corrector, plan } = this;
+        const held = this.heldOperations;
         this.resetPlan();
-        if (keep) {
+        if (held) {
           this.session = session;
           this.corrector = corrector;
+          if (plan !== "none") {
+            this.operations = held;
+            this.plan = "incomplete";
+            if (session) this.startTagChecks(session, held);
+          }
         }
-        this.setStatus(`Added ${plural(added, "file")} (${plural(this.files.length, "file")} in the list)`);
+        this.setStatus(
+          `Added ${plural(added, "file")} (${plural(this.files.length, "file")} in the list)${this.plan === "incomplete" ? ". Fetch metadata to look up what is new." : ""}`,
+        );
       } else if (found.length > 0) {
         this.setStatus("Those files are already in the list");
       } else {
@@ -429,7 +434,7 @@ export class AppController {
     const { corrector, session } = this;
     // A rename that stopped partway leaves files that cannot be planned again.
     const keep =
-      this.plan === "planned" &&
+      (this.plan === "planned" || this.plan === "incomplete") &&
       indexes.length < this.files.length &&
       this.operations?.every((op) => op.status === "pending" || op.status === "skipped");
     this.files = this.files.filter((f) => !remove.has(f.id));
@@ -439,11 +444,24 @@ export class AppController {
       this.emitState();
       return;
     }
-    const contested = corrector.remove(indexes);
-    this.operations = corrector.operations;
+    const paths = new Set(this.files.map((f) => f.path));
+    // Files added since the fetch have no operation to take out.
+    const contested = corrector.remove(corrector.operations.flatMap((op, i) => (paths.has(op.source) ? [] : [i])));
+    const { operations } = corrector;
+    if (operations.length === this.files.length) {
+      // After a rename, the list can have been planned in another order.
+      if (operations.every((op, i) => op.source === this.files[i]!.path)) this.plan = "planned";
+      else this.resetPlan();
+    }
+    if (operations.length === 0) this.resetPlan();
+    if (this.plan === "none") {
+      this.emitState();
+      return;
+    }
+    this.operations = operations;
     // Go on with the tag checks of the files that are left.
     this.tagChecks?.abort();
-    this.startTagChecks(session, corrector.operations);
+    this.startTagChecks(session, operations);
     if (!contested) {
       this.emitState();
       return;
@@ -482,7 +500,7 @@ export class AppController {
       this.resetPlan();
       this.setStatus("Options changed. Fetch metadata again to update the new names.");
     }
-    if (changedTransfer && this.plan === "planned" && this.session && this.operations) {
+    if (changedTransfer && (this.plan === "planned" || this.plan === "incomplete") && this.session && this.operations) {
       await this.changeTransferMode(this.session, this.operations, next.transferMode);
     } else {
       this.emitState();
@@ -584,8 +602,9 @@ export class AppController {
   }
 
   /**
-   * Look up the whole list. With `keepMatches` (files from a watch folder
-   * were added), only files without a finished lookup are looked up; matches,
+   * Look up the whole list. When files were added to a plan, when the lookup
+   * of such files was canceled, or with `keepMatches` (files from a watch
+   * folder), only files without a finished lookup are looked up; matches,
    * answers, and corrections stay as long as the settings do.
    */
   async fetch({ keepMatches = false } = {}): Promise<FetchOutcome> {
@@ -594,7 +613,10 @@ export class AppController {
 
     this.busy = "fetching";
     const fetchId = ++this.fetchId;
-    if (!keepMatches || !this.heldOperations) this.resetPlan();
+    // They go on with the new plan.
+    this.tagChecks?.abort();
+    const unfinished = this.plan === "incomplete" || this.operations?.some((op) => op.lookupError?.name === "Canceled");
+    if (!(keepMatches || unfinished) || !this.heldOperations) this.resetPlan();
     this.setStatus("Fetching metadata…");
     this.emitState();
 
@@ -1111,9 +1133,9 @@ export class AppController {
   private replannable(next: Settings): PlannedOperation[] | null {
     const operations = this.heldOperations;
     if (!operations || !this.session || !keepsMatches(this.session.settings, next)) return null;
-    // Files just added for review have no operation yet.
-    const complete = operations.length === this.files.length && operations.every((op) => !op.lookupError);
-    return complete ? operations : null;
+    // Files added since the fetch have no operation yet.
+    const complete = this.plan === "incomplete" || operations.length === this.files.length;
+    return complete && operations.every((op) => !op.lookupError) ? operations : null;
   }
 
   /**
@@ -1130,7 +1152,7 @@ export class AppController {
       if (planned) {
         this.session = session;
         this.operations = planned;
-        this.plan = "planned";
+        this.plan = planned.length === this.files.length ? "planned" : "incomplete";
         this.corrector = session.corrector(planned);
         this.startTagChecks(session, planned);
         this.setStatus("Settings saved. The list shows the new names.", "success");

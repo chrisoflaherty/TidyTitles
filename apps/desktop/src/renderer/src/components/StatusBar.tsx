@@ -35,6 +35,8 @@ export function StatusBar({
   if (app.plan === "planned") {
     parts.push(`${formatCount(counts.ready)} ready`);
     if (counts.skipped) parts.push(`${formatCount(counts.skipped)} skipped`);
+  } else if (app.plan === "incomplete") {
+    parts.push(`${formatCount(counts.files - (app.operations?.length ?? 0))} not fetched`);
   } else if (app.plan === "renamed") {
     parts.push(`${formatCount(counts.completed)} renamed`);
     if (counts.failed) parts.push(`${formatCount(counts.failed)} failed`);
