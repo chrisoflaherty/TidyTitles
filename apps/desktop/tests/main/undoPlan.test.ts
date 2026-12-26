@@ -1,6 +1,6 @@
 /** AppController: undoing the rename in the list brings its plan back, made again from the disk. */
 
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -200,9 +200,9 @@ describe("undo without a plan, as before", () => {
     ["a renamed file is gone", () => rm(path.join(media, "Typed.mkv"))],
     ["a companion file is gone", () => rm(path.join(media, "Typed.en.srt"))],
     ["a file was replaced", async () => {
+      // Made while the old file exists: a freed inode number may be used again at once (Linux).
       await writeFile(path.join(media, "other"), "other");
-      await rm(path.join(media, "Typed.mkv"));
-      await copyFile(path.join(media, "other"), path.join(media, "Typed.mkv"));
+      await rename(path.join(media, "other"), path.join(media, "Typed.mkv"));
     }, "Undid 1 rename; 1 file left in place"],
     ["an old name is taken", () => touch("Film 2 (2001).mkv"), "Undid 1 rename; 1 failed"],
     ["the old name of a companion file is taken", () => touch("Film 2 (2001).en.srt"), "Undid 1 rename; 1 failed"],
