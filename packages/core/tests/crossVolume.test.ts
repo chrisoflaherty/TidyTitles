@@ -20,7 +20,7 @@ const faults: { current: Fault[] } = { current: [] };
 const linkless = vi.hoisted(() => ({
   on: false,
   copies: 0,
-  /** Runs once, right after the next exclusive create (the claim on the new name). */
+  /** Runs once, right after the next exclusively created file (the claim on the new name) is closed. */
   afterClaim: undefined as ((claimed: string) => Promise<void>) | undefined,
 }));
 
@@ -77,7 +77,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       const hook = flags === "wx" ? linkless.afterClaim : undefined;
       if (hook) {
         linkless.afterClaim = undefined;
-        await hook(p);
+        // Once closed: Windows does not let anyone replace an open file.
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          await hook(p);
+        };
       }
       return handle;
     },
