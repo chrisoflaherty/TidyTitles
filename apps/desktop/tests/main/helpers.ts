@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { ConfigService } from "@tidytitles/core";
-import { AppController, type Emit } from "../../src/main/controller";
+import { AppController, type Emit, type SessionOverrides } from "../../src/main/controller";
 import { createFakeSessionOverrides } from "../../src/e2e/fakes";
 import type { EventPayloads } from "../../src/shared/ipc";
 
@@ -18,7 +18,10 @@ export interface Harness {
   cleanup(): Promise<void>;
 }
 
-export async function createHarness(configToml?: string): Promise<Harness> {
+export async function createHarness(
+  configToml?: string,
+  sessionOverrides: SessionOverrides = createFakeSessionOverrides(),
+): Promise<Harness> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "tidytitles-desktop-"));
   const media = path.join(dir, "media");
   await mkdir(media, { recursive: true });
@@ -38,7 +41,7 @@ export async function createHarness(configToml?: string): Promise<Harness> {
     config,
     emit,
     platform: "darwin",
-    sessionOverrides: createFakeSessionOverrides(),
+    sessionOverrides,
   });
   await controller.init();
 
