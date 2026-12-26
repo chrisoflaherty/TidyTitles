@@ -16,6 +16,8 @@ export interface WatchFolderInfo {
   existing: number;
   /** True when changes are found only by rescanning (no file-system events). */
   polling: boolean;
+  /** Present while the files already there are being listed; `existing` is 0 until all are known. */
+  scanning?: true;
 }
 
 /**

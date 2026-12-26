@@ -597,7 +597,7 @@ export interface TidyTitlesApi {
   takeWatchArrivals(accept: boolean): Promise<WatchTakeOutcome>;
   /** Pause or resume watching (until the app quits). */
   setWatchPaused(paused: boolean): Promise<void>;
-  /** Treat the files already in the watch folders as new arrivals; resolves to how many. */
+  /** Treat the files already in the watch folders (those listed completely) as new arrivals; resolves to how many. */
   processExistingWatchFiles(): Promise<number>;
   /** Try files whose lookups failed now, without waiting. */
   retryWatchNow(): Promise<void>;
@@ -657,7 +657,7 @@ export interface WatchViewState {
   /** Files whose lookup failed, waiting until `retryAt` (epoch ms). */
   retrying: number;
   retryAt: number | null;
-  /** Media files that were already in the folders (left alone). */
+  /** Media files that were already in the folders (left alone); folders still being listed are not counted. */
   existing: number;
   /** Since the app started. */
   totals: { renamed: number; review: number; skipped: number };

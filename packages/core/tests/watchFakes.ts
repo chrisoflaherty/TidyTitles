@@ -89,6 +89,10 @@ export class MemoryFs implements WatchFileSystem {
   watchThrows: string | undefined;
   /** Counts of calls, to check that a big folder is not examined over and over. */
   statCalls = 0;
+  /** Every folder listed, in order. */
+  readonly listed: string[] = [];
+  /** Folders whose listing (or files whose stat) waits until `release`. */
+  private readonly held = new Map<string, { wait: Promise<void>; release: () => void }>();
   private nextIno = 100;
   private clock: { now(): number };
 
@@ -185,8 +189,22 @@ export class MemoryFs implements WatchFileSystem {
     for (const w of this.watchers) if (!w.closed) w.onError(error);
   }
 
+  /** Make this path answer only after `release` (a slow or hanging network share). */
+  hold(p: string): void {
+    let release = () => {};
+    const wait = new Promise<void>((resolve) => (release = resolve));
+    this.held.set(this.norm(p), { wait, release });
+  }
+
+  release(p: string): void {
+    this.held.get(this.norm(p))?.release();
+    this.held.delete(this.norm(p));
+  }
+
   async readdir(dir: string): Promise<WatchDirEntry[]> {
     const d = this.norm(dir);
+    this.listed.push(d);
+    await this.held.get(d)?.wait;
     const code = this.errors.get(d);
     if (code) throw coded(code, d);
     if (!this.dirs.has(d)) throw enoent(d);
@@ -199,6 +217,7 @@ export class MemoryFs implements WatchFileSystem {
   async stat(p: string): Promise<WatchStat> {
     this.statCalls += 1;
     const full = this.norm(p);
+    if (this.files.has(full)) await this.held.get(full)?.wait;
     const code = this.errors.get(full);
     if (code) throw coded(code, full);
     if (this.dirs.has(full)) return { kind: "directory", dev: "1", ino: "1", size: "0", mtimeNs: "0" };

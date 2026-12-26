@@ -47,6 +47,8 @@ type ReviewFile = Extract<WatchFileOutcome, { result: "review" }>;
 export const WATCH_BATCH_SIZE = 100;
 /** At most this many files are added to the list at once (the limit of a drop). */
 export const MAX_WATCH_ADD = 10_000;
+/** How long the window and Save wait for the folders to be listed. */
+export const LISTING_WAIT_MS = 250;
 /** Activity entries kept. */
 export const MAX_ACTIVITY = 2_000;
 
@@ -102,7 +104,17 @@ export class WatchManager {
     return this.controller.currentSettings;
   }
 
-  /** Start, restart, or stop watching to match the settings. */
+  /**
+   * `apply`, waiting for the folders to be listed only up to `ms`: a slow or
+   * dead share must not hold back the window or Save. The listing goes on.
+   */
+  async applyWithin(ms = LISTING_WAIT_MS): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)));
+    await Promise.race([this.apply(), timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /** Start, restart, or stop watching to match the settings. Resolves once the folders are listed. */
   async apply(): Promise<void> {
     if (this.disposed) return;
     const watch = this.settings.watch;
@@ -136,6 +148,7 @@ export class WatchManager {
         ...this.options.timings,
         onEvent: (event) => this.onEvent(event),
         onReady: (files) => this.queue.add(files),
+        onListed: () => this.changed(),
       });
       if (!this.paused) await this.startWatcher();
     }
@@ -146,7 +159,10 @@ export class WatchManager {
     const watcher = this.watcher;
     if (!watcher) return;
     await this.history.refresh().catch(() => undefined);
-    if (watcher === this.watcher && !this.paused) await watcher.start();
+    if (watcher !== this.watcher || this.paused) return;
+    const listed = watcher.start();
+    this.changed(); // Shown as being listed until then.
+    await listed;
   }
 
   private stopWatcher(): void {
@@ -241,7 +257,7 @@ export class WatchManager {
     this.taking = true;
     try {
       if (watcherKey(this.settings.watch) !== this.key) {
-        await this.apply();
+        void this.apply(); // A listing that hangs must not block later arrivals.
         return { kind: "nothing" };
       }
       return this.settings.watch.mode === "automatic" ? await this.takeAutomatic() : await this.takeForReview(this.queue.take(MAX_WATCH_ADD));
@@ -299,7 +315,7 @@ export class WatchManager {
       const result = await this.controller.runWatchBatch(batch);
       if (!result) {
         this.queue.putBack(batch);
-        await this.apply();
+        void this.apply();
         if (!this.paused && this.settings.watch.mode === "review") {
           forReview.push(...this.queue.take(MAX_WATCH_ADD));
         }

@@ -7,7 +7,7 @@
 import { readdir, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { nodeWatchFileSystem, type WatchClock, type WatchFileSystem, type WatchMode } from "@tidytitles/core";
+import { nodeWatchFileSystem, type Settings, type WatchClock, type WatchFileSystem, type WatchMode } from "@tidytitles/core";
 import { watchNotification } from "../../src/main/taskFeedback";
 import { WATCH_BATCH_SIZE, WatchManager } from "../../src/main/watchManager";
 import { EVENTS, type WatchViewState } from "../../src/shared/ipc";
@@ -54,7 +54,35 @@ interface Setup {
   mode?: WatchMode;
   enabled?: boolean;
   existing?: string[];
+  fs?: WatchFileSystem;
+  /** Do not wait until the folders are listed. */
+  listing?: boolean;
 }
+
+/** Real files, but the listing of `folder` answers only after `release` (a slow or hanging share). */
+function slowFs(folder: string) {
+  let release = () => {};
+  let wait: Promise<void>;
+  const hold = () => {
+    wait = new Promise<void>((resolve) => (release = resolve));
+  };
+  hold();
+  const open = new Set<string>();
+  const fs: WatchFileSystem = {
+    ...nodeWatchFileSystem,
+    async readdir(dir) {
+      if (path.basename(dir) === folder) await wait;
+      return nodeWatchFileSystem.readdir(dir);
+    },
+    watch(dir) {
+      open.add(dir);
+      return { close: () => void open.delete(dir) };
+    },
+  };
+  return { fs, hold, release: () => release(), open };
+}
+
+const tick = () => new Promise((resolve) => setTimeout(resolve, 50));
 
 async function setup(options: Setup = {}) {
   h = await createHarness(KEYS_TOML);
@@ -70,12 +98,19 @@ async function setup(options: Setup = {}) {
     controller: h.controller,
     emit: (s) => states.push(s),
     finished: (s) => finished.push(s),
-    fs: noEvents,
+    fs: options.fs ?? noEvents,
     clock,
     timings: { rescanMs: 1_000, pollingRescanMs: 1_000, checkMs: 500 },
   });
-  await manager.apply();
-  return { manager, clock, states, finished };
+  const applied = manager.apply();
+  if (options.listing) await tick();
+  else await applied;
+  return { manager, clock, states, finished, applied };
+}
+
+async function saveWatch(watch: Partial<Settings["watch"]>) {
+  const { settings } = await h.controller.getSettingsPayload();
+  expect(await h.controller.saveSettings({ ...settings, watch: { ...settings.watch, ...watch } })).toMatchObject({ ok: true });
 }
 
 const names = async () => (await readdir(h.media)).sort();
@@ -270,6 +305,117 @@ describe("WatchManager", () => {
     expect(manager.getState()).toMatchObject({ waiting: 0, temporary: 1 });
     expect(await names()).toEqual(["Inception.2010.mkv.part"]);
     expect(await h.config.loadHistory()).toEqual([]);
+  });
+});
+
+describe("WatchManager while the folders are still being listed", () => {
+  it("shows the listing, offers no partial count, and tells the window when it is done", async () => {
+    const slow = slowFs("slow");
+    const { manager, states, applied } = await setup({ existing: ["Inception.2010.mkv", "slow/Alien.1979.mkv"], fs: slow.fs, listing: true });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(states.at(-1)).toMatchObject({ enabled: true, existing: 0, folders: [{ status: "ok", scanning: true }] });
+    expect(manager.processExisting()).toBe(0);
+    slow.release();
+    await applied;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(states.at(-1)).toMatchObject({ existing: 2, folders: [{ status: "ok", existing: 2 }] });
+    expect(states.at(-1)!.folders[0]!.scanning).toBeUndefined();
+    expect(manager.processExisting()).toBe(2);
+  });
+
+  it("waits for a quick listing, but not for a slow one", async () => {
+    const slow = slowFs("slow");
+    const { manager, applied } = await setup({ existing: ["Inception.2010.mkv", "slow/Alien.1979.mkv"], fs: slow.fs, listing: true });
+    slow.release();
+    await applied;
+    await saveWatch({ settleSeconds: 4 });
+    await manager.applyWithin(60_000); // resolves as soon as the folders are listed
+    expect(manager.getState()).toMatchObject({ existing: 2 });
+    slow.hold();
+    await saveWatch({ settleSeconds: 5 });
+    await manager.applyWithin(20);
+    expect(manager.getState()).toMatchObject({ existing: 0, folders: [{ scanning: true }] });
+    slow.release();
+    await tick();
+    expect(manager.getState()).toMatchObject({ existing: 2 });
+  });
+
+  it("ends in the last settings when they change during the listing", async () => {
+    const slow = slowFs("slow");
+    const { manager, clock } = await setup({ existing: ["slow/Alien.1979.mkv", "fast/Inception.2010.mkv"], fs: slow.fs, listing: true });
+    const fast = path.join(h.media, "fast");
+    await saveWatch({ folders: [path.join(h.media, "slow")] });
+    const second = manager.apply();
+    await saveWatch({ folders: [fast] });
+    const third = manager.apply();
+    await third;
+    slow.release();
+    await second;
+    await tick();
+    expect(manager.getState().folders).toEqual([{ folder: fast, status: "ok", existing: 1, polling: false }]);
+    expect([...slow.open]).toEqual([fast]);
+    expect(manager.getActivity().map((e) => e.text)).toEqual(["Watching 1 folder; 1 file already there left alone"]);
+    // Only the last folder is watched.
+    await h.touch("slow/The.Matrix.mkv");
+    await clock.run(6_000);
+    expect(manager.getState()).toMatchObject({ waiting: 0, arriving: 0 });
+  });
+
+  it("stays off when turned off during the listing, and leaves nothing behind after quitting", async () => {
+    const slow = slowFs("slow");
+    const { manager, applied, states } = await setup({ existing: ["slow/Alien.1979.mkv"], fs: slow.fs, listing: true });
+    await saveWatch({ enabled: false });
+    await manager.apply();
+    expect(manager.getState()).toMatchObject({ enabled: false, folders: [], existing: 0 });
+    await saveWatch({ enabled: true });
+    const again = manager.apply();
+    await tick();
+    manager.dispose();
+    const pushed = states.length;
+    slow.release();
+    await Promise.all([applied, again]);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(slow.open.size).toBe(0);
+    expect(manager.getActivity()).toEqual([]);
+    expect(states).toHaveLength(pushed);
+  });
+
+  it("does not leave taking files stuck when changed settings start a long listing", async () => {
+    const slow = slowFs("slow");
+    const { manager, clock } = await setup({ existing: ["slow/Alien.1979.mkv"], fs: slow.fs, listing: true });
+    slow.release();
+    await tick();
+    await h.touch("Inception.2010.mkv");
+    await clock.run(6_000);
+    expect(manager.getState().waiting).toBe(1);
+    slow.hold();
+    await saveWatch({ folders: [path.join(h.media, "slow")] });
+    expect(await manager.take(true)).toEqual({ kind: "nothing" });
+    await tick();
+    expect(manager.getState().folders).toMatchObject([{ scanning: true }]);
+    slow.release();
+    await tick();
+    await h.touch("slow/The.Matrix.1999.mkv");
+    await clock.run(6_000);
+    expect(manager.getState().waiting).toBe(1);
+  });
+
+  it("pauses and resumes during the listing", async () => {
+    const slow = slowFs("slow");
+    const { manager, applied } = await setup({ existing: ["slow/Alien.1979.mkv"], fs: slow.fs, listing: true });
+    await manager.setPaused(true);
+    // Resumed and paused again before the restart got to the folders.
+    const resumed = manager.setPaused(false);
+    await manager.setPaused(true);
+    await resumed;
+    slow.release();
+    await applied;
+    await tick();
+    expect(slow.open.size).toBe(0);
+    expect(manager.getState()).toMatchObject({ paused: true, existing: 0 });
+    await manager.setPaused(false);
+    expect(manager.getState()).toMatchObject({ paused: false, existing: 1 });
+    expect(slow.open.size).toBe(1);
   });
 });
 

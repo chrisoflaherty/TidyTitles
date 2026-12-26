@@ -175,6 +175,8 @@ export interface FolderWatcherOptions {
   platform?: NodeJS.Platform;
   onEvent: (event: WatchEvent) => void;
   onReady: (files: ReadyFile[]) => void;
+  /** All files already in one of the folders are known now (another may still be being listed). */
+  onListed?: () => void;
 }
 
 type Stage =
@@ -344,7 +346,8 @@ export class FolderWatcher {
     if (this.running) return;
     this.running = true;
     await Promise.all(this.roots.map((root) => this.scan(root)));
-    if (!this.running) return;
+    // Paused and resumed meanwhile: the scan still under way reports it.
+    if (!this.running || this.roots.some((r) => r.status === "pending")) return;
     this.emit({ type: "started", folders: this.folderInfo() });
     this.scheduleCheck();
   }
@@ -369,8 +372,10 @@ export class FolderWatcher {
     return this.roots.map((root) => ({
       folder: root.folder,
       status: root.status === "ok" || root.status === "pending" ? "ok" : root.status,
-      existing: this.countStage("existing", root.folder),
+      // Until its listing ends, what was found is only a part (see `processExisting`).
+      existing: root.status === "ok" ? this.countStage("existing", root.folder) : 0,
       polling: root.polling,
+      ...(this.running && root.status === "pending" ? { scanning: true as const } : {}),
     }));
   }
 
@@ -385,20 +390,21 @@ export class FolderWatcher {
     return {
       arriving: this.countStage("arriving"),
       temporary: this.countStage("temporary"),
-      existing: this.countStage("existing"),
+      existing: this.folderInfo().reduce((n, f) => n + f.existing, 0),
       queued: this.countStage("queued"),
     };
   }
 
   /**
    * Treat the files that were already there as new arrivals (they still
-   * have to stay unchanged for the settle period). Returns how many.
+   * have to stay unchanged for the settle period). Returns how many. Leaves
+   * out folders not listed completely: never only a part of their files.
    */
   processExisting(): number {
     let n = 0;
     const now = this.clock.now();
     for (const [p, t] of this.files) {
-      if (t.stage !== "existing") continue;
+      if (t.stage !== "existing" || !this.rootOk(t.root)) continue;
       this.files.set(p, { stage: "arriving", root: t.root, changedAt: now });
       n += 1;
     }
@@ -667,6 +673,7 @@ export class FolderWatcher {
       this.emit({ type: "folder_restored", folder: root.folder, existing: this.countStage("existing", root.folder) });
     }
     this.ensureWatch(root);
+    if (baseline) this.options.onListed?.();
   }
 
   private isMedia(name: string): boolean {
