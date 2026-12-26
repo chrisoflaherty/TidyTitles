@@ -448,6 +448,22 @@ describe("MusicBrainz rate limiting", () => {
     expect(gaps[0]).toBe(1_000);
   });
 
+  it("answers from the cache at once while other requests wait for the limit", async () => {
+    const { fetch, mock } = recordingSearch();
+    const client = new MusicBrainzClient({ fetch, cache: testCache() });
+    const known = await client.searchRecording("known");
+    const waiting = Promise.all(["a", "b", "c"].map((title) => client.searchRecording(title)));
+    const before = Date.now();
+
+    expect(await client.searchRecording("known")).toEqual(known);
+
+    expect(Date.now()).toBe(before);
+    expect(mock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await waiting;
+    expect(mock).toHaveBeenCalledTimes(4);
+  });
+
   it("spaces out concurrent requests", async () => {
     const { fetch, mock } = recordingSearch();
     const client = new MusicBrainzClient({ fetch });
