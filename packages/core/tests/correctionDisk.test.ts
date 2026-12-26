@@ -1,6 +1,6 @@
 /** What a correction reads from the disk, and that its plan equals a full re-plan. */
 import fs from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -153,6 +153,39 @@ describe("files that change on disk after the plan", () => {
       "d/Delta (2000).mkv", "d/Delta.mkv",
     ].map((name) => path.normalize(name)));
     expect(await readFile(path.join(dir, "d/Delta (2000).mkv"), "utf8")).toBe(path.normalize("d/Delta (2000).mkv"));
+  });
+});
+
+describe("a change in another folder before a correction", () => {
+  const at = (root: string, file: string) => path.join(dir, root, file);
+  it.each<[string, (root: string) => Promise<void>]>([
+    ["subtitle added", (root) => writeFile(at(root, "b/Beta.srt"), "late")],
+    ["subtitle deleted", (root) => unlink(at(root, "b/Beta.en.srt"))],
+    ["subtitle renamed", (root) => rename(at(root, "b/Beta.en.srt"), at(root, "b/other.srt"))],
+    ["new name taken", (root) => writeFile(at(root, "b/Beta (2000).mkv"), "late")],
+    ["new subtitle name taken", (root) => writeFile(at(root, "b/Beta (2000).en.srt"), "late")],
+    ["video deleted", (root) => unlink(at(root, "b/Beta.mkv"))],
+  ])("%s: gives what a full re-plan gives when the change comes right after it", async (_name, change) => {
+    const run = async (root: string, changeFirst: boolean) => {
+      const videos = await put(`${root}/a/Alpha.mkv`, `${root}/b/Beta.mkv`);
+      await put(`${root}/b/Beta.en.srt`);
+      for (const file of [...videos, at(root, "b/Beta.en.srt")]) await writeFile(file, path.basename(file));
+      const svc = service();
+      const corrector = await plan(svc, videos);
+      if (changeFirst) await change(root);
+      await corrector.setName(0, "Typed");
+      if (!changeFirst) {
+        await corrector.replan();
+        await change(root);
+      }
+      const done = await svc.executeRename(corrector.operations);
+      const names = (await readdir(path.join(dir, root), { recursive: true })).filter((name) => path.extname(name)).sort();
+      return {
+        plan: done.map((op) => [op.status, op.skipReason, op.errorMessage?.replaceAll(root, ""), companions(op)]),
+        files: await Promise.all(names.map(async (name) => [name, await readFile(at(root, name), "utf8")])),
+      };
+    };
+    expect(await run("before", true)).toEqual(await run("after", false));
   });
 });
 
