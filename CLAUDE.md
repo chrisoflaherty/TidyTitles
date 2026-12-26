@@ -65,7 +65,7 @@ CLI / Electron main → RenameSession → RenameService → Parser → Providers
 - `providers/` - `tmdb.ts`, `tvdb.ts`, `musicbrainz.ts` (fetch-based, implement the interfaces in `base.ts`), `cache.ts`, `memo.ts` (season listings, episode groups, and translations once per client, that is per run). Identical requests in flight share one call; TMDB/TVDB retry a 429 a bounded number of times, MusicBrainz never retries
 - `renamer.ts`, `associatedFiles.ts`, `conflictResolution.ts`, `coverArt.ts` - File operations
 - `transfer.ts` - Move, copy, hard link (safe temp-then-link copy, cross-volume moves), file fingerprints, and undo of one file
-- `cloneCopy.ts` - The copy to a temporary name that `transfer.ts` and `tags/rewrite.ts` start from: on macOS a clone made with `/bin/cp -c` (4 MB or more, within one APFS volume, writable source), otherwise and on any failure a plain `copyFile`
+- `cloneCopy.ts` - The copy to a temporary name that `transfer.ts` and `tags/rewrite.ts` start from: on macOS a clone made with `/bin/cp -c` (8 MB or more, 4 MB for tags, within one APFS volume, writable source; extended attributes and the hidden flag are taken off, so the result equals a plain copy), otherwise and on any failure a plain `copyFile`
 - `output.ts` - Output folders per media kind, `OutputFolderError` checks before anything moves, `applyTransferChecks` (hard links across volumes)
 - `config.ts` - `ConfigService`: zod-validated settings in TOML, plus rename history
 - `renameService.ts` - Workflow orchestrator: parse, fetch, plan, execute, undo. Lookups run concurrently (`concurrency.ts`); questions to the selection callback and progress stay one at a time, in file order
