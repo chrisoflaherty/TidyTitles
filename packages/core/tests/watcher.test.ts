@@ -4,7 +4,7 @@ import { MEDIA_EXTENSIONS } from "../src/scan";
 import type { WatchEvent } from "../src/watchEvents";
 import { FINDER_BUSY_BIRTHTIME_MS } from "../src/watchNames";
 import { FolderWatcher, normalizeWatchFolders, type FolderWatcherOptions, type ReadyFile } from "../src/watcher";
-import { FakeClock, MemoryFs } from "./watchFakes";
+import { FakeClock, MemoryFs, flush } from "./watchFakes";
 
 const ROOT = path.resolve("/watch/downloads");
 const SETTLE = 10_000;
@@ -62,6 +62,119 @@ describe("files present at start", () => {
     expect(ready).toEqual([]);
     await clock.advance(5_000);
     expect(readyPaths()).toEqual([at("Old.Movie.2001.mkv")]);
+    watcher.stop();
+  });
+});
+
+describe("while the folders are still being listed", () => {
+  const OTHER = path.resolve("/watch/share");
+
+  it("counts and processes a folder's existing files only once all are known", async () => {
+    fs.write(at("Old.Movie.2001.mkv"), 100);
+    fs.write(at("sub", "Other.2002.mp4"), 100);
+    fs.hold(at("sub"));
+    const watcher = create();
+    const started = watcher.start();
+    await flush();
+    expect(watcher.folderInfo()).toEqual([{ folder: ROOT, status: "ok", existing: 0, polling: false, scanning: true }]);
+    expect(watcher.counts().existing).toBe(0);
+    expect(watcher.processExisting()).toBe(0);
+    fs.release(at("sub"));
+    await started;
+    expect(watcher.folderInfo()).toEqual([{ folder: ROOT, status: "ok", existing: 2, polling: false }]);
+    expect(watcher.processExisting()).toBe(2);
+    await clock.advance(SETTLE + 2_000);
+    expect(readyPaths()).toHaveLength(2);
+    watcher.stop();
+  });
+
+  it("works with the folders that are done while another one hangs", async () => {
+    fs.write(at("Old.Movie.2001.mkv"), 100);
+    fs.write(path.join(OTHER, "Far.2002.mkv"), 100);
+    fs.hold(OTHER);
+    let listed = 0;
+    const watcher = create({ folders: [ROOT, OTHER], onListed: () => (listed += 1) });
+    void watcher.start();
+    await flush();
+    expect(listed).toBe(1);
+    expect(watcher.folderInfo().map((f) => [f.existing, f.scanning])).toEqual([[1, undefined], [0, true]]);
+    expect(watcher.processExisting()).toBe(1);
+    fs.write(at("New.2010.mkv"), 10);
+    fs.fire(ROOT);
+    await clock.advance(SETTLE * 2);
+    expect(readyPaths().sort()).toEqual([at("New.2010.mkv"), at("Old.Movie.2001.mkv")]);
+    expect(ofType("started")).toEqual([]);
+    watcher.stop();
+  });
+
+  it("does not finish an interrupted listing, and lists again after a restart", async () => {
+    fs.write(at("Old.Movie.2001.mkv"), 100);
+    fs.hold(ROOT);
+    const watcher = create();
+    void watcher.start();
+    await flush();
+    watcher.stop();
+    void watcher.start();
+    await flush();
+    expect(fs.listed.length).toBe(2);
+    expect(watcher.folderInfo()[0]!.scanning).toBe(true);
+    fs.release(ROOT);
+    await flush();
+    expect(ofType("started")).toHaveLength(1);
+    expect(ofType("started")[0]!.folders[0]!.existing).toBe(1);
+    expect(fs.watchers.filter((w) => !w.closed)).toHaveLength(1);
+    watcher.stop();
+    expect(clock.pending).toBe(0);
+    expect(fs.watchers.filter((w) => !w.closed)).toHaveLength(0);
+  });
+
+  it("stops listing at once when stopped", async () => {
+    for (let i = 0; i < 20; i++) fs.write(at(`dir${i}`, "Movie.2001.mkv"), 100);
+    fs.hold(at("dir0"));
+    const watcher = create();
+    void watcher.start();
+    await flush();
+    const calls = fs.listed.length;
+    watcher.stop();
+    fs.release(at("dir0"));
+    await flush();
+    expect(fs.listed.length).toBe(calls);
+    expect(ofType("started")).toEqual([]);
+    expect(clock.pending).toBe(0);
+  });
+
+  it("does not hand a file on twice when an interrupted scan's answer comes late", async () => {
+    const watcher = create({ rescanMs: 1_000 });
+    await watcher.start();
+    const file = fs.write(at("New.2010.mkv"), 10);
+    fs.hold(file);
+    await clock.advance(1_000);
+    watcher.stop();
+    // The old scan still waits for its answer; later ones are answered at once.
+    const release = fs.detach(file);
+    await watcher.start();
+    await clock.advance(SETTLE + 2_000);
+    expect(readyPaths()).toEqual([file]);
+    release();
+    await clock.advance(SETTLE * 3);
+    expect(readyPaths()).toEqual([file]);
+    watcher.stop();
+  });
+
+  it("leaves files alone that a listing finds late, and picks up those it already passed", async () => {
+    fs.mkdir(at("a"));
+    fs.mkdir(at("b"));
+    fs.hold(at("b"));
+    const watcher = create();
+    const started = watcher.start();
+    await flush();
+    fs.write(at("a", "Passed.2010.mkv"), 10);
+    fs.write(at("b", "Ahead.2010.mkv"), 10);
+    fs.release(at("b"));
+    await started;
+    expect(watcher.counts().existing).toBe(1);
+    await clock.advance(30_000 + SETTLE + 2_000);
+    expect(readyPaths()).toEqual([at("a", "Passed.2010.mkv")]);
     watcher.stop();
   });
 });

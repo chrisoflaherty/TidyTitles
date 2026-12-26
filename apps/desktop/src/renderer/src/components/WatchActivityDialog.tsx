@@ -77,6 +77,11 @@ export function WatchActivityDialog({
               Process {formatCount(state.existing)} Existing {state.existing === 1 ? "File" : "Files"}
             </button>
           )}
+          {state?.enabled && state.existing === 0 && state.folders.some((f) => f.scanning) && (
+            <button type="button" className="btn" disabled title="Available once the folders have been listed" data-testid="watch-process-existing">
+              Process Existing Files
+            </button>
+          )}
           {state && state.retrying > 0 && (
             <button type="button" className="btn" onClick={() => void api.retryWatchNow()} data-testid="watch-retry-now">
               Retry Lookups Now

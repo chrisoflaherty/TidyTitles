@@ -40,7 +40,7 @@ export function watchDetails(state: WatchViewState): string[] {
   const lines: string[] = [];
   if (!state.enabled) return ["Turn on watch folders in Settings → Watch."];
   for (const f of state.folders) {
-    const status = f.status === "missing" ? " (missing)" : f.status === "error" ? " (can’t be read)" : "";
+    const status = f.status === "missing" ? " (missing)" : f.status === "error" ? " (can’t be read)" : f.scanning ? " (listing the files already there…)" : "";
     lines.push(`${f.folder}${status}`);
   }
   if (state.arriving > 0) lines.push(`${plural(state.arriving, "file")} still arriving`);

@@ -102,7 +102,12 @@ export class WatchManager {
     return this.controller.currentSettings;
   }
 
-  /** Start, restart, or stop watching to match the settings. */
+  /**
+   * Start, restart, or stop watching to match the settings. Resolves once the
+   * folders have been listed, which can take minutes on a slow share or never
+   * end on one that hangs: the window and Save do not wait for it. A later
+   * call takes over at once.
+   */
   async apply(): Promise<void> {
     if (this.disposed) return;
     const watch = this.settings.watch;
@@ -122,7 +127,7 @@ export class WatchManager {
         this.changed();
         return;
       }
-      this.watcher = new FolderWatcher({
+      const watcher: FolderWatcher = new FolderWatcher({
         folders: watch.folders,
         recursive: watch.recursive,
         extensions: extensionsForMediaType(undefined),
@@ -134,9 +139,16 @@ export class WatchManager {
         ...(this.options.clock ? { clock: this.options.clock } : {}),
         ...(this.options.platform ? { platform: this.options.platform } : {}),
         ...this.options.timings,
-        onEvent: (event) => this.onEvent(event),
-        onReady: (files) => this.queue.add(files),
+        // A replaced watcher may still be waiting for the disk: what it finds then is stale.
+        onEvent: (event) => {
+          if (watcher === this.watcher) this.onEvent(event);
+        },
+        onReady: (files) => {
+          if (watcher === this.watcher) this.queue.add(files);
+        },
+        onListed: () => this.changed(),
       });
+      this.watcher = watcher;
       if (!this.paused) await this.startWatcher();
     }
     this.changed();
@@ -146,7 +158,10 @@ export class WatchManager {
     const watcher = this.watcher;
     if (!watcher) return;
     await this.history.refresh().catch(() => undefined);
-    if (watcher === this.watcher && !this.paused) await watcher.start();
+    if (watcher !== this.watcher || this.paused) return;
+    const listed = watcher.start();
+    this.changed(); // Shown as being listed until then.
+    await listed;
   }
 
   private stopWatcher(): void {
@@ -168,7 +183,7 @@ export class WatchManager {
     this.changed();
   }
 
-  /** Treat the files already in the folders as new arrivals. */
+  /** Treat the files already in the folders as new arrivals (folders still being listed are left out). */
   processExisting(): number {
     const n = this.watcher?.processExisting() ?? 0;
     if (n > 0) this.log({ kind: "info", path: "", text: `Processing ${plural(n, "file")} that ${n === 1 ? "was" : "were"} already in the watch folders` });
@@ -241,7 +256,7 @@ export class WatchManager {
     this.taking = true;
     try {
       if (watcherKey(this.settings.watch) !== this.key) {
-        await this.apply();
+        void this.apply(); // Takes over at once; the listing can go on for long.
         return { kind: "nothing" };
       }
       return this.settings.watch.mode === "automatic" ? await this.takeAutomatic() : await this.takeForReview(this.queue.take(MAX_WATCH_ADD));
@@ -299,7 +314,7 @@ export class WatchManager {
       const result = await this.controller.runWatchBatch(batch);
       if (!result) {
         this.queue.putBack(batch);
-        await this.apply();
+        void this.apply();
         if (!this.paused && this.settings.watch.mode === "review") {
           forReview.push(...this.queue.take(MAX_WATCH_ADD));
         }
