@@ -1023,8 +1023,8 @@ export class RenameSession {
 
   /**
    * Add files to a plan: one operation per path, in order, looking up only
-   * the files `previous` does not have, those whose lookup failed, and music
-   * files whose tags changed. The rest keep their matches, skipped questions,
+   * the files `previous` does not have, those without a result (`wantsRetry`),
+   * and music files whose tags changed. The rest keep their matches, skipped questions,
    * and corrections, and questions already answered are not asked again.
    * Pass the result to `replan`, which plans all files together. As there,
    * both sessions must look files up the same way.

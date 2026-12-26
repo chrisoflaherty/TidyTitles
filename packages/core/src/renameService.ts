@@ -423,9 +423,10 @@ interface AnsweredQuestion {
 const questions = new WeakMap<PlannedMediaFile, AnsweredQuestion>();
 const unchecked = new WeakSet<PlannedMediaFile>();
 
-/** True when looking the file up again may help: a provider failed, and the user has not corrected the file. */
+/** True when looking the file up again may help: nothing was found or a provider failed, and the user did not decide on it. */
 export function wantsRetry(file: PlannedMediaFile): boolean {
-  return file.lookupError !== undefined || (unchecked.has(file) && !file.correction);
+  if (file.correction || file.selectionSkipped) return false;
+  return !file.matchedMetadata || unchecked.has(file);
 }
 
 /**

@@ -98,7 +98,7 @@ Each match shows its title and year, and details such as the release date, netwo
 
 - **Select** (or Enter, or double-click a match) uses the selected match.
 - **Skip This File** (or Esc) leaves the file unchanged; it is marked **No match**.
-- **Cancel All** stops the whole fetch.
+- **Cancel All** stops the whole fetch. If the question is about a file from a watch folder, the files already fetched keep their new names; the new one is tried again when the next file arrives.
 
 You are asked each question once per fetch. When later files produce the same list of matches (every episode of one show, or two copies of a movie), your answer, or your skip, is applied to them too. For music, once you pick a track, other files in the same folder take the match on the same album without asking. Click **Fetch Metadata** again to be asked afresh.
 
@@ -287,7 +287,7 @@ Watching runs **only while TidyTitles is open**. There is no background service 
 - **A file is touched only once it has finished arriving**: its size and modification time have not changed for the settle period, and it does not have a temporary download name such as `.part`, `.crdownload`, or `.download`. See [Configuration → Watch folders](Configuration.md#watch-folders) for the full rules.
 - **Review before renaming**: new files are added to the file list and their metadata is fetched. If a search finds several matches you are asked which one. Files already fetched keep their matches, your answers, and the names you typed, and a question you already answered is not asked again. Nothing is renamed until you click **Rename**.
 - **Rename automatically when the match is certain**: a file is renamed without asking only when the lookup finds exactly one match and nothing already has its new name. Files with several matches, no match, a failed lookup, or a name that is taken are added to the file list for review instead. Automatic renames are in **History** and can be undone there.
-- **While TidyTitles is busy** (fetching, renaming, or with a dialog open), new files wait and are taken as soon as it is free. Adding them starts a new fetch of the whole list, as adding any files does, so matches you changed by hand in the current list are fetched again.
+- **While TidyTitles is busy** (fetching, renaming, or with a dialog open), new files wait and are taken as soon as it is free. Adding them looks up only the new files, music files whose tags changed, and files that have no result yet; the rest of the list stays as you left it. After a rename, or when settings changed outside the app, the whole list is fetched again.
 - **Files already in a folder** when watching starts are left alone. To process them, open the watch activity and click **Process Existing Files**.
 
 **The status bar** shows whether watching is on: **Watching · Review** or **Watching · Automatic** with a green dot, **Watching paused**, or **Watch folder missing** (red) when a folder is not there (for example, a drive is not connected; it is watched again when it comes back). It also shows how many files are arriving, and a badge counts what happened since you last looked. **Pause** stops watching until you click **Resume** or restart the app; files that arrived while paused are picked up on resume.

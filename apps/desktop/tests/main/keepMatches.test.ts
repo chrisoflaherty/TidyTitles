@@ -213,6 +213,15 @@ describe("files added for review", () => {
     expect((await arrive(controller, "Movie 5.mkv")).lookups.sort()).toEqual(["Movie 5", "Song 4"]);
   });
 
+  it("searches again for files without a match, but not for skipped or cleared ones", async () => {
+    const { controller } = await open();
+    answer = () => null;
+    await arrive(controller, "Nomatch 1.mkv", "Ambig 2.mkv", "Movie 3.mkv");
+    await controller.clearMatch(idOf(controller, "Movie 3.mkv"));
+    expect((await arrive(controller, "Movie 4.mkv")).lookups.sort()).toEqual(["Movie 4", "Nomatch 1"]);
+    expect(questions).toEqual([]);
+  });
+
   it("looks a music file up again when its tags changed, and keeps one that is gone", async () => {
     const { controller } = await open();
     await arrive(controller, "Song 1.mp3", "Song 2.mp3", "Movie 3.mkv");
