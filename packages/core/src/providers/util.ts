@@ -103,6 +103,44 @@ export function requestKey(endpoint: string, params: QueryParams): string {
   return JSON.stringify([endpoint, Object.entries(params).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))]);
 }
 
+/**
+ * Remembers, while one fetch runs, that the server refused the API key, so
+ * the remaining files get the same error without asking again.
+ *
+ * Only a definite refusal belongs here, and an accepted request outweighs
+ * it: a key that worked in this run is never remembered as refused. Outside
+ * a run (searching again to correct a match) every request is sent.
+ */
+export class KeyRefusal {
+  private running = false;
+  private accepted = false;
+  private refused = false;
+
+  /** True when the key was refused in this run and no request succeeded. */
+  get isRefused(): boolean {
+    return this.refused;
+  }
+
+  startRun(): void {
+    this.running = true;
+    this.refused = false;
+  }
+
+  endRun(): void {
+    this.running = false;
+    this.refused = false;
+  }
+
+  accept(): void {
+    this.accepted = true;
+    this.refused = false;
+  }
+
+  refuse(): void {
+    if (this.running && !this.accepted) this.refused = true;
+  }
+}
+
 /** Retries for HTTP 429 (TMDB and TVDB only; MusicBrainz is never retried). */
 export interface RateLimitRetryOptions {
   /** Retries after the first 429 (default 2, so at most 3 attempts). */

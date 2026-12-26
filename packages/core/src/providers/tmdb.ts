@@ -29,6 +29,7 @@ import {
   optionalString,
   parseIsoDate,
   InflightRequests,
+  KeyRefusal,
   readJson,
   requestKey,
   requireNumber,
@@ -44,6 +45,14 @@ import {
 } from "./util";
 
 const LABEL = "TMDB";
+
+const INVALID_KEY_MESSAGE = "Invalid TMDB API key";
+
+/**
+ * TMDB `status_code` values of a 401 that is about the key itself: 7
+ * (invalid) and 10 (suspended). See https://developer.themoviedb.org/docs/errors
+ */
+const KEY_REFUSED_CODES: ReadonlySet<unknown> = new Set([7, 10]);
 
 export interface TMDBClientOptions {
   /**
@@ -86,6 +95,9 @@ export class TMDBClient implements MovieProvider, TVProvider {
   private readonly inflight = new InflightRequests<JsonObject>();
   /** Seasons, show details, episode groups, and English fallbacks, once per client (one run). */
   private readonly memo = new RunMemo();
+  /** Requests the server answered 404 to, as `endpoint:language` (see `seasonData`). */
+  private readonly notFound = new Set<string>();
+  readonly keyRefusal = new KeyRefusal();
   readonly episodeOrder: EpisodeOrder;
   /** True when the key is a v4 bearer token (those are 200+ characters). */
   readonly usesBearerToken: boolean;
@@ -118,6 +130,8 @@ export class TMDBClient implements MovieProvider, TVProvider {
   }
 
   private async fetchJson(endpoint: string, query: QueryParams): Promise<JsonObject> {
+    if (this.keyRefusal.isRefused) throw new AuthenticationError(INVALID_KEY_MESSAGE);
+
     const headers: Record<string, string> = { Accept: "application/json" };
     if (this.usesBearerToken) headers.Authorization = `Bearer ${this.apiKey}`;
 
@@ -133,13 +147,27 @@ export class TMDBClient implements MovieProvider, TVProvider {
       this.rateLimitRetry,
     );
 
-    if (response.status === 401) throw new AuthenticationError("Invalid TMDB API key");
+    if (response.status === 401) {
+      void this.noteRefusal(response);
+      throw new AuthenticationError(INVALID_KEY_MESSAGE);
+    }
+    if (response.status === 404) this.notFound.add(`${endpoint}:${query.language}`);
     if (response.status === 429) throw new RateLimitError("TMDB rate limit exceeded");
     if (response.status >= 400) throw new ProviderError(`TMDB API error: ${response.status}`);
 
     const data = requireObject(await readJson(response, LABEL), LABEL, "response");
+    this.keyRefusal.accept();
     this.cache?.set(TMDBClient.PROVIDER_NAME, endpoint, query, data);
     return data;
+  }
+
+  /**
+   * Remember a 401 only when its body names the key as the reason. The
+   * file's error does not wait for the body, which may be slow or never end.
+   */
+  private async noteRefusal(response: Response): Promise<void> {
+    const body: unknown = await response.json().catch(() => undefined);
+    if (isRecord(body) && KEY_REFUSED_CODES.has(body.status_code)) this.keyRefusal.refuse();
   }
 
   /** Search for movies by title, optionally narrowed by release year. */
@@ -440,8 +468,11 @@ export class TMDBClient implements MovieProvider, TVProvider {
     return name || english || `Episode ${number}`;
   }
 
+  /** A season's listing. One that TMDB does not have (404) is asked for once per run. */
   private seasonData(showId: number, season: number, language: string): Promise<JsonObject | undefined> {
-    return this.details(`/tv/${showId}/season/${season}`, language);
+    const endpoint = `/tv/${showId}/season/${season}`;
+    if (this.notFound.has(`${endpoint}:${language}`)) return Promise.resolve(undefined);
+    return this.details(endpoint, language);
   }
 
   private showDetails(showId: number, language: string): Promise<JsonObject | undefined> {

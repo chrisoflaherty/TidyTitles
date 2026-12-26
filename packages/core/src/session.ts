@@ -976,7 +976,15 @@ export class RenameSession {
    */
   async plan(paths: readonly string[], options: PlanOptions = {}): Promise<PlannedOperation[]> {
     const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
-    const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
+    const { tmdb, tvdb } = this.providers.clients;
+    const keys = [tmdb?.keyRefusal, tvdb?.keyRefusal];
+    for (const key of keys) key?.startRun();
+    let operations: PlannedOperation[];
+    try {
+      operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
+    } finally {
+      for (const key of keys) key?.endRun();
+    }
     await checkOutputFolders(this.output, operations, { dryRun: true });
     return operations;
   }
