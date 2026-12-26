@@ -30,7 +30,7 @@ let c: AppController;
 /** File names asked about, in order. */
 let asked: string[];
 /** The answer to every question; "cancel" cancels the fetch there. */
-let answer: (filename: string) => number | null | "cancel";
+let answer: (filename: string) => number | null | "cancel" | "skip all";
 
 const check = (title: string) => {
   if (down.has(title)) throw new ProviderError("503 Service Unavailable");
@@ -83,6 +83,10 @@ beforeEach(async () => {
       const result = answer(request.filename);
       setTimeout(() => {
         if (result === "cancel") return c.cancelFetch();
+        if (result === "skip all") {
+          asked.push(request.filename);
+          return c.skipRemainingSelections(request.id);
+        }
         asked.push(request.filename);
         c.answerSelection(request.id, result);
       });
@@ -108,6 +112,23 @@ const newNames = () => c.getState().operations!.map((op) => path.basename(op.des
 const status = () => c.getState().status.text;
 
 describe("AppController: answers after an interruption", () => {
+  it("uses earlier answers after Skip All Remaining, and does not remember the questions it skipped", async () => {
+    await add(...FILMS, "Echo.2001.mkv");
+    answer = (name) => (name === "Carol.2001.mkv" ? "cancel" : 1);
+    expect(await fetchAsks()).toEqual(FILMS.slice(0, 2));
+
+    // Echo fails, so the list stays unfinished.
+    down.add("Echo");
+    answer = () => "skip all";
+    expect(await fetchAsks()).toEqual(["Bravo.2001.mkv"]);
+    expect(c.getState().operations!.map((op) => op.status)).toEqual(["pending", "skipped", "skipped", "skipped", "skipped"]);
+    expect(newNames()[0]).toBe("Alpha v2 (2002).mkv");
+
+    // Only Alpha's answer and the skip of Bravo were the user's own.
+    answer = () => 1;
+    expect(await fetchAsks()).toEqual(["Carol.2001.mkv", "Delta.2001.mkv"]);
+  });
+
   it("asks everything again when a finished list is fetched again", async () => {
     await add(...FILMS);
     expect(await fetchAsks()).toEqual(FILMS);
