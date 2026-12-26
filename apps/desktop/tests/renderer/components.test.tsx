@@ -218,6 +218,29 @@ describe("App", () => {
     expect(screen.getByTestId("rename").textContent).toContain("Rename 2");
   });
 
+  it("shows new names main sends after Settings are saved, or why there are none", async () => {
+    const { api, emit } = createFakeApi(plannedState);
+    render(<App />);
+    const save = async () => {
+      await userEvent.click(await screen.findByTestId("settings"));
+      await screen.findByTestId("template-movie");
+      await userEvent.click(screen.getByTestId("settings-save"));
+      await waitFor(() => expect(screen.queryByTestId("settings-save")).toBeNull());
+    };
+    await save();
+    const operations = plannedState.operations!.map((o, i) => (i === 0 ? { ...o, destination: "/media/Fresh Name.mkv" } : o));
+    act(() => emit(EVENTS.state, { ...plannedState, operations }));
+    expect(screen.getAllByTestId("file-row")[0]!.textContent).toContain("Fresh Name.mkv");
+    expect(screen.queryByTestId("error-dialog")).toBeNull();
+
+    api.saveSettings.mockResolvedValueOnce({ ok: true, planError: "The movie output folder doesn't exist: /x" });
+    await save();
+    const dialog = await screen.findByTestId("error-dialog");
+    expect(dialog.textContent).toContain("The movie output folder doesn't exist: /x");
+    expect(dialog.textContent).toContain("your matches are kept");
+    expect(api.fetch).not.toHaveBeenCalled();
+  });
+
   it("asks main to choose a match and answers with the selected index", async () => {
     const { api, emit } = createFakeApi(appState({ files, busy: "fetching" }));
     render(<App />);

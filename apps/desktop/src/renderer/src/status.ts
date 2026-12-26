@@ -84,6 +84,9 @@ function skippedStatus(op: PlannedOperation): StatusView {
     case "duplicate_destination":
       return red("Duplicate name", "Another file in this list would get the same name.", "alert");
     case "would_overwrite":
+      if (op.mediaFile.correction?.customName !== undefined) {
+        return red("Name taken", "A file with the name you typed already exists. Choose another name.", "alert");
+      }
       return red("Name taken", "A file with the new name already exists. Change the conflict setting to overwrite or add a version number.", "alert");
     case "cross_device_link":
       return red("Can't link across drives", "Hard links work only within one drive, and the new name would be on another drive. Choose Copy or Move, or an output folder on the same drive.", "alert");
