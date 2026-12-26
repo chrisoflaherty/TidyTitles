@@ -233,12 +233,16 @@ function tokenize(text: string, brackets: BracketGroup[]): Token[] {
 /**
  * Split "S01E01-GRP" into "S01E01" and "GRP" (guessit reads the suffix as
  * the episode title). "S01E01-E02" and "1x01-02" stay whole.
+ *
+ * Here and in `episodeMarker`, a repeated part must match in only one way
+ * ("-E02" as one alternative, "-1x02" as "-1" then "x02"): otherwise the time
+ * doubles with every episode in the name.
  */
 function splitMarkerSuffixes(tokens: Token[]): Token[] {
   const out: Token[] = [];
   for (const t of tokens) {
     const m =
-      /^(s\d{1,4}e\d{1,4}(?:(?:-?e|[-+x]e?)\d{1,4}|-s\d{1,4}e\d{1,4})*|\d{1,2}x\d{1,3}(?:-\d{1,2}x\d{1,3}|[-x]\d{1,3})*)-(?!(?:s\d+)?e?\d+(?:x\d+)?(?:[-+xe]|$))(.+)$/i.exec(
+      /^(s\d{1,4}e\d{1,4}(?:(?:[-+x]?e|[-+x])\d{1,4}|-s\d{1,4}e\d{1,4})*|\d{1,2}x\d{1,3}(?:[-x]\d{1,3})*)-(?!(?:s\d+)?e?\d+(?:x\d+)?(?:[-+xe]|$))(.+)$/i.exec(
         t.text,
       );
     if (m) {
@@ -396,7 +400,7 @@ function episodeClass(
 
 function episodeMarker(text: string): Classified | undefined {
   // S01E01, S01E01E02, S01E01-E03, S01E01-03, S01E01+E02, S01E01xE02, S01E01-S01E03
-  let m = /^s(\d{1,4})[ ._-]?e(\d{1,4})((?:(?:-?e|[-+x]e?)\d{1,4}|-s\d{1,4}e\d{1,4})*)$/i.exec(text);
+  let m = /^s(\d{1,4})[ ._-]?e(\d{1,4})((?:(?:[-+x]?e|[-+x])\d{1,4}|-s\d{1,4}e\d{1,4})*)$/i.exec(text);
   if (m) {
     return episodeClass(
       Number(m[1]), Number(m[2]), m[3]!, /(-s(?<season>\d+)e|-?e|[-+x]e?)(?<episode>\d+)/gi,
@@ -404,7 +408,7 @@ function episodeMarker(text: string): Classified | undefined {
     );
   }
   // 1x01, 1x01-03 (a range), 1x01x02 and 1x01-1x02 (lists)
-  m = /^(\d{1,2})x(\d{1,3})((?:-\d{1,2}x\d{1,3}|[-x]\d{1,3})*)$/i.exec(text);
+  m = /^(\d{1,2})x(\d{1,3})((?:[-x]\d{1,3})*)$/i.exec(text);
   if (m) {
     return episodeClass(
       Number(m[1]), Number(m[2]), m[3]!, /(-(?<season>\d+)x|[-x])(?<episode>\d+)/gi,
