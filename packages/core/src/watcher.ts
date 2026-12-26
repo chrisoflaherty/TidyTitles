@@ -367,7 +367,13 @@ export class FolderWatcher {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    await Promise.all(this.roots.map((root) => this.scan(root)));
+    await Promise.all(
+      this.roots.map(async (root) => {
+        await this.scan(root);
+        // Not caused by an event: the first event after it need not wait out a gap.
+        root.scanMs = 0;
+      }),
+    );
     // Paused and resumed meanwhile: the scan still under way reports it.
     if (!this.running || this.roots.some((r) => r.status === "pending")) return;
     this.emit({ type: "started", folders: this.folderInfo() });

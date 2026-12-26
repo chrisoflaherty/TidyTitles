@@ -632,6 +632,20 @@ describe("events in a folder that is slow to scan", () => {
     watcher.stop();
   });
 
+  it("scans half a second after an event that follows the start, and only then spaces scans", async () => {
+    const watcher = await startTree(SCAN_MS);
+    watcher.stop();
+    const resumed = watcher.start();
+    await clock.advance(SCAN_MS);
+    await resumed;
+    const file = fs.write(at("Show 1", "New.mkv"), 1);
+    fs.fire(file);
+    await clock.advance(500 + SCAN_MS);
+    expect(ofType("arriving").map((e) => e.path)).toEqual([file]);
+    expect(await keepBusy(60_000)).toBeLessThanOrEqual(16);
+    watcher.stop();
+  });
+
   it("finds a file whose event was lost at the next event-driven scan", async () => {
     const watcher = await startTree(SCAN_MS);
     await keepBusy(10_000);
