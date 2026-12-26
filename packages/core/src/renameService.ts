@@ -20,11 +20,13 @@
 
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { setImmediate } from "node:timers/promises";
 import {
   generateAssociatedDestination,
   getExtensionsFromSettings,
   pathStem,
   pathSuffix,
+  type AssociatedFile,
 } from "./associatedFiles";
 import { abortable, Limiter, mapConcurrent, OrderedProgress } from "./concurrency";
 import type { AssociatedFilesSettings } from "./config";
@@ -183,6 +185,21 @@ export type SkipReason =
  * the matched media kind); undefined keeps it next to the original.
  */
 export type DestinationDirResolver = (mediaFile: PlannedMediaFile) => string | undefined;
+
+export interface PreviewOptions {
+  /**
+   * For planning the same files again after a correction: the last plan's
+   * operations of the files that changed since. Only the folders those files
+   * are in, were going to, and go to now are read again; other files keep the
+   * associated files the last plan found (a file it did not ask about, such
+   * as a duplicate name, is read). Everything is read as usual when the plan
+   * depends on the disk in other ways (a conflict strategy other than "skip",
+   * or hard links).
+   */
+  corrected?: readonly PlannedOperation[];
+  /** Plan only the media files' own names, without associated files. Default false. */
+  nameOnly?: boolean;
+}
 
 /** A rename operation produced by `generatePreview`. */
 export interface PlannedOperation extends RenameOperation {
@@ -515,6 +532,11 @@ function isValidIndex(index: SelectionResult, length: number): index is number {
 
 function samePath(a: string, b: string): boolean {
   return path.normalize(a) === path.normalize(b);
+}
+
+/** The folder `file` is in, equal for spellings that may be the same folder (case, Unicode form). */
+function folderKey(file: string): string {
+  return path.dirname(path.normalize(file)).normalize("NFC").toLowerCase();
 }
 
 // ---------------------------------------------------------------------------
@@ -954,11 +976,10 @@ export class RenameService {
     const taken = (p: string) => reserved.has(path.normalize(p));
     let result = desired;
 
-    // A file that already has its target name (exactly, or differing only in
-    // case on a case-insensitive volume) is not a conflict with itself.
-    const isItself = samePath(source, desired) || isCaseOnlyRename(source, desired);
-
     if (this.conflictStrategy === "auto_version") {
+      // A file that already has its target name (exactly, or differing only in
+      // case on a case-insensitive volume) is not a conflict with itself.
+      const isItself = samePath(source, desired) || isCaseOnlyRename(source, desired);
       if (taken(desired) || (!isItself && existsSync(desired))) {
         const parent = path.dirname(desired);
         const stem = pathStem(desired);
@@ -982,6 +1003,23 @@ export class RenameService {
     return result;
   }
 
+  /** The associated files the last plan found, by media file. */
+  private lastFound: ReadonlyMap<PlannedMediaFile, AssociatedFile[]> = new Map();
+
+  /**
+   * The folders a plan after a correction reads again (see
+   * `PreviewOptions.corrected`); undefined when it has to read all of them.
+   */
+  private async foldersToReread(
+    corrected: readonly PlannedOperation[],
+    destinationDir?: string | DestinationDirResolver,
+  ): Promise<ReadonlySet<string> | undefined> {
+    // The other strategies and hard links ask the disk about every file anyway.
+    if (this.conflictStrategy !== "skip" || this.fileRenamer.transferMode === "hardlink") return undefined;
+    const renamed = await this.generatePreview(corrected.map((op) => op.mediaFile), destinationDir, { nameOnly: true });
+    return new Set([...corrected, ...renamed].flatMap((op) => [folderKey(op.source), folderKey(op.destination)]));
+  }
+
   /**
    * Plan rename operations. Files without a match (or whose lookup failed,
    * or whose template fails to render) become "skipped" operations whose
@@ -994,11 +1032,14 @@ export class RenameService {
   async generatePreview(
     mediaFiles: readonly PlannedMediaFile[],
     destinationDir?: string | DestinationDirResolver,
+    { corrected, nameOnly = false }: PreviewOptions = {},
   ): Promise<PlannedOperation[]> {
     const operations: PlannedOperation[] = [];
     const reserved = new Set<string>();
     // Lists each folder once for the whole plan (same results as findAssociatedFiles).
     const associatedFinder = new AssociatedFileFinder();
+    const reread = corrected && (await this.foldersToReread(corrected, destinationDir));
+    const found = new Map<PlannedMediaFile, AssociatedFile[]>();
 
     const skipped = (
       mediaFile: PlannedMediaFile,
@@ -1020,7 +1061,9 @@ export class RenameService {
       return op;
     };
 
-    for (const mediaFile of mediaFiles) {
+    for (const [i, mediaFile] of mediaFiles.entries()) {
+      // Files that keep what is known leave nothing to wait for: let other work in between.
+      if (reread && i % 100 === 99) await setImmediate();
       const metadata = mediaFile.matchedMetadata;
       if (!metadata) {
         operations.push(
@@ -1099,17 +1142,20 @@ export class RenameService {
 
       const associatedFiles: AssociatedFileRename[] = [];
       const settings = this.associatedFilesSettings;
-      if (settings.enabled) {
+      if (settings.enabled && !nameOnly) {
         const extensions = getExtensionsFromSettings({
           includeSubtitles: settings.subtitles,
           includeNfo: settings.nfo,
           includeImages: settings.images,
         });
         if (extensions.size > 0) {
-          const found = await associatedFinder.find(mediaFile.path, extensions);
+          const known =
+            reread && !reread.has(folderKey(mediaFile.path)) ? this.lastFound.get(mediaFile) : undefined;
+          const associated = known ?? (await associatedFinder.find(mediaFile.path, extensions));
+          found.set(mediaFile, associated);
           const newBaseName = pathStem(newPath);
           const originalStem = pathStem(mediaFile.path);
-          for (const assoc of found) {
+          for (const assoc of associated) {
             const generated = generateAssociatedDestination(
               assoc.path,
               newBaseName,
@@ -1140,6 +1186,7 @@ export class RenameService {
       );
     }
 
+    if (!nameOnly) this.lastFound = found;
     return operations;
   }
 
