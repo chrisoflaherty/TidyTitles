@@ -133,8 +133,12 @@ export class WatchQueue {
     this.backoffMs = 0;
   }
 
-  /** Try held files now (the user asked, or settings changed). */
+  /**
+   * Try held files now (the user asked, settings changed, or the network came
+   * back). If that fails, the waits start over with the short one.
+   */
   retryNow(): void {
+    this.backoffMs = 0;
     if (this.timer !== undefined) this.clock.clearTimeout(this.timer);
     this.release();
   }
