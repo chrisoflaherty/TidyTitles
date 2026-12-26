@@ -138,18 +138,6 @@ describe("MusicFilenameParser", () => {
 });
 
 describe("MUSIC_EXTENSIONS", () => {
-  it("includes common music extensions", () => {
-    for (const ext of [".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav"]) {
-      expect(MUSIC_EXTENSIONS.has(ext)).toBe(true);
-    }
-  });
-
-  it("excludes video extensions", () => {
-    for (const ext of [".mkv", ".mp4", ".avi"]) {
-      expect(MUSIC_EXTENSIONS.has(ext)).toBe(false);
-    }
-  });
-
   it("matches the Python set exactly", () => {
     expect([...MUSIC_EXTENSIONS].sort()).toEqual(
       [".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav", ".aiff", ".wma", ".aac", ".ape"].sort(),
@@ -313,52 +301,22 @@ describe("MusicMetadataParser (mocked music-metadata)", () => {
 });
 
 // Real audio files, generated with ffmpeg when it is available.
-const hasFfmpeg = (() => {
+const encoders = (() => {
   try {
-    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
+    const list = execFileSync("ffmpeg", ["-hide_banner", "-encoders"], { encoding: "utf8" });
+    const audio = new Set(Array.from(list.matchAll(/^\s*A\S{5}\s+(\w+)/gm), (m) => m[1]));
+    if (!audio.size) throw new Error("Could not read the FFmpeg audio encoder list");
+    return audio;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set<string>();
+    throw error;
   }
 })();
 
-describe.skipIf(!hasFfmpeg)("MusicMetadataParser (real files)", () => {
+describe("MusicMetadataParser (real files)", () => {
   let dir = "";
-  const made: string[] = [];
-
   beforeAll(() => {
     dir = mkdtempSync(path.join(os.tmpdir(), "tidytitles-music-"));
-    for (const ext of ["flac", "mp3", "m4a"]) {
-      const file = path.join(dir, `tone.${ext}`);
-      try {
-        execFileSync(
-          "ffmpeg",
-          [
-            "-hide_banner", "-loglevel", "error", "-y",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
-            "-metadata", "title=Hells Bells",
-            "-metadata", "artist=AC/DC",
-            "-metadata", "album=Back in Black",
-            "-metadata", "album_artist=AC/DC",
-            "-metadata", "date=1980-07-25",
-            "-metadata", "track=1/10",
-            "-metadata", "disc=1/1",
-            "-metadata", "genre=Rock",
-            file,
-          ],
-          { stdio: "ignore" },
-        );
-        made.push(ext);
-      } catch {
-        // This ffmpeg build lacks the encoder; the test below skips it.
-      }
-    }
-    execFileSync(
-      "ffmpeg",
-      ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=0.2",
-        path.join(dir, "07 - Untagged Artist - Untagged Song.flac")],
-      { stdio: "ignore" },
-    );
     writeFileSync(path.join(dir, "03 - Not Really Audio.mp3"), "this is not an mp3");
   });
 
@@ -366,29 +324,48 @@ describe.skipIf(!hasFfmpeg)("MusicMetadataParser (real files)", () => {
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  it.each(["flac", "mp3", "m4a"])("reads tags from a real .%s file", async (ext) => {
-    if (!made.includes(ext)) return;
-    const result = await new MusicMetadataParser().parse(path.join(dir, `tone.${ext}`));
+  for (const [ext, encoder] of Object.entries({ flac: "flac", mp3: "libmp3lame", m4a: "aac" })) {
+    it.skipIf(!encoders.has(encoder))(`reads tags from a real .${ext} file`, async () => {
+      const file = path.join(dir, `tone.${ext}`);
+      execFileSync("ffmpeg", [
+        "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5", "-c:a", encoder,
+        "-metadata", "title=Hells Bells",
+        "-metadata", "artist=AC/DC",
+        "-metadata", "album=Back in Black",
+        "-metadata", "album_artist=AC/DC",
+        "-metadata", "date=1980-07-25",
+        "-metadata", "track=1/10",
+        "-metadata", "disc=1/1",
+        "-metadata", "genre=Rock",
+        file,
+      ]);
+      const result = await new MusicMetadataParser().parse(file);
 
-    expect(result).toMatchObject({
-      title: "Hells Bells",
-      artist: "AC/DC",
-      album: "Back in Black",
-      albumArtist: "AC/DC",
-      year: 1980,
-      trackNumber: 1,
-      discNumber: 1,
-      genre: "Rock",
-      rawFilename: `tone.${ext}`,
-      source: "tags",
+      expect(result).toMatchObject({
+        title: "Hells Bells",
+        artist: "AC/DC",
+        album: "Back in Black",
+        albumArtist: "AC/DC",
+        year: 1980,
+        trackNumber: 1,
+        discNumber: 1,
+        genre: "Rock",
+        rawFilename: `tone.${ext}`,
+        source: "tags",
+      });
+      // About 0.5 seconds; encoders add a little padding.
+      expect(result.durationMs).toBeGreaterThanOrEqual(450);
+      expect(result.durationMs).toBeLessThan(700);
     });
-    // About 0.5 seconds; encoders add a little padding.
-    expect(result.durationMs).toBeGreaterThanOrEqual(450);
-    expect(result.durationMs).toBeLessThan(700);
-  });
+  }
 
-  it("falls back to the filename for an untagged real file", async () => {
-    const result = await new MusicMetadataParser().parse(path.join(dir, "07 - Untagged Artist - Untagged Song.flac"));
+  it.skipIf(!encoders.has("flac"))("falls back to the filename for an untagged real file", async () => {
+    const file = path.join(dir, "07 - Untagged Artist - Untagged Song.flac");
+    execFileSync("ffmpeg", [
+      "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=duration=0.2", "-c:a", "flac", file,
+    ]);
+    const result = await new MusicMetadataParser().parse(file);
     expect(result).toEqual({
       title: "Untagged Song",
       artist: "Untagged Artist",

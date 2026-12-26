@@ -352,19 +352,25 @@ export function parsePythonIsoDateTime(value: unknown): number | undefined {
   const minute = Number(m[5] ?? 0);
   const second = Number(m[6] ?? 0);
   const ms = m[7] ? Math.floor(Number(m[7].padEnd(6, "0")) / 1000) : 0;
-  if (month < 1 || month > 12 || day < 1 || day > 31) return undefined;
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return undefined;
   if (hour > 23 || minute > 59 || second > 59) return undefined;
 
+  // The multi-argument Date constructor and Date.UTC remap years 0–99 to 1900–1999.
+  const date = new Date(0);
   const tz = m[8];
   if (tz === undefined) {
-    const local = new Date(year, month - 1, day, hour, minute, second, ms);
-    if (local.getDate() !== day) return undefined;
-    return local.getTime();
+    date.setFullYear(year, month - 1, day);
+    date.setHours(hour, minute, second, ms);
+    return date.getDate() === day ? date.getTime() : undefined;
   }
-  const utc = Date.UTC(year, month - 1, day, hour, minute, second, ms);
+  date.setUTCFullYear(year, month - 1, day);
+  if (date.getUTCDate() !== day) return undefined;
+  const utc = date.setUTCHours(hour, minute, second, ms);
   if (tz === "Z") return utc;
   const sign = tz.startsWith("-") ? -1 : 1;
   const digits = tz.slice(1).replace(":", "");
-  const offsetMinutes = Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2) || 0);
-  return utc - sign * offsetMinutes * 60_000;
+  const hours = Number(digits.slice(0, 2));
+  const minutes = Number(digits.slice(2));
+  if (hours > 23 || minutes > 59) return undefined;
+  return utc - sign * (hours * 60 + minutes) * 60_000;
 }

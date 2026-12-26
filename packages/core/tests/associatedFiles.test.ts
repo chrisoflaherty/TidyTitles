@@ -159,12 +159,12 @@ describe("findAssociatedFiles", () => {
 describe("generateAssociatedDestination", () => {
   const movies = path.join(path.sep, "movies");
 
-  it("renames a simple subtitle", () => {
+  it.each(["srt", "nfo", "jpg"])("renames a .%s file", (ext) => {
     const dest = generateAssociatedDestination(
-      path.join(movies, "old_name.srt"),
+      path.join(movies, `old_name.${ext}`),
       "New Movie (2024)",
     );
-    expect(path.basename(dest)).toBe("New Movie (2024).srt");
+    expect(path.basename(dest)).toBe(`New Movie (2024).${ext}`);
     expect(path.dirname(dest)).toBe(movies);
   });
 
@@ -175,22 +175,6 @@ describe("generateAssociatedDestination", () => {
     );
     expect(path.basename(dest)).toBe("New Movie (2024).en.srt");
     expect(path.dirname(dest)).toBe(movies);
-  });
-
-  it("renames an NFO file", () => {
-    const dest = generateAssociatedDestination(
-      path.join(movies, "old_name.nfo"),
-      "New Movie (2024)",
-    );
-    expect(path.basename(dest)).toBe("New Movie (2024).nfo");
-  });
-
-  it("renames an image file", () => {
-    const dest = generateAssociatedDestination(
-      path.join(movies, "old_name.jpg"),
-      "New Movie (2024)",
-    );
-    expect(path.basename(dest)).toBe("New Movie (2024).jpg");
   });
 
   it("uses the original media stem to find the suffix", () => {

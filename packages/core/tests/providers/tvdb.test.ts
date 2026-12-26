@@ -1,11 +1,8 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { AuthenticationError, ProviderError, RateLimitError } from "../../src/errors";
-import { APICache } from "../../src/providers/cache";
 import { TVDBClient } from "../../src/providers/tvdb";
 import { mockFetch, queryOf, type Route } from "./mock-fetch";
+import { testCache } from "./test-cache";
 
 const API_KEY = "test-tvdb-key";
 const LOGIN: Route = {
@@ -349,17 +346,9 @@ describe("TVDBClient error mapping", () => {
 });
 
 describe("TVDBClient caching", () => {
-  let dir: string;
-  beforeEach(() => {
-    dir = mkdtempSync(path.join(tmpdir(), "tidytitles-tvdb-"));
-  });
-  afterEach(() => {
-    rmSync(dir, { recursive: true, force: true });
-  });
-
   it("serves repeated requests from the cache", async () => {
     const { fetch, requests } = mockFetch([LOGIN, { path: "/v4/search", reply: { json: SEARCH } }]);
-    const cache = new APICache({ cacheDir: dir });
+    const cache = testCache();
     const client = new TVDBClient({ apiKey: API_KEY, fetch, cache });
 
     const first = await client.searchShow("Breaking Bad");

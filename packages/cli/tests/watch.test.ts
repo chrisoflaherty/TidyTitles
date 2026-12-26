@@ -5,8 +5,8 @@
 
 import { readdir } from "node:fs/promises";
 import path from "node:path";
-import { nodeWatchFileSystem, type WatchFileSystem } from "@tidytitles/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { ConfigService, nodeWatchFileSystem, type WatchFileSystem } from "@tidytitles/core";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runCli } from "../src/program";
 import type { WatchOverrides } from "../src/commands/watch";
 import {
@@ -14,7 +14,7 @@ import {
   FakePrompter,
   MATRIX_FILE,
   OutputBuffer,
-  createSandbox,
+  createTestSandbox,
   matrix,
   matrixReloaded,
   strip,
@@ -29,12 +29,8 @@ const FAST: WatchOverrides = { fs: noEvents, rescanMs: 100, pollingRescanMs: 100
 let sb: Sandbox;
 
 beforeEach(async () => {
-  sb = await createSandbox();
+  sb = await createTestSandbox();
   await writeKeys(sb.configDir, { tmdb: "tmdb-secret-key", tvdb: "tvdb-secret-key" });
-});
-
-afterEach(async () => {
-  await sb.cleanup();
 });
 
 interface Running {
@@ -132,6 +128,22 @@ describe("watch", () => {
     expect(await readdir(sb.media)).toEqual(["The Matrix (1999).mkv"]);
   });
 
+  it("reports a failed history save separately from the completed rename", async () => {
+    const save = vi.spyOn(ConfigService.prototype, "saveHistory").mockRejectedValueOnce(new Error("disk full"));
+    const run = start([sb.media, "--auto"]);
+    try {
+      await run.waitFor("Watching");
+      await touch(sb.media, MATRIX_FILE);
+      await run.waitFor("undo history could not be saved: disk full");
+      expect(run.stdout.text).toContain("Renamed:");
+      expect(run.stdout.text).not.toContain("Lookup failed");
+      expect(await readdir(sb.media)).toEqual(["The Matrix (1999).mkv"]);
+    } finally {
+      save.mockRestore();
+      await run.stop();
+    }
+  });
+
   it("uses the [watch] folders when none are named, and says when there are none", async () => {
     const none = start([]);
     expect(await none.stop()).toBe(2);
@@ -141,6 +153,18 @@ describe("watch", () => {
     const run = start([]);
     await run.waitFor(`Watching ${sb.media}`);
     await run.stop();
+  });
+
+  it("requires absolute paths in config but resolves relative command-line folders", async () => {
+    await writeKeys(sb.configDir, { tmdb: "k" }, '[watch]\nfolders = ["relative"]\n');
+    const invalid = start([]);
+    expect(await invalid.stop()).toBe(2);
+    expect(invalid.stderr.text).toContain("Watch folders must be absolute paths: relative");
+    expect(invalid.stdout.text).not.toContain("Watching");
+
+    const run = start([path.relative(process.cwd(), sb.media)]);
+    await run.waitFor(`Watching ${sb.media}`);
+    expect(await run.stop()).toBe(0);
   });
 
   it("rejects a folder that does not exist (exit 2)", async () => {

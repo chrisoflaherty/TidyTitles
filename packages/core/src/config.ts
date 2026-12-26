@@ -111,7 +111,8 @@
  *   mtime_ns }, all decimal strings: the file right after it was
  *   transferred) and, for copies and hard links, `transfer` ("copy" or
  *   "hardlink"; absent means moved). Undo uses them to tell its own files
- *   from files put at the same path later. Older entries have neither.
+ *   from files put at the same path later. New copies also record the
+ *   original as `source_fingerprint`. Older entries may lack these fields.
  * - With `[write_metadata]` on, an operation may also carry `tags` (the
  *   original entries of the tag fields that were rewritten, to put them
  *   back on undo; its `fingerprint` is the file after the tag write) and
@@ -137,14 +138,15 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { z } from "zod";
 import { DEFAULT_EPISODE_ORDER, EPISODE_ORDERS, type EpisodeOrder } from "./episodeOrder";
+import { coerceBool, coerceInt } from "./configValues";
 import { ConfigError } from "./errors";
+import { withHistoryLock } from "./historyLock";
 import { watchFromRaw, watchSchema, watchToTomlLines, type WatchSettings } from "./watchConfig";
 import { DEFAULT_METADATA_LANGUAGE, isMetadataLanguageCode } from "./languages";
 import type { RenameOperation } from "./models";
@@ -171,10 +173,7 @@ export const DEFAULT_HISTORY_LIMIT = 200;
 export const MAX_HISTORY_LIMIT = 10_000;
 /** Number of history entries kept by default (formerly a fixed 10). */
 export const MAX_HISTORY_ENTRIES = DEFAULT_HISTORY_LIMIT;
-/** How long `saveHistory` and friends wait for another process's history lock. */
-export const HISTORY_LOCK_TIMEOUT_MS = 10_000;
-/** A history lock file older than this was left behind by a crashed process. */
-export const HISTORY_LOCK_STALE_MS = 30_000;
+export { HISTORY_LOCK_STALE_MS, HISTORY_LOCK_TIMEOUT_MS } from "./historyLock";
 
 // ---------------------------------------------------------------------------
 // Settings (camelCase, in memory)
@@ -265,31 +264,7 @@ export interface Settings {
 // Validation schema (snake_case, mirrors the pydantic models)
 // ---------------------------------------------------------------------------
 
-const TRUE_STRINGS = new Set(["1", "on", "t", "true", "y", "yes"]);
-const FALSE_STRINGS = new Set(["0", "off", "f", "false", "n", "no"]);
-
-/** Pydantic's lax bool parsing: accepts 0/1 and common true/false strings. */
-function coerceBool(value: unknown): unknown {
-  if (typeof value === "number") {
-    if (value === 1) return true;
-    if (value === 0) return false;
-  }
-  if (typeof value === "string") {
-    const s = value.trim().toLowerCase();
-    if (TRUE_STRINGS.has(s)) return true;
-    if (FALSE_STRINGS.has(s)) return false;
-  }
-  return value;
-}
-
 const bool = (def: boolean) => z.preprocess(coerceBool, z.boolean()).default(def);
-
-/** Integers from the environment arrive as strings. */
-function coerceInt(value: unknown): unknown {
-  if (typeof value === "string" && /^\s*\d+\s*$/.test(value)) return Number(value);
-  if (typeof value === "bigint") return Number(value);
-  return value;
-}
 const str = (def: string) => z.string().default(def);
 
 const templateSchema = z.object({
@@ -384,15 +359,6 @@ const NESTED_FIELDS = new Set([
   "write_metadata",
   "watch",
 ]);
-const SCALAR_FIELDS = new Set([
-  "dry_run",
-  "overwrite",
-  "preview_before_rename",
-  "conflict_resolution",
-  "movie_provider",
-  "tv_provider",
-  "music_provider",
-]);
 
 /** Where each flattened field lives in config.toml, for error messages. */
 const TOML_LOCATION: Record<string, string> = {
@@ -404,6 +370,7 @@ const TOML_LOCATION: Record<string, string> = {
   tv_provider: "providers.tv",
   music_provider: "providers.music",
 };
+const SCALAR_FIELDS = new Set(Object.keys(TOML_LOCATION));
 
 function fromRaw(raw: RawSettings): Settings {
   return {
@@ -466,18 +433,7 @@ function deepMerge(base: Dict, override: Dict): Dict {
 /** Map the config.toml structure onto the flat settings fields (Python `load`). */
 function configDataFromToml(rawConfig: Dict): Dict {
   const data: Dict = {};
-  for (const section of [
-    "templates",
-    "api",
-    "associated_files",
-    "cover_art",
-    "output",
-    "history",
-    "tv",
-    "metadata",
-    "write_metadata",
-    "watch",
-  ]) {
+  for (const section of NESTED_FIELDS) {
     if (section in rawConfig) data[section] = rawConfig[section];
   }
   const behavior = rawConfig.behavior;
@@ -747,43 +703,51 @@ export function resolveCacheDir(ctx: PlatformContext = {}): string {
 // History (camelCase in memory, snake_case on disk)
 // ---------------------------------------------------------------------------
 
-export interface HistoryAssociatedFile {
-  source: string;
-  destination: string;
+interface HistoryTransfer {
   /** How the file was transferred; absent: moved. */
   transfer?: Exclude<TransferMode, "move">;
   /** The file right after the transfer; absent in entries from older versions. */
   fingerprint?: FileFingerprint;
+  /** The original that must still be present to undo a copy. */
+  sourceFingerprint?: FileFingerprint;
+}
+
+export interface HistoryAssociatedFile extends HistoryTransfer {
+  source: string;
+  destination: string;
 }
 
 /** One renamed file in a history entry. */
-export interface HistoryOperation {
+export interface HistoryOperation extends HistoryTransfer {
   source: string;
   destination: string;
   associatedFiles: HistoryAssociatedFile[];
-  /** How the file was transferred; absent: moved. */
-  transfer?: Exclude<TransferMode, "move">;
-  /** The file right after the transfer; absent in entries from older versions. */
-  fingerprint?: FileFingerprint;
   /** Tags written into the file, to put back on undo (see metadataWrite.ts). */
   tags?: TagRestoreRecord;
   /** NFO files the rename created, for undo to remove. */
   createdFiles?: CreatedFileRecord[];
 }
 
-/** `transfer` and `fingerprint` of a history record, present only when known. */
-function transferFields(record: RenameOperation["transfer"]): Pick<HistoryOperation, "transfer" | "fingerprint"> {
-  const out: Pick<HistoryOperation, "transfer" | "fingerprint"> = {};
+function transferFields(record: RenameOperation["transfer"]): HistoryTransfer {
+  const out: HistoryTransfer = {};
   if (record && record.mode !== "move") out.transfer = record.mode;
   if (record?.fingerprint) out.fingerprint = { ...record.fingerprint };
+  if (record?.mode === "copy" && record.sourceFingerprint) out.sourceFingerprint = { ...record.sourceFingerprint };
   return out;
 }
 
+function isMtimeNs(value: unknown): value is string {
+  return typeof value === "string" && /^-?\d+$/.test(value);
+}
+
+function isUnsignedDecimal(value: unknown): value is string {
+  return typeof value === "string" && /^\d+$/.test(value);
+}
+
 function fingerprintFromDisk(f: unknown): FileFingerprint | undefined {
-  if (!isDict(f) || ![f.dev, f.ino, f.size, f.mtime_ns].every((v) => typeof v === "string" && /^\d+$/.test(v))) {
-    return undefined;
-  }
-  return { dev: f.dev as string, ino: f.ino as string, size: f.size as string, mtimeNs: f.mtime_ns as string };
+  if (!isDict(f) || !isMtimeNs(f.mtime_ns)) return undefined;
+  if (!isUnsignedDecimal(f.dev) || !isUnsignedDecimal(f.ino) || !isUnsignedDecimal(f.size)) return undefined;
+  return { dev: f.dev, ino: f.ino, size: f.size, mtimeNs: f.mtime_ns };
 }
 
 function fingerprintToDisk(f: FileFingerprint): Dict {
@@ -814,7 +778,7 @@ function metadataFromDisk(raw: Dict): Pick<HistoryOperation, "tags" | "createdFi
         regionSize: t.region_size,
         fields,
         fingerprint,
-        ...(typeof t.mtime_ns === "string" && /^\d+$/.test(t.mtime_ns) ? { mtimeNs: t.mtime_ns } : {}),
+        ...(isMtimeNs(t.mtime_ns) ? { mtimeNs: t.mtime_ns } : {}),
       };
     }
   }
@@ -853,27 +817,24 @@ function metadataToDisk(op: Pick<HistoryOperation, "tags" | "createdFiles">): Di
   return out;
 }
 
-function transferFromDisk(raw: Dict): Pick<HistoryOperation, "transfer" | "fingerprint"> {
-  const out: Pick<HistoryOperation, "transfer" | "fingerprint"> = {};
+function transferFromDisk(raw: Dict): HistoryTransfer {
+  const out: HistoryTransfer = {};
   if (raw.transfer === "copy" || raw.transfer === "hardlink") out.transfer = raw.transfer;
-  const f = raw.fingerprint;
-  if (isDict(f) && [f.dev, f.ino, f.size, f.mtime_ns].every((v) => typeof v === "string" && /^\d+$/.test(v))) {
-    out.fingerprint = {
-      dev: f.dev as string,
-      ino: f.ino as string,
-      size: f.size as string,
-      mtimeNs: f.mtime_ns as string,
-    };
+  const fingerprint = fingerprintFromDisk(raw.fingerprint);
+  if (fingerprint) out.fingerprint = fingerprint;
+  if (out.transfer === "copy") {
+    const source = fingerprintFromDisk(raw.source_fingerprint);
+    if (source) out.sourceFingerprint = source;
   }
   return out;
 }
 
-function transferToDisk(record: Pick<HistoryOperation, "transfer" | "fingerprint">): Dict {
+function transferToDisk(record: HistoryTransfer): Dict {
   const out: Dict = {};
   if (record.transfer) out.transfer = record.transfer;
-  if (record.fingerprint) {
-    const f = record.fingerprint;
-    out.fingerprint = { dev: f.dev, ino: f.ino, size: f.size, mtime_ns: f.mtimeNs };
+  if (record.fingerprint) out.fingerprint = fingerprintToDisk(record.fingerprint);
+  if (record.transfer === "copy" && record.sourceFingerprint) {
+    out.source_fingerprint = fingerprintToDisk(record.sourceFingerprint);
   }
   return out;
 }
@@ -1007,10 +968,10 @@ export class ConfigService {
    */
   async load(): Promise<Settings> {
     let text: string | undefined;
-    if (existsSync(this.configFile)) {
-      try {
-        text = await readFile(this.configFile, "utf8");
-      } catch (error) {
+    try {
+      text = await readFile(this.configFile, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
         throw new ConfigError(
           `Could not read ${this.configFile}: ${(error as Error).message}`,
           { cause: error },
@@ -1070,14 +1031,15 @@ export class ConfigService {
     await this.save(settings);
   }
 
-  /** The raw on-disk history array; [] when missing or unreadable. */
-  private async readRawHistory(): Promise<unknown[]> {
-    if (!existsSync(this.historyFile)) return [];
+  /** Only a missing file is safe to treat as empty during a history update. */
+  private async readRawHistory(file = this.historyFile): Promise<unknown[]> {
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.historyFile, "utf8"));
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
+      const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
+      if (!Array.isArray(parsed)) throw new Error("Expected a JSON array");
+      return parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw new ConfigError(`Could not read ${file}: ${(error as Error).message}`, { cause: error });
     }
   }
 
@@ -1086,53 +1048,33 @@ export class ConfigService {
    * mid-write never leaves a truncated file that the next save would treat
    * as empty and replace.
    */
-  private async writeRawHistory(history: unknown[]): Promise<void> {
-    const temp = `${this.historyFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  private async writeRawHistory(history: unknown[], file = this.historyFile): Promise<void> {
+    const temp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
       await writeFile(temp, pythonJson(history), "utf8");
-      await rename(temp, this.historyFile);
+      await rename(temp, file);
     } catch (error) {
       await unlink(temp).catch(() => undefined);
       throw error;
     }
   }
 
-  /**
-   * Run a read-modify-write of the history while holding a lock file, so the
-   * CLI and the desktop app (or two of either) never overwrite each other's
-   * entries. A lock older than HISTORY_LOCK_STALE_MS is treated as left
-   * behind by a crashed process.
-   * @throws ConfigError when the lock cannot be taken within HISTORY_LOCK_TIMEOUT_MS.
-   */
-  private async withHistoryLock<T>(fn: () => Promise<T>): Promise<T> {
-    await mkdir(this.configDir, { recursive: true });
-    const lockFile = `${this.historyFile}.lock`;
-    const deadline = Date.now() + HISTORY_LOCK_TIMEOUT_MS;
-    for (;;) {
-      try {
-        const handle = await open(lockFile, "wx");
-        await handle.close();
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        const info = await stat(lockFile).catch(() => undefined);
-        if (info && Date.now() - info.mtimeMs > HISTORY_LOCK_STALE_MS) {
-          await unlink(lockFile).catch(() => undefined);
-          continue;
-        }
-        if (Date.now() > deadline) {
-          throw new ConfigError(
-            `The rename history is in use by another TidyTitles process (lock file ${lockFile})`,
-          );
-        }
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
-    }
-    try {
-      return await fn();
-    } finally {
-      await unlink(lockFile).catch(() => undefined);
-    }
+  /** Undo removes the history entry. A running watcher in another process
+   * may never have seen the original move, even on the same drive. */
+  get restoredFile(): string {
+    return path.join(this.configDir, "watch-restored.json");
+  }
+
+  async restoredIdentities(): Promise<string[]> {
+    return (await this.readRawHistory(this.restoredFile)).filter((id): id is string => typeof id === "string");
+  }
+
+  async rememberRestored(identity: string): Promise<void> {
+    await withHistoryLock(this.historyFile, async () => {
+      const recent = await this.restoredIdentities();
+      recent.push(identity);
+      await this.writeRawHistory(recent.slice(-4096), this.restoredFile);
+    });
   }
 
   /**
@@ -1143,7 +1085,7 @@ export class ConfigService {
   async saveHistory(operations: HistoryOperation[]): Promise<void> {
     await this.ensureDirs();
     const settings = this._settings ?? (await this.load().catch(() => undefined));
-    await this.withHistoryLock(async () => {
+    await withHistoryLock(this.historyFile, async () => {
       const history = await this.readRawHistory();
       history.unshift({
         timestamp: pythonIsoTimestamp(),
@@ -1165,8 +1107,7 @@ export class ConfigService {
     entry: HistoryEntry,
     operations: readonly HistoryOperation[],
   ): Promise<boolean> {
-    if (!existsSync(this.historyFile)) return false;
-    return this.withHistoryLock(async () => {
+    return withHistoryLock(this.historyFile, async () => {
       const history = await this.readRawHistory();
       const wanted = JSON.stringify(entry);
       const index = history.findIndex((raw) => JSON.stringify(entryFromDisk(raw)) === wanted);
@@ -1185,7 +1126,7 @@ export class ConfigService {
 
   /** Rename history, most recent first. Returns [] when missing or unreadable. */
   async loadHistory(): Promise<HistoryEntry[]> {
-    return (await this.readRawHistory()).map(entryFromDisk);
+    return (await this.readRawHistory().catch(() => [])).map(entryFromDisk);
   }
 
   /** The most recent batch of renames, for undo ([] when there is none). */
@@ -1196,8 +1137,7 @@ export class ConfigService {
 
   /** Remove the most recent history entry (after a successful undo). */
   async clearLastHistory(): Promise<void> {
-    if (!existsSync(this.historyFile)) return;
-    await this.withHistoryLock(async () => {
+    await withHistoryLock(this.historyFile, async () => {
       const history = await this.readRawHistory();
       if (history.length > 0) {
         history.shift();

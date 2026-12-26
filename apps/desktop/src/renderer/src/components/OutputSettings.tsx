@@ -10,7 +10,6 @@ import {
   TRANSFER_MODE_CHOICES,
   type EditableSettings,
 } from "../../../shared/ipc";
-import { getApi } from "../api";
 import { OUTPUT_KIND_LABELS, TRANSFER_LABELS, type OutputKindView } from "../destination";
 import { formatCount } from "../format";
 
@@ -29,7 +28,7 @@ function FolderField({
   value: string;
   onChange: (value: string) => void;
 }) {
-  const api = getApi();
+  const api = window.tidytitles;
   const id = useId();
   const choose = async () => {
     const folder = await api.chooseFolder(value || undefined);

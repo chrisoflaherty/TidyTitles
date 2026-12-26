@@ -1,37 +1,8 @@
 /** Small stroke icons (16px grid), drawn inline so the CSP needs no image sources. */
 
-export type IconName =
-  | "file-plus"
-  | "folder-plus"
-  | "trash"
-  | "gear"
-  | "undo"
-  | "search"
-  | "stop"
-  | "rename"
-  | "check"
-  | "user-check"
-  | "alert"
-  | "x"
-  | "info"
-  | "dot"
-  | "minus"
-  | "film"
-  | "music"
-  | "subtitle"
-  | "doc"
-  | "image"
-  | "eye"
-  | "eye-off"
-  | "drop"
-  | "external"
-  | "download"
-  | "restart"
-  | "folder-out"
-  | "history"
-  | "more";
+export type IconName = keyof typeof PATHS;
 
-const PATHS: Record<IconName, string> = {
+const PATHS = {
   "file-plus": "M9 1.5H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.5L9 1.5ZM9 1.5v4h4M8 7.5v5M5.5 10h5",
   "folder-plus": "M1.5 4a1 1 0 0 1 1-1h3.6l1.4 1.6h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4ZM8 6.8v4.4M5.8 9h4.4",
   trash: "M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5",

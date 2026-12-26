@@ -8,24 +8,15 @@
  * out-e2e/screenshots, named updates-*.
  */
 
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import electronPath from "electron";
 import { _electron, type ElectronApplication, type Page } from "playwright-core";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import type { ScriptedUpdateEngine } from "../src/e2e/fakeUpdates";
-import type { TidyTitlesApi } from "../src/shared/ipc";
+import { APP_DIR, MAIN, SHOTS, cleanup, screenshotThemes } from "./harness";
 
-declare global {
-  interface Window {
-    readonly tidytitles: TidyTitlesApi;
-  }
-}
-
-const APP_DIR = path.resolve(import.meta.dirname, "..");
-const MAIN = path.join(APP_DIR, "out-e2e", "main", "index.js");
-const SHOTS = process.env.TIDYTITLES_SCREENSHOT_DIR ?? path.join(APP_DIR, "out-e2e", "screenshots");
 // Must be newer than whatever version the app is at, so it is never a real one.
 const NEW = "99.0.0";
 
@@ -73,9 +64,8 @@ async function launch(mode: "1" | "unsigned"): Promise<string> {
 }
 
 afterEach(async () => {
-  await electronApp?.close();
+  await cleanup(electronApp, tmp);
   electronApp = undefined;
-  if (tmp) await rm(tmp, { recursive: true, force: true });
   tmp = undefined;
 });
 
@@ -83,21 +73,7 @@ afterAll(async () => {
   await electronApp?.close();
 });
 
-async function setTheme(theme: "light" | "dark") {
-  await electronApp!.evaluate(({ nativeTheme }, t) => {
-    nativeTheme.themeSource = t;
-  }, theme);
-  await page.waitForFunction((t) => window.matchMedia("(prefers-color-scheme: dark)").matches === (t === "dark"), theme);
-  await page.waitForTimeout(200);
-}
-
-async function shoot(name: string) {
-  for (const theme of ["light", "dark"] as const) {
-    await setTheme(theme);
-    await page.screenshot({ path: path.join(SHOTS, `${name}-${theme}.png`) });
-  }
-  await setTheme("light");
-}
+const shoot = (name: string) => screenshotThemes(electronApp!, page, name, { delay: 200 });
 
 /** Click "Check for Updates…" in the real application menu. */
 async function clickCheckForUpdates() {
@@ -106,7 +82,10 @@ async function clickCheckForUpdates() {
   });
 }
 
-type EngineMember = "waiting" | "installRequested" | "resolveCheck" | "failCheck" | "progress" | "finishDownload" | "failInstall";
+type EngineMember = keyof Pick<
+  ScriptedUpdateEngine,
+  "waiting" | "installRequested" | "resolveCheck" | "failCheck" | "progress" | "finishDownload" | "failInstall"
+>;
 
 /** Call a method of (or read a field of) the scripted engine in main. */
 function engine(member: EngineMember, ...args: unknown[]): Promise<unknown> {
@@ -123,9 +102,6 @@ function engine(member: EngineMember, ...args: unknown[]): Promise<unknown> {
 async function waitForEngine(what: "check" | "download") {
   await expect.poll(() => engine("waiting"), { timeout: 10_000 }).toMatchObject({ [what]: true });
 }
-
-// Keep the member names in step with the engine.
-type _Check = Pick<ScriptedUpdateEngine, Exclude<EngineMember, never>>;
 
 const dialog = () => page.getByTestId("update-dialog");
 const indicator = () => page.getByTestId("update-indicator");

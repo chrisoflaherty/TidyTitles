@@ -90,9 +90,6 @@ export const EVENTS = {
   watchState: "event:watch-state",
 } as const;
 
-export type IpcChannel = (typeof IPC)[keyof typeof IPC];
-export type EventChannel = (typeof EVENTS)[keyof typeof EVENTS];
-
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -152,6 +149,7 @@ export interface StatusMessage {
 export interface LastRenameInfo {
   /** Local time, "YYYY-MM-DDTHH:MM:SS[.ffffff]" (no offset). */
   timestamp: string;
+  transfer: HistoryEntrySummary["transfer"];
   /** Number of main files in the entry. */
   operations: number;
   /** Main plus associated files. */
@@ -324,6 +322,10 @@ export type RenameOutcome =
       transferMode: TransferMode;
       failures: RenameFailure[];
       historySaved: number;
+      /** Disk changes succeeded but couldn't be recorded for undo. */
+      historyError?: string;
+      /** Main files that succeeded while some associated files failed. */
+      associatedFailures?: RenameFailure[];
       /** Tags and NFO files written (`[write_metadata]`); absent when both are off. */
       metadata?: RenameMetadataReport;
     }
@@ -621,7 +623,7 @@ export interface WatchActivityEntry {
   /** Epoch milliseconds. */
   time: number;
   /**
-   * - "renamed": renamed automatically (in the history, can be undone)
+   * - "renamed": renamed automatically (see the activity text for warnings)
    * - "review": added to the list for review (`reason` says why)
    * - "skipped": left alone (gone before it finished, unreadable)
    * - "retry": the lookup failed; tried again later

@@ -30,13 +30,17 @@ export function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefine
   });
 }
 
+function validateLimit(limit: number): void {
+  if (!Number.isInteger(limit) || limit < 1) throw new RangeError(`Invalid limit: ${limit}`);
+}
+
 /** Runs at most `limit` tasks at once; waiting tasks start in the order they asked. */
 export class Limiter {
   private active = 0;
   private readonly waiting: Array<() => void> = [];
 
   constructor(readonly limit: number) {
-    if (!Number.isInteger(limit) || limit < 1) throw new RangeError(`Invalid limit: ${limit}`);
+    validateLimit(limit);
   }
 
   /**
@@ -94,6 +98,7 @@ export async function mapConcurrent<T, R>(
   limit: number,
   fn: (item: T, index: number) => Promise<R>,
 ): Promise<R[]> {
+  validateLimit(limit);
   const results = new Array<R>(items.length);
   let next = 0;
   let failed = false;

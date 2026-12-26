@@ -80,7 +80,7 @@ export type WatchEvent =
   | { type: "ready"; paths: string[] }
   /** A batch of files is being looked up. */
   | { type: "looking_up"; count: number }
-  /** A file was renamed automatically (recorded in the history for undo). */
+  /** A file was renamed automatically. History is reported separately. */
   | {
       type: "renamed";
       path: string;
@@ -98,6 +98,8 @@ export type WatchEvent =
   | { type: "changed"; path: string }
   /** Automatic renames were saved in the history as one entry. */
   | { type: "history_saved"; operations: number }
+  /** The files were renamed but the history could not be saved for undo. */
+  | { type: "history_error"; message: string }
   /** Cover art downloaded after automatic renames. */
   | { type: "cover_art"; files: string[] }
   /** Watching stopped (or paused). */

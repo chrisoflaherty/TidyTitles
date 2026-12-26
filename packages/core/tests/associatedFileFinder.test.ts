@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -21,6 +21,19 @@ const NAMES = [
 ];
 
 describe("AssociatedFileFinder", () => {
+  it("ignores directories with plain and dotted sidecar names in both discovery paths", async () => {
+    const media = path.join(dir, "Movie.mkv");
+    const subtitle = path.join(dir, "Movie.fr.srt");
+    await writeFile(media, "");
+    await writeFile(subtitle, "");
+    await mkdir(path.join(dir, "Movie.srt"));
+    await mkdir(path.join(dir, "Movie.en.nfo"));
+
+    const expected = [{ path: subtitle, fileType: "subtitle" }];
+    expect(await findAssociatedFiles(media)).toEqual(expected);
+    expect(await new AssociatedFileFinder().find(media, getExtensionsFromSettings())).toEqual(expected);
+  });
+
   it("finds exactly what findAssociatedFiles finds, in the same order", async () => {
     for (const name of NAMES) await writeFile(path.join(dir, name), "");
     const finder = new AssociatedFileFinder();

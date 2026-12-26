@@ -5,7 +5,7 @@
  */
 
 import { existsSync, statSync } from "node:fs";
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rename as fsRename, rm, unlink, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rename as fsRename, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -197,19 +197,71 @@ describe.each(["copy", "hardlink"] as const)("%s mode", (mode) => {
     expect(await list(media)).toEqual([MATRIX_FILE, RENAMED].sort());
   });
 
-  it("skips a destination that is already the same file (a second run)", async () => {
+  it("only skips a second run when the destination is the same file", async () => {
     const movie = await touch(media, MATRIX_FILE, "MOVIE");
     const s = await session(mode, (settings) => {
       settings.conflictResolution = "overwrite";
     });
     const first = await s.plan([movie]);
     await s.execute(first);
-    if (mode === "copy") return; // A copy is a different file: replaced, which the test above covers.
+    expect(first[0]!.status).toBe("completed");
     const second = await s.plan([movie]);
     await s.execute(second);
-    expect(second[0]).toMatchObject({ status: "skipped", skipReason: "same_path" });
+    if (mode === "copy") expect(second[0]!.status).toBe("completed");
+    else expect(second[0]).toMatchObject({ status: "skipped", skipReason: "same_path" });
     expect(await list(media)).toEqual([MATRIX_FILE, RENAMED].sort());
   });
+});
+
+it.each([{ dryRun: true }, { overwrite: true }])("rejects unsafe undo options before changing history or copies (%j)", async (options) => {
+  const src = await touch(media, MATRIX_FILE, "movie");
+  const s = await session("copy");
+  const ops = await s.execute(await s.plan([src]));
+  await s.saveHistory(ops);
+  await expect(undoLastRename(config, { renamer: new FileRenamer(options) })).rejects.toThrow(/Undo requires/);
+  expect(await readFile(ops[0]!.destination, "utf8")).toBe("movie");
+  expect(await config.loadHistory()).toHaveLength(1);
+});
+
+it("keeps the copy when a symlink original loses its target", async () => {
+  const target = await touch(media, "actual", "movie");
+  const src = path.join(media, MATRIX_FILE);
+  await symlink(target, src);
+  const s = await session("copy");
+  const ops = await s.execute(await s.plan([src]));
+  await s.saveHistory(ops);
+  await unlink(target);
+  expect(await undoLastRename(config)).toMatchObject({ kept: 1 });
+  expect(await readFile(ops[0]!.destination, "utf8")).toBe("movie");
+});
+
+it.each(["replace", "edit", "legacy"] as const)("preserves the copy when the original cannot be verified (%s)", async (why) => {
+  const src = await touch(media, MATRIX_FILE, "original");
+  const s = await session("copy");
+  const ops = await s.plan([src]);
+  await s.execute(ops);
+  if (why === "legacy") delete ops[0]!.transfer!.sourceFingerprint;
+  await s.saveHistory(ops);
+  if (why === "replace") await fsRename(await touch(media, "other", "new file"), src);
+  if (why === "edit") await appendFile(src, " edited");
+  const result = await undoLastRename(config);
+  expect(result.items[0]!.kept).toEqual([{ path: ops[0]!.destination, reason: "original_missing" }]);
+  expect(await readFile(ops[0]!.destination, "utf8")).toBe("original");
+  expect(await config.loadHistory()).toHaveLength(1);
+});
+
+it("never records a preexisting hard-linked subtitle as a newly created link", async () => {
+  const movie = await touch(media, MATRIX_FILE);
+  const subtitle = await touch(media, MATRIX_SRT);
+  const target = path.join(media, RENAMED_SRT);
+  await hardLink(subtitle, target, false);
+  const s = await session("hardlink", (settings) => { settings.conflictResolution = "overwrite"; });
+  const ops = await s.plan([movie]);
+  await s.execute(ops);
+  expect(ops[0]!.associatedFiles).toEqual([]);
+  await s.saveHistory(ops);
+  expect((await undoLastRename(config)).undone).toBe(1);
+  expect(await list(media)).toEqual([MATRIX_FILE, MATRIX_SRT, RENAMED_SRT].sort());
 });
 
 describe("case-only changes", () => {

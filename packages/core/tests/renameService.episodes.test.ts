@@ -8,12 +8,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { EpisodeOrderUnavailableError } from "../src/errors";
 import { createEpisode, type Episode, type TVShow } from "../src/models";
 import type { TVProvider } from "../src/providers/base";
 import { TMDBClient } from "../src/providers/tmdb";
 import { TVDBClient } from "../src/providers/tvdb";
-import { describeLookupError, RenameService } from "../src/renameService";
+import { RenameService } from "../src/renameService";
 import { breakingBad, FakeMusicParser, touch } from "./fakes";
 import { mockFetch, queryOf } from "./providers/mock-fetch";
 
@@ -122,7 +121,6 @@ describe("TV files beyond SxxEyy", () => {
     const [op] = await plan(new TVDBClient({ apiKey: "k", fetch, episodeOrder: "dvd" }), ["Show.S01E01.mkv"]);
     expect(op).toMatchObject({ status: "skipped", skipReason: "lookup_failed" });
     expect(op!.lookupError).toMatchObject({ kind: "order_unavailable", name: "EpisodeOrderUnavailableError" });
-    expect(describeLookupError(new EpisodeOrderUnavailableError("tmdb", "dvd", "x")).kind).toBe("order_unavailable");
   });
 
   it("TMDB: DVD order without a DVD group is reported the same way", async () => {

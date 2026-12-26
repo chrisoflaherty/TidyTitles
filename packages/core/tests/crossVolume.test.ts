@@ -13,7 +13,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** A simulated failure of the next matching call (`only`: just for that path). */
-type Fault = { op: "rename" | "link" | "copyFile" | "unlink"; code: string; partial?: boolean; only?: string };
+type Fault = { op: "rename" | "lstat" | "link" | "copyFile" | "unlink"; code: string; partial?: boolean; only?: string; before?: () => Promise<void> };
 const faults: { current: Fault[] } = { current: [] };
 
 function errno(code: string): NodeJS.ErrnoException {
@@ -31,6 +31,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   };
   return {
     ...actual,
+    lstat: async (p: string, options?: { bigint: true }) => {
+      const f = take("lstat", p);
+      if (f) throw errno(f.code);
+      return actual.lstat(p, options);
+    },
     rename: async (from: string, to: string) => {
       const f = take("rename");
       if (f) throw errno(f.code);
@@ -38,6 +43,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     },
     link: async (from: string, to: string) => {
       const f = take("link");
+      await f?.before?.();
       if (f) throw errno(f.code);
       return actual.link(from, to);
     },
@@ -52,6 +58,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     },
     unlink: async (p: string) => {
       const f = take("unlink", p);
+      await f?.before?.();
       if (f) throw errno(f.code);
       return actual.unlink(p);
     },
@@ -90,10 +97,34 @@ function op(source: string, destination: string) {
 const names = async (d: string) => (await readdir(d)).sort();
 
 describe("move across volumes (EXDEV)", () => {
+  it.each(["EXDEV", "ENOTSUP"])("refuses a replacement source before the %s copy fallback", async (code) => {
+    const src = await touch(media, "a.mkv", "original");
+    const dest = path.join(dir, "b.mkv");
+    faults.current = [{ op: "link", code, before: async () => {
+      await touch(media, "a.mkv", "unexpected replacement");
+    } }];
+    const [result] = await new FileRenamer().execute([op(src, dest)]);
+    expect(result!.status).toBe("failed");
+    expect(await readFile(src, "utf8")).toBe("unexpected replacement");
+    expect(await names(dir)).toEqual(["media"]);
+  });
+
+  it("reports an inaccessible undo destination as a failure and preserves history", async () => {
+    const src = await touch(media, "a.mkv", "original");
+    const dest = path.join(dir, "b.mkv");
+    const config = new ConfigService({ configDir: path.join(dir, "config"), env: {} });
+    const s = await createSession(config, { requireApiKeys: false, cache: false });
+    await s.saveHistory(await s.execute([op(src, dest)]));
+    faults.current = [{ op: "lstat", code: "EACCES", only: dest }];
+    expect(await undoLastRename(config)).toMatchObject({ failed: 1, missing: 0 });
+    expect(await config.loadHistory()).toHaveLength(1);
+    expect(await readFile(dest, "utf8")).toBe("original");
+  });
+
   it("copies, keeps the modification time, then deletes the original", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     const mtime = statSync(src).mtimeMs;
-    faults.current = [{ op: "rename", code: "EXDEV" }];
+    faults.current = [{ op: "link", code: "EXDEV" }];
     const ops = [op(src, path.join(dir, "out", "b.mkv"))];
     await new FileRenamer().execute(ops);
     expect(ops[0]!.status).toBe("completed");
@@ -106,7 +137,7 @@ describe("move across volumes (EXDEV)", () => {
   it("leaves no partial file under the final name when the copy fails halfway", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     faults.current = [
-      { op: "rename", code: "EXDEV" },
+      { op: "link", code: "EXDEV" },
       { op: "copyFile", code: "ENOSPC", partial: true },
     ];
     const ops = [op(src, path.join(dir, "out", "b.mkv"))];
@@ -119,7 +150,7 @@ describe("move across volumes (EXDEV)", () => {
   it("does not leave the file in two places when the original cannot be deleted", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     faults.current = [
-      { op: "rename", code: "EXDEV" },
+      { op: "link", code: "EXDEV" },
       { op: "unlink", code: "EACCES", only: src },
     ];
     const ops = [op(src, path.join(dir, "out", "b.mkv"))];
@@ -127,6 +158,21 @@ describe("move across volumes (EXDEV)", () => {
     expect(ops[0]!.status).toBe("failed");
     expect(await readFile(src, "utf8")).toBe("DATA");
     expect(await names(path.join(dir, "out"))).toEqual([]);
+  });
+
+  it("preserves a concurrent replacement during rollback", async () => {
+    const src = await touch(media, "a.mkv", "original");
+    const dest = path.join(dir, "b.mkv");
+    const replacement = await touch(dir, "other", "unrelated");
+    const { rename } = await import("node:fs/promises");
+    faults.current = [
+      { op: "link", code: "EXDEV" },
+      { op: "unlink", code: "EACCES", only: src, before: () => rename(replacement, dest) },
+    ];
+    const [result] = await new FileRenamer().execute([op(src, dest)]);
+    expect(result!.status).toBe("failed");
+    expect(await readFile(src, "utf8")).toBe("original");
+    expect(await readFile(dest, "utf8")).toBe("unrelated");
   });
 
   it("never replaces a file that appeared at the destination after the up-front check", async () => {
@@ -153,7 +199,17 @@ describe("copy failures", () => {
     expect(await readFile(src, "utf8")).toBe("DATA");
   });
 
-  it("falls back to a checked rename on filesystems without hard links", async () => {
+  it("refuses a late arrival even on filesystems without links", async () => {
+    const src = await touch(media, "a.mkv", "DATA");
+    const dest = path.join(media, "b.mkv");
+    faults.current = [{ op: "link", code: "EPERM", before: async () => { await touch(media, "b.mkv", "late"); } }];
+    const [result] = await new FileRenamer({ transferMode: "copy" }).execute([op(src, dest)]);
+    expect(result!.status).toBe("failed");
+    expect(await readFile(dest, "utf8")).toBe("late");
+    expect(await names(media)).toEqual(["a.mkv", "b.mkv"]);
+  });
+
+  it("falls back to exclusive copying on filesystems without hard links", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     faults.current = [{ op: "link", code: "EPERM" }];
     const ops = [op(src, path.join(media, "b.mkv"))];

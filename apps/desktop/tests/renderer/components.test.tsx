@@ -36,7 +36,6 @@ describe("FileTable", () => {
     expect(rows[1]!.dataset.tone).toBe("danger");
     expect(rows[1]!.textContent).toContain("Unchanged");
     expect(document.querySelector(".assoc-row")!.textContent).toContain("Breaking Bad - S01E01 - Pilot.en.srt");
-    // The full path is in the tooltip.
     expect(rows[0]!.querySelector('[title="/media/The.Matrix.1999.mkv"]')).not.toBeNull();
   });
 
@@ -52,6 +51,7 @@ describe("FileTable", () => {
     rerender(<FileTable app={plannedState} selectedFileId={2} onSelect={onSelect} onRemove={onRemove} />);
     fireEvent.keyDown(rows[1]!, { key: "End" });
     expect(onSelect).toHaveBeenLastCalledWith(3);
+    onSelect.mockClear();
     fireEvent.keyDown(rows[1]!, { key: "Delete" });
     expect(onRemove).toHaveBeenCalledWith([2]);
     expect(onSelect).toHaveBeenLastCalledWith(3);
@@ -259,6 +259,31 @@ describe("App", () => {
     await userEvent.click(within(confirm).getByTestId("confirm"));
     expect(api.rename).toHaveBeenCalled();
     expect((await screen.findByTestId("rename-result")).textContent).toContain("Renamed 2 files.");
+  });
+
+  it("reports partial disk changes and unavailable undo without counting the main file as failed", async () => {
+    const { api } = createFakeApi(plannedState);
+    api.rename.mockResolvedValueOnce({
+      kind: "done",
+      summary: { total: 3, completed: 2, failed: 0, skipped: 1, pending: 0, associatedFiles: 0, totalFiles: 3 },
+      associatedRenamed: 0,
+      associatedFailures: [{ name: "Pilot.mkv", message: "Associated files: Pilot.en.srt missing" }],
+      coverArtDownloaded: 0,
+      coverArtAttempted: false,
+      transferMode: "move",
+      failures: [],
+      historySaved: 0,
+      historyError: "Permission denied",
+    });
+    render(<App />);
+    await userEvent.click(await screen.findByTestId("rename"));
+    await userEvent.click(screen.getByTestId("confirm"));
+    const result = await screen.findByTestId("rename-result");
+    expect(result.textContent).toContain("Renamed 2 files.");
+    expect(result.textContent).toContain("Some associated files could not be moved.");
+    expect(result.textContent).toContain("Pilot.en.srt missing");
+    expect(within(result).getByRole("alert").textContent).toContain("Undo is unavailable for these changes. Permission denied");
+    expect(result.textContent).not.toContain("You can undo");
   });
 
   it("runs menu commands, but not behind an open dialog", async () => {

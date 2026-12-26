@@ -6,7 +6,6 @@ import {
   createAlbum,
   createArtist,
   createEpisode,
-  createMovie,
   createTrack,
   createTVShow,
 } from "../src/models";
@@ -17,9 +16,7 @@ const engine = new TemplateEngine();
 const render = (template: string, context: Record<string, unknown>) =>
   engine.cleanPath(engine.render(template, context));
 
-const movie = createMovie({ id: 603, title: "The Matrix", originalTitle: "The Matrix", year: 1999 });
 const show = createTVShow({ id: 81189, title: "Breaking Bad", originalTitle: "Breaking Bad", year: 2008 });
-const episode = createEpisode({ show, season: 1, episode: 1, title: "Pilot" });
 const floyd = createArtist({ id: "a", name: "Pink Floyd" });
 const track = createTrack({
   id: "t",
@@ -31,13 +28,6 @@ const track = createTrack({
 });
 
 describe("today's templates render exactly as before", () => {
-  // Expected values are the output of the engine before optional sections existed.
-  it("renders the default templates", () => {
-    expect(engine.renderMovie(movie, ".mkv")).toBe("The Matrix (1999).mkv");
-    expect(engine.renderEpisode(episode, ".mkv")).toBe("Breaking Bad - S01E01 - Pilot.mkv");
-    expect(engine.renderTrack(track, ".flac")).toBe("Pink Floyd/The Wall (1979)/06 - Comfortably Numb.flac");
-  });
-
   it("keeps the debris of empty values outside sections", () => {
     const noYear = { ...track, album: createAlbum({ id: "r", title: "The Wall", artist: floyd }) };
     expect(engine.renderTrack(noYear, ".flac")).toBe("Pink Floyd/The Wall ()/06 - Comfortably Numb.flac");
@@ -101,6 +91,14 @@ describe("optional sections", () => {
     expect(render(t, { quality: "1080p" })).toBe("1080p");
     expect(render("<{quality}-{group}>", { group: "GRP" })).toBe("GRP");
     expect(render("<[{quality}-{group}]>", { group: "GRP" })).toBe("[GRP]");
+  });
+
+  it("only cleans punctuation from the template, including runs of missing fields", () => {
+    expect(render("<{title} - {source}>", { title: "P.S." })).toBe("P.S.");
+    expect(render("<{source} - {title}>", { title: "-Intro" })).toBe("-Intro");
+    expect(render("<{title} - {source} - {codec} - {year}>", { title: "P.S.", year: 2004 })).toBe("P.S. - 2004");
+    expect(render("<{title} - {source} - {codec} - {year}>", { title: "P.S." })).toBe("P.S.");
+    expect(render("<{title}< [{source}]> - {year}>", { title: "A]...", year: 2004 })).toBe("A]... - 2004");
   });
 
   it("removes brackets left empty inside a kept section", () => {

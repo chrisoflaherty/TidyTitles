@@ -68,10 +68,17 @@ describe("multi-episode files", () => {
     expect(parse("Show.Ep01-02.mkv")).toMatchObject({ episode: 1, episodes: [1, 2] });
   });
 
-  it("stops at a second season, keeping the first (guessit lists both seasons)", () => {
-    const info = parse("Show.S01E01.S02E01.mkv");
-    expect(info).toMatchObject({ season: 1, episode: 1 });
-    expect(info.episodes).toBeUndefined();
+  it.each([
+    "Show.S01.S02E03.mkv",
+    "Show.S01E01.S02E01.mkv",
+    "Show.S01E01-S02E03.mkv",
+    "Show.1x01-2x03.mkv",
+    "Show.S01E01.1080p.S02E01.mkv",
+    "Show.Season.1.S02E03.2024-04-01.mkv",
+  ])("leaves mixed seasons without an automatic lookup target: %s", (name) => {
+    const info = parse(name);
+    expect(info).toMatchObject({ title: "Show", mediaType: "tv_episode" });
+    expect(episodeTarget(info)).toBeUndefined();
   });
 
   it("leaves single episodes without an episodes list", () => {
@@ -112,8 +119,15 @@ describe("date-based episodes", () => {
     });
   });
 
+  it("skips an impossible dotted date before a real air date", () => {
+    const info = parse("Show.2023.02.29.2024.03.15.mkv");
+    expect(episodeTarget(info)).toEqual({ kind: "date", airDate: "2024-03-15" });
+  });
+
   it("never reports an impossible date", () => {
-    expect(parse("Show.2024.02.30.mkv").airDate).toBeUndefined();
+    const invalid = parse("Show.2024.02.30.mkv");
+    expect(invalid).toMatchObject({ title: "Show", mediaType: "tv_episode" });
+    expect(episodeTarget(invalid)).toBeUndefined();
     expect(parse("Show.20241315.mkv").airDate).toBeUndefined();
   });
 });

@@ -1,14 +1,5 @@
-/**
- * File renaming operations.
- *
- * Ported from the original Python app's `core/renamer.py`. All operations that touch the
- * filesystem are async (`node:fs/promises`) so they never block an Electron
- * main process; only existence checks are synchronous.
- */
-
-import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, statSync } from "node:fs";
-import { mkdir, rename as fsRename } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { RenameError } from "./errors";
 import {
@@ -18,7 +9,10 @@ import {
   crossesVolumes,
   fingerprintOf,
   hardLink,
-  moveAcrossVolumes,
+  moveFile,
+  temporaryNameFor,
+  unchangedSince,
+  type FileFingerprint,
   safeCopy,
   undoTransferredFile,
   type TransferMode,
@@ -47,14 +41,6 @@ export interface FileRenamerOptions {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function isErrnoCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as NodeJS.ErrnoException).code === code
-  );
 }
 
 /**
@@ -91,6 +77,29 @@ function fileIdentity(p: string): string | undefined {
   }
 }
 
+async function ensureParent(destination: string): Promise<void> {
+  try {
+    await mkdir(path.dirname(destination), { recursive: true });
+  } catch (error) {
+    throw new RenameError(`Failed to create directory ${path.dirname(destination)}: ${errorText(error)}`, { cause: error });
+  }
+}
+
+function checkSource(source: string, expected?: FileFingerprint): void {
+  try {
+    const info = lstatSync(source);
+    if (!info.isFile() && !info.isSymbolicLink()) throw new RenameError(`Not a file: ${source}`);
+  } catch (error) {
+    if (error instanceof RenameError) throw error;
+    throw new RenameError(`Cannot inspect source: ${source}`, { cause: error });
+  }
+  if (!expected) return;
+  const current = fingerprintOf(source);
+  if (!current || !unchangedSince(current, expected)) {
+    throw new RenameError(`Source changed after planning: ${source}`);
+  }
+}
+
 /** Skip message for an operation whose destination is another file of the same batch. */
 export const BATCH_OVERWRITE_MESSAGE = "Would overwrite another file in this batch";
 
@@ -115,9 +124,9 @@ export class FileRenamer {
    * @throws TransferError for a hard link across volumes or on a volume
    *   without hard links; RenameError for everything `rename` refuses.
    */
-  async transfer(source: string, destination: string): Promise<void> {
+  async transfer(source: string, destination: string, expected?: FileFingerprint): Promise<void> {
     if (this.transferMode === "move") {
-      await this.rename(source, destination);
+      await this.rename(source, destination, expected);
       return;
     }
     if (!existsSync(source)) {
@@ -131,14 +140,8 @@ export class FileRenamer {
     }
     if (this.dryRun) return;
 
-    try {
-      await mkdir(path.dirname(destination), { recursive: true });
-    } catch (error) {
-      throw new RenameError(
-        `Failed to create directory ${path.dirname(destination)}: ${errorText(error)}`,
-        { cause: error },
-      );
-    }
+    await ensureParent(destination);
+    checkSource(source, expected);
     if (this.transferMode === "copy") await safeCopy(source, destination, this.overwrite);
     else await hardLink(source, destination, this.overwrite);
   }
@@ -150,7 +153,7 @@ export class FileRenamer {
    * @throws RenameError when the source is missing, the destination exists
    *   and overwrite is off, or the filesystem operation fails.
    */
-  async rename(source: string, destination: string): Promise<void> {
+  async rename(source: string, destination: string, expected?: FileFingerprint): Promise<void> {
     if (!existsSync(source)) {
       throw new RenameError(`Source file does not exist: ${source}`);
     }
@@ -163,65 +166,27 @@ export class FileRenamer {
 
     if (this.dryRun) return;
 
-    try {
-      await mkdir(path.dirname(destination), { recursive: true });
-    } catch (error) {
-      throw new RenameError(
-        `Failed to create directory ${path.dirname(destination)}: ${errorText(error)}`,
-        { cause: error },
-      );
-    }
+    await ensureParent(destination);
+    checkSource(source, expected);
 
     if (caseOnly) {
-      await this.renameCaseOnly(source, destination);
+      const temp = temporaryNameFor(destination);
+      await moveFile(source, temp);
+      try {
+        await moveFile(temp, destination);
+      } catch (error) {
+        await moveFile(temp, source).catch(() => undefined);
+        throw error;
+      }
       return;
     }
-
-    try {
-      await fsRename(source, destination);
-    } catch (error) {
-      if (!isErrnoCode(error, "EXDEV")) {
-        throw new RenameError(`Failed to rename file: ${errorText(error)}`, {
-          cause: error,
-        });
-      }
-      await this.copyAndDelete(source, destination);
-    }
+    await moveFile(source, destination, this.overwrite);
   }
 
-  /**
-   * Case-only rename on a case-insensitive volume: go through a temporary
-   * name so the new case sticks on every filesystem (some, such as FAT and
-   * exFAT on some platforms, ignore a direct case-only rename).
-   */
-  private async renameCaseOnly(source: string, destination: string): Promise<void> {
-    const temp = path.join(
-      path.dirname(destination),
-      `.${path.basename(destination)}.${randomUUID().slice(0, 8)}.tidytitles-tmp`,
-    );
-    try {
-      await fsRename(source, temp);
-    } catch (error) {
-      throw new RenameError(`Failed to rename file: ${errorText(error)}`, {
-        cause: error,
-      });
-    }
-    try {
-      await fsRename(temp, destination);
-    } catch (error) {
-      await fsRename(temp, source).catch(() => undefined);
-      throw new RenameError(`Failed to rename file: ${errorText(error)}`, {
-        cause: error,
-      });
-    }
-  }
-
-  /**
-   * Cross-device move: a safe copy (preserving timestamps, never a partial
-   * file under the final name), then delete the source.
-   */
-  private async copyAndDelete(source: string, destination: string): Promise<void> {
-    await moveAcrossVolumes(source, destination, this.overwrite);
+  private sameTarget(source: string, destination: string): boolean {
+    const target = fileIdentity(destination);
+    return target !== undefined && target === fileIdentity(source) &&
+      (this.transferMode !== "move" || !isCaseOnlyRename(source, destination));
   }
 
   /**
@@ -239,9 +204,10 @@ export class FileRenamer {
         if (this.clobbersBatchFile(assoc.source, assoc.destination, batchFiles)) {
           throw new RenameError(BATCH_OVERWRITE_MESSAGE);
         }
-        await this.transfer(assoc.source, assoc.destination);
-        this.rememberMoved(assoc.destination, batchFiles);
-        this.recordTransfer(assoc);
+        if (this.sameTarget(assoc.source, assoc.destination)) {
+          throw new RenameError("Source and destination are the same");
+        }
+        await this.transferFile(assoc, batchFiles);
         moved.push(assoc);
       } catch (error) {
         if (!(error instanceof RenameError)) throw error;
@@ -264,18 +230,17 @@ export class FileRenamer {
     return target !== undefined && target !== fileIdentity(source) && batchFiles.has(target);
   }
 
-  /** Note how a file got to its destination, with its fingerprint, for history and undo. */
-  private recordTransfer(target: { destination: string; transfer?: RenameOperation["transfer"] }): void {
+  private async transferFile(
+    file: Pick<RenameOperation, "source" | "destination" | "transfer" | "expectedSource">,
+    batchFiles: Set<string>,
+  ): Promise<void> {
+    const mode = this.transferMode;
+    const sourceFingerprint = mode === "copy" ? fingerprintOf(file.source) : undefined;
+    await this.transfer(file.source, file.destination, file.expectedSource ?? sourceFingerprint);
     if (this.dryRun) return;
-    const fingerprint = fingerprintOf(target.destination);
-    target.transfer = fingerprint ? { mode: this.transferMode, fingerprint } : { mode: this.transferMode };
-  }
-
-  /** Track a file this batch moved (a cross-device move gives it a new identity). */
-  private rememberMoved(destination: string, batchFiles: Set<string>): void {
-    if (this.dryRun) return;
-    const id = fileIdentity(destination);
-    if (id !== undefined) batchFiles.add(id);
+    const fingerprint = fingerprintOf(file.destination);
+    file.transfer = { mode, ...(fingerprint && { fingerprint }), ...(sourceFingerprint && { sourceFingerprint }) };
+    if (fingerprint) batchFiles.add(`${fingerprint.dev}:${fingerprint.ino}`);
   }
 
   /**
@@ -344,21 +309,14 @@ export class FileRenamer {
       // that leaves a temporary name behind.
       // A case-only change can't give a copy or link a name of its own on a
       // case-insensitive volume either.
-      const destinationId = fileIdentity(op.destination);
-      if (
-        destinationId !== undefined &&
-        destinationId === fileIdentity(op.source) &&
-        (this.transferMode !== "move" || !isCaseOnlyRename(op.source, op.destination))
-      ) {
+      if (this.sameTarget(op.source, op.destination)) {
         op.status = "skipped";
         op.errorMessage = "Source and destination are the same";
         continue;
       }
 
       try {
-        await this.transfer(op.source, op.destination);
-        this.rememberMoved(op.destination, batchFiles);
-        this.recordTransfer(op);
+        await this.transferFile(op, batchFiles);
 
         if (op.associatedFiles.length > 0) {
           const { errors, moved } = await this.renameAssociatedFiles(
@@ -407,39 +365,19 @@ export class FileRenamer {
 
       if (op.status !== "completed") continue;
 
-      if (op.transfer && op.transfer.mode !== "move") {
-        // A copy or link: remove what was made, never the original.
-        const problems: string[] = [];
-        for (const file of [...op.associatedFiles].reverse()) {
-          problems.push(...(await this.undoCreated(file)));
-        }
-        problems.push(...(await this.undoCreated(op)));
-        if (problems.length === 0) op.status = "pending";
-        else op.errorMessage = `Undo failed: ${problems.join("; ")}`;
-        continue;
+      if (this.dryRun) continue;
+      const problems: string[] = [];
+      for (const file of [op, ...op.associatedFiles].reverse()) {
+        const problem = await this.undoFile(file);
+        if (problem) problems.push(problem);
       }
-
-      try {
-        for (const assoc of [...op.associatedFiles].reverse()) {
-          await this.rename(assoc.destination, assoc.source);
-        }
-        await this.rename(op.destination, op.source);
-        op.status = "pending";
-      } catch (error) {
-        if (!(error instanceof RenameError)) throw error;
-        op.errorMessage = `Undo failed: ${error.message}`;
-      }
+      if (problems.length === 0) op.status = "pending";
+      else op.errorMessage = `Undo failed: ${problems.join("; ")}`;
     }
-
     return operations;
   }
 
-  /** Remove a copy or link this renamer made, if it is still the file it made. Returns problems. */
-  private async undoCreated(file: {
-    source: string;
-    destination: string;
-    transfer?: RenameOperation["transfer"];
-  }): Promise<string[]> {
+  private async undoFile(file: Pick<RenameOperation, "source" | "destination" | "transfer">): Promise<string | undefined> {
     const mode = file.transfer?.mode;
     const outcome = await undoTransferredFile(
       {
@@ -447,11 +385,13 @@ export class FileRenamer {
         destination: file.destination,
         transfer: mode === "copy" || mode === "hardlink" ? mode : undefined,
         fingerprint: file.transfer?.fingerprint,
+        sourceFingerprint: file.transfer?.sourceFingerprint,
       },
-      { moveBack: (from, to) => this.rename(from, to) },
+      { moveBack: (from, to, current) => new FileRenamer().rename(from, to, current) },
     );
-    if (outcome.kind === "failed") return [outcome.message];
-    if (outcome.kind === "kept") return [`${path.basename(file.destination)}: left in place (${outcome.reason})`];
-    return [];
+    if (outcome.kind === "failed") return outcome.message;
+    if (outcome.kind === "missing" && (!mode || mode === "move")) return `Source file does not exist: ${file.destination}`;
+    if (outcome.kind === "kept") return `${path.basename(file.destination)}: left in place (${outcome.reason})`;
+    return undefined;
   }
 }

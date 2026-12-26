@@ -27,6 +27,7 @@ export const TAG_FIELDS: readonly TagField[] = [
 
 /** A track or disc number with its optional total ("3/12"). */
 export interface NumberPair {
+  /** Zero when the file supplies only a total. */
   no: number;
   of?: number;
 }
@@ -52,6 +53,31 @@ export type FieldChange =
   | { kind: "raw"; entries: Buffer[] };
 
 export type FieldChanges = Partial<Record<TagField, FieldChange>>;
+
+/** Replace each changed field once, at its first entry, then append new fields in tag order. */
+export function replaceEntries<Input, Output>(
+  entries: readonly Input[],
+  changes: FieldChanges,
+  fieldOf: (entry: Input) => TagField | undefined,
+  keep: (entry: Input) => Output,
+  replacement: (field: TagField) => Output[],
+): Output[] {
+  const done = new Set<TagField>();
+  const out: Output[] = [];
+  for (const entry of entries) {
+    const field = fieldOf(entry);
+    if (!field || !changes[field]) {
+      out.push(keep(entry));
+    } else if (!done.has(field)) {
+      out.push(...replacement(field));
+      done.add(field);
+    }
+  }
+  for (const field of TAG_FIELDS) {
+    if (changes[field] && !done.has(field)) out.push(...replacement(field));
+  }
+  return out;
+}
 
 /**
  * One piece of the rewritten file: new bytes, or a range of the original
@@ -120,6 +146,18 @@ export function parseNumberPair(text: string | undefined): NumberPair | undefine
 /** "3/12" or "3". */
 export function formatNumberPair(pair: NumberPair): string {
   return pair.of !== undefined ? `${pair.no}/${pair.of}` : String(pair.no);
+}
+
+export function formatTagValue(field: TagField, values: TagValues): string | undefined {
+  switch (field) {
+    case "track":
+    case "disc":
+      return values[field] ? formatNumberPair(values[field]) : undefined;
+    case "year":
+      return values.year !== undefined ? String(values.year) : undefined;
+    default:
+      return values[field];
+  }
 }
 
 /** The year at the start of a date tag ("2020", "2020-05-01"). */

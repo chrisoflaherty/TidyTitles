@@ -183,7 +183,7 @@ tidytitles rename ~/Downloads --type movie --output /Volumes/Media/Movies
 
 ### `--transfer`
 
-`--transfer copy` makes renamed copies and leaves the originals; `--transfer hardlink` adds the new name as a hard link (same drive only; files whose destination is on another drive are skipped, never copied). Associated files use the same mode. `undo` deletes the copies or links, only if they are unchanged, and never touches the originals.
+`--transfer copy` makes renamed copies and leaves the originals; `--transfer hardlink` adds the new name as a hard link (same drive only; files whose destination is on another drive are skipped, never copied). Associated files use the same mode. Undo removes a copy only when both it and the original match their recorded fingerprints. It removes a hard link only when both names still point to the same recorded file. The original stays in place.
 
 ```bash
 tidytitles rename ~/Downloads -t movie -o /Volumes/Media/Movies --transfer copy
@@ -362,9 +362,9 @@ Undone: 1
 ```
 
 - It reverts the most recent entry in the history, whether the CLI, the desktop app, or the Python app made it. Associated files are moved back too. The history keeps the last 200 renames (`[history] max_entries`), so you can run `undo` repeatedly to go further back, or pick one with `--entry`.
-- Copies and hard links are undone by deleting them, only if they are unchanged since the rename; the originals are never touched.
+- Undo removes a copy only when both it and the original match their recorded fingerprints. It removes a hard link only when both names still point to the same recorded file. The original stays in place. Older history entries without an original fingerprint keep the copy.
 - Tags the rename wrote into music files are put back first (exactly as they were, with the old modification time), and NFO files it created are removed if unchanged; `tvshow.nfo` only when no video is left in its folder. The output adds `Tags put back` and `NFO files removed`, and lists files left as they are. A music file changed after the rename is moved back with its tags untouched.
-- Each file ends up **undone**, **not found** (nothing at the renamed path any more; counted as `Not found`), **left in place** (it is not the file the rename produced: replaced or changed since, a copy whose original is gone, or, in entries from older versions without fingerprints, a file a later rename touched; printed as `Left in place: name (reason)`), or **failed** (for example, its original name is now taken; undo never overwrites).
+- Each file ends up **undone**, **not found** (nothing at the renamed path any more; counted as `Not found`), **left in place** (it is not the file the rename produced: replaced or changed since, a copy whose original cannot be verified, or, in entries from older versions without fingerprints, a file a later rename touched; printed as `Left in place: name (reason)`), or **failed** (for example, its original name is now taken; undo never overwrites).
 - When everything worked, the entry is removed from the history. When some files failed, the entry keeps only those files, so you can fix the cause and run `undo` again. When nothing could be moved at all, the entry is left as it was.
 - If another rename is recorded between the listing and your answer, undo stops without moving anything and asks you to review and try again.
 
@@ -432,7 +432,7 @@ Press Ctrl+C to stop.
 
 Log lines go to stdout; the opening notes and the summary after Ctrl+C go to stderr.
 
-**JSON** (`--json`): one object per line, `{ "event": ..., "time": ISO 8601, ... }`. Events: `started` (`folders`: `[{ folder, status, existing, polling }]`), `arriving` (`path`), `temporary` (`path`, `finalName`), `ready` (`paths`), `looking_up` (`count`), `renamed` (`path`, `destination`, `associatedFiles`, `transfer`), `review` (`path`, `reason`, `destination` when there is a planned name, `message` for some reasons), `unchanged`, `retry` (`paths`, `retryAt` in epoch milliseconds, `message`, `kind`), `changed`, `gone`, `unreadable`, `folder_missing`, `folder_restored` (`existing`), `folder_error` (`code`, `message`), `polling`, `history_saved` (`operations`), `cover_art` (`files`), `stopped`, and last `summary` (`renamed`, `review`, `unchanged`, `retrying`). `reason` is one of `review_mode`, `several_matches`, `no_match`, `lookup_failed`, `unverified`, `conflict`, `template_error`, `transfer_unavailable`, `rename_failed`, `not_renamable`.
+**JSON** (`--json`): one object per line, `{ "event": ..., "time": ISO 8601, ... }`. Events: `started` (`folders`: `[{ folder, status, existing, polling }]`), `arriving` (`path`), `temporary` (`path`, `finalName`), `ready` (`paths`), `looking_up` (`count`), `renamed` (`path`, `destination`, `associatedFiles`, `transfer`), `review` (`path`, `reason`, `destination` when there is a planned name, `message` for some reasons), `unchanged`, `retry` (`paths`, `retryAt` in epoch milliseconds, `message`, `kind`), `changed`, `gone`, `unreadable`, `folder_missing`, `folder_restored` (`existing`), `folder_error` (`code`, `message`), `polling`, `history_saved` (`operations`), `history_error` (`message`, files renamed but undo history could not be saved), `cover_art` (`files`), `stopped`, and last `summary` (`renamed`, `review`, `unchanged`, `retrying`). `reason` is one of `review_mode`, `several_matches`, `no_match`, `lookup_failed`, `unverified`, `conflict`, `template_error`, `transfer_unavailable`, `rename_failed`, `not_renamable`.
 
 Exit codes: 0 when stopped with Ctrl+C (a rename in progress finishes and its history is saved first; a second Ctrl+C does not cut that short); 1 for a missing API key or an unreadable `config.toml`; 2 for a folder that does not exist or no folder at all.
 

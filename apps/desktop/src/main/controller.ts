@@ -10,6 +10,8 @@
 import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { COUNT, plural } from "./counts";
 import {
   ConfigError,
   HistoryChangedError,
@@ -56,7 +58,6 @@ import type {
   SelectionKind,
   SettingsPayload,
   StatusMessage,
-  TemplatePreview,
   TemplateSet,
   UndoOutcome,
 } from "../shared/ipc";
@@ -84,7 +85,6 @@ import {
   watchSessionSettings,
   type ReadyFile,
   type WatchBatchResult,
-  type WatchMode,
 } from "@tidytitles/core";
 
 export type Emit = <K extends keyof EventPayloads>(channel: K, payload: EventPayloads[K]) => void;
@@ -114,11 +114,6 @@ interface PendingSelection {
 }
 
 const COLLATOR = new Intl.Collator("en-US", { numeric: true, sensitivity: "base" });
-const COUNT = new Intl.NumberFormat("en-US");
-
-function plural(n: number, one: string, many = `${one}s`): string {
-  return `${COUNT.format(n)} ${n === 1 ? one : many}`;
-}
 
 function realKey(file: string): string {
   try {
@@ -183,9 +178,9 @@ export class AppController {
   /** Corrects the current plan (set by a successful fetch). */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
-  private lastSearch: { id: string; fileId: number; query: MatchQuery; options: SelectableOption[]; version: number } | null = null;
-  /** Changes whenever the plan is dropped, so late search results are not used. */
-  private planVersion = 0;
+  private lastSearch: { id: string; fileId: number; query: MatchQuery; options: SelectableOption[] } | null = null;
+  /** A new search or a dropped plan invalidates every older in-flight search. */
+  private searchVersion = 0;
 
   constructor(options: ControllerOptions) {
     this.config = options.config;
@@ -253,6 +248,10 @@ export class AppController {
       this.setStatus("Could not load settings; using defaults", "error");
     }
     this.coerceProvider();
+    if (this.plan === "planned" && (this.configError || !isDeepStrictEqual(this.settings, this.session?.settings))) {
+      this.resetPlan();
+      if (!this.configError) this.setStatus("Settings changed. Fetch metadata again to update the preview.", "warning");
+    }
   }
 
   /** Keep the provider option among the choices the configured keys allow. */
@@ -262,16 +261,10 @@ export class AppController {
   }
 
   private async refreshLastRename(): Promise<void> {
-    const history = await this.config.loadHistory();
-    const last = history[0];
-    this.lastRename =
-      last && last.operations.length > 0
-        ? {
-            timestamp: last.timestamp,
-            operations: last.operations.length,
-            files: last.operations.reduce((n, op) => n + 1 + op.associatedFiles.length, 0),
-          }
-        : null;
+    const [last] = await listHistory(this.config, { samples: 0 });
+    this.lastRename = last
+      ? { timestamp: last.timestamp, operations: last.operations, files: last.files, transfer: last.transfer }
+      : null;
   }
 
   /** Drop the current plan (the list or the settings changed). */
@@ -281,7 +274,7 @@ export class AppController {
     this.session = null;
     this.corrector = null;
     this.lastSearch = null;
-    this.planVersion += 1;
+    this.searchVersion += 1;
   }
 
   // -------------------------------------------------------------------------
@@ -294,7 +287,10 @@ export class AppController {
    * also applies the extension filter to files named directly (drag and
    * drop does this, as in the Python GUI).
    */
-  async addPaths(paths: readonly string[], { filterExplicitFiles = true } = {}): Promise<AddResult> {
+  async addPaths(
+    paths: readonly string[],
+    { filterExplicitFiles = true, onAdded }: { filterExplicitFiles?: boolean; onAdded?: (file: string) => void } = {},
+  ): Promise<AddResult> {
     if (this.busy) return { added: 0, total: this.files.length };
     this.busy = "adding";
     this.emitState();
@@ -311,6 +307,7 @@ export class AppController {
         if (seen.has(key)) continue;
         seen.add(key);
         this.files.push(this.makeEntry(file));
+        onAdded?.(file);
         added += 1;
       }
       this.sortFiles();
@@ -521,18 +518,6 @@ export class AppController {
         this.emitProgress({ phase: "rename", current, total, message }),
       );
 
-      let coverArtDownloaded = 0;
-      const coverArtAttempted =
-        this.options.coverArt && operations.some((op) => op.status === "completed");
-      if (coverArtAttempted) {
-        const downloaded = await session.downloadCoverArt(operations, (current, total, message) =>
-          this.emitProgress({ phase: "coverArt", current, total, message }),
-        );
-        coverArtDownloaded = downloaded.length;
-      }
-
-      const historySaved = await session.saveHistory(operations);
-
       // The list now holds the new names, so a second fetch or an undo sees
       // them. A copy or link leaves the original, which stays in the list.
       for (const [i, op] of operations.entries()) {
@@ -544,20 +529,48 @@ export class AppController {
         }
       }
       this.plan = "renamed";
-      await this.refreshLastRename();
+
+      let historySaved = 0;
+      let historyError: string | undefined;
+      try {
+        historySaved = await session.saveHistory(operations);
+      } catch (error) {
+        historyError = errorMessage(error);
+        this.lastRename = null;
+      }
+      if (historySaved > 0) await this.refreshLastRename();
+
+      let coverArtDownloaded = 0;
+      const coverArtAttempted =
+        this.options.coverArt && operations.some((op) => op.status === "completed");
+      if (coverArtAttempted) {
+        const downloaded = await session.downloadCoverArt(operations, (current, total, message) =>
+          this.emitProgress({ phase: "coverArt", current, total, message }),
+        );
+        coverArtDownloaded = downloaded.length;
+      }
 
       const summary = summarizeOperations(operations);
-      const failures: RenameFailure[] = operations
-        .filter((op) => op.status === "failed")
-        .map((op) => ({ name: path.basename(op.source), message: op.errorMessage ?? "Unknown error" }));
-      const associatedRenamed = operations
-        .filter((op) => op.status === "completed")
-        .reduce((n, op) => n + op.associatedFiles.length, 0);
+      const failures: RenameFailure[] = [];
+      const associatedFailures: RenameFailure[] = [];
+      let associatedRenamed = 0;
+      for (const op of operations) {
+        if (op.status === "failed") {
+          failures.push({ name: path.basename(op.source), message: op.errorMessage ?? "Unknown error" });
+        } else if (op.status === "completed") {
+          associatedRenamed += op.associatedFiles.length;
+          if (op.errorMessage) associatedFailures.push({ name: path.basename(op.source), message: op.errorMessage });
+        }
+      }
 
       const verb = { move: "Renamed", copy: "Copied", hardlink: "Linked" }[session.transferMode];
+      const warnings: string[] = [];
+      if (summary.failed) warnings.push(`${COUNT.format(summary.failed)} failed`);
+      if (associatedFailures.length) warnings.push("some associated files failed");
+      if (historyError !== undefined) warnings.push("undo history could not be saved");
       this.setStatus(
-        `${verb} ${plural(summary.completed, "file")}${summary.failed ? `, ${COUNT.format(summary.failed)} failed` : ""}`,
-        summary.failed ? "warning" : "success",
+        [`${verb} ${plural(summary.completed, "file")}`, ...warnings].join(", "),
+        warnings.length ? "warning" : "success",
       );
       return {
         kind: "done",
@@ -568,6 +581,8 @@ export class AppController {
         transferMode: session.transferMode,
         failures,
         historySaved,
+        ...(historyError !== undefined ? { historyError } : {}),
+        ...(associatedFailures.length ? { associatedFailures } : {}),
         ...metadataReport(session, operations),
       };
     } catch (error) {
@@ -625,7 +640,7 @@ export class AppController {
       // was never in it: the list kept the original).
       const restored = new Map<string, string>();
       for (const item of result.items) {
-        if (item.status === "undone" && !item.operation.transfer) {
+        if (item.mainRestored && !item.operation.transfer) {
           restored.set(item.operation.destination, item.operation.source);
         }
       }
@@ -729,22 +744,24 @@ export class AppController {
     if (!queryTypesFor(this.operations![target.index]!.mediaFile).includes(query.mediaType)) {
       return { kind: "unavailable" };
     }
-    const version = this.planVersion;
+    const version = ++this.searchVersion;
+    this.lastSearch = null;
     try {
       const result = await target.corrector.search(query);
-      if (version !== this.planVersion) return { kind: "unavailable" };
+      if (version !== this.searchVersion) return { kind: "unavailable" };
       if (!result.providerAvailable) return { kind: "noProvider", mediaType: query.mediaType };
       const id = randomUUID();
-      this.lastSearch = { id, fileId, query: result.query, options: result.options, version };
+      this.lastSearch = { id, fileId, query: result.query, options: result.options };
       return { kind: "results", searchId: id, query: result.query, options: result.options };
     } catch (error) {
+      if (version !== this.searchVersion) return { kind: "unavailable" };
       return { kind: "error", error: describeLookupError(error) };
     }
   }
 
   async chooseMatch(searchId: string, index: number, options: ChooseMatchOptions): Promise<ChooseMatchOutcome> {
     const search = this.lastSearch;
-    if (!search || search.id !== searchId || search.version !== this.planVersion) return { kind: "unavailable" };
+    if (!search || search.id !== searchId) return { kind: "unavailable" };
     const option = search.options[index];
     const target = this.correctable(search.fileId);
     if (!option || !target) return { kind: "unavailable" };
@@ -839,10 +856,6 @@ export class AppController {
     };
   }
 
-  previewTemplates(templates: TemplateSet): TemplatePreview {
-    return previewTemplates(templates);
-  }
-
   /** Validate and save edited settings (already shape-checked by the IPC layer). */
   async saveSettings(edited: EditableSettings): Promise<SaveSettingsResult> {
     if (this.busy) return { ok: false, errors: ["Wait for the current task to finish."] };
@@ -925,37 +938,41 @@ export class AppController {
     return this.config;
   }
 
-  /** The paths in the file list (by their real path, as `addPaths` compares them). */
-  listedPaths(): Set<string> {
-    return new Set(this.files.map((f) => realKey(f.path)));
-  }
-
   /**
    * Look up files from a watch folder and, in automatic mode, rename the
    * unambiguous ones (`processWatchBatch`). The app is busy ("watching")
    * meanwhile. Resolves to null, touching nothing, when the app is busy or
-   * the settings cannot be read.
+   * watch settings have changed or cannot be read.
    */
-  async runWatchBatch(files: readonly ReadyFile[], mode: WatchMode): Promise<WatchBatchResult | null> {
+  async runWatchBatch(files: readonly ReadyFile[]): Promise<WatchBatchResult | null> {
     if (this.busy) return null;
     this.busy = "watching";
     this.setStatus("Looking up new files from the watch folders…");
     this.emitState();
     try {
+      const queuedUnder = this.settings.watch;
       await this.reloadSettings();
-      if (this.configError) return null;
-      const session = new RenameSession(watchSessionSettings(this.settings, mode), {
+      const { watch } = this.settings;
+      // The CLI can change the watch policy while a batch waits for the window.
+      if (this.configError || !watch.enabled || watch.mode !== "automatic" || !isDeepStrictEqual(queuedUnder, watch)) {
+        this.setStatus("Watch settings changed. Automatic renaming stopped for this batch.", "warning");
+        return null;
+      }
+      const session = new RenameSession(watchSessionSettings(this.settings, watch.mode), {
         config: this.config,
         requireApiKeys: false,
         ...this.sessionOverrides,
       });
       const result = await processWatchBatch(session, files, {
-        mode,
-        settleMs: this.settings.watch.settleSeconds * 1_000,
+        mode: watch.mode,
+        settleMs: watch.settleSeconds * 1_000,
       });
       if (result.historySaved > 0) await this.refreshLastRename();
       const renamed = result.outcomes.filter((o) => o.result === "renamed").length;
-      if (renamed > 0) this.setStatus(`Renamed ${plural(renamed, "new file")} from the watch folders`, "success");
+      if (result.historyError !== undefined) {
+        this.lastRename = null;
+        this.setStatus(`Renamed ${plural(renamed, "new file")} but could not save undo history: ${result.historyError}`, "warning");
+      } else if (renamed > 0) this.setStatus(`Renamed ${plural(renamed, "new file")} from the watch folders`, "success");
       else this.setStatus("Ready");
       return result;
     } finally {

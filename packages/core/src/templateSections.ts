@@ -47,14 +47,22 @@ export function sectionErrors(template: string): string[] {
   return markers === pairs.size * 2 ? [] : ["Mismatched < > in template"];
 }
 
-/**
- * Render a template with optional sections. `renderPlaceholders` renders a
- * piece of template text without sections (the engine's own rendering).
- */
-export function renderSections(template: string, renderPlaceholders: (text: string) => string): string {
-  const tree = parse(template);
-  const out = renderNodes(tree, renderPlaceholders, false).text;
-  return finishTopLevel(out);
+type RenderPlaceholder = (text: string, before: string) => string;
+
+/** Render optional sections, passing each placeholder its preceding character. */
+export function renderSections(template: string, renderPlaceholders: RenderPlaceholder): string {
+  // Keep metadata opaque until cleanup has removed dangling template punctuation.
+  // NUL cannot be a filename character, and each nonempty value survives in order.
+  const values: string[] = [];
+  const tree = parse(template.replaceAll("\0", ""));
+  const out = renderNodes(tree, (text, before) => {
+    const value = renderPlaceholders(text, before);
+    if (!value) return "";
+    values.push(value);
+    return "\0";
+  }, false);
+  let i = 0;
+  return finishTopLevel(out.text).replaceAll("\0", () => values[i++]!);
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +132,7 @@ interface Rendered {
   hasPlaceholder: boolean;
 }
 
-function renderNodes(nodes: Node[], render: (text: string) => string, inSection: boolean): Rendered {
+function renderNodes(nodes: Node[], render: RenderPlaceholder, inSection: boolean, before = ""): Rendered {
   let text = "";
   let hasValue = false;
   let hasPlaceholder = false;
@@ -133,7 +141,7 @@ function renderNodes(nodes: Node[], render: (text: string) => string, inSection:
       text += node.text;
     } else if (node.kind === "placeholder") {
       hasPlaceholder = true;
-      const value = render(node.text).replaceAll(GAP, "");
+      const value = render(node.text, text.slice(-1) || before);
       if (value) {
         hasValue = true;
         text += value;
@@ -142,7 +150,7 @@ function renderNodes(nodes: Node[], render: (text: string) => string, inSection:
         text += inSection ? GAP : "";
       }
     } else {
-      const child = renderNodes(node.children, render, true);
+      const child = renderNodes(node.children, render, true, text.slice(-1) || before);
       if (child.hasPlaceholder) hasPlaceholder = true;
       if (child.hasValue || !child.hasPlaceholder) {
         if (child.hasValue) hasValue = true;
@@ -172,10 +180,10 @@ function tidySection(text: string): string {
   // Separators at the edge of the section.
   out = out.replace(new RegExp(`^${g}`, "u"), "").replace(new RegExp(`${g}$`, "u"), "");
   // Between two values: keep the separator before the gap, or else the one after.
-  out = out.replace(new RegExp(`(${SEP}*)(?:${GAP})+(${SEP}*)`, "gu"), (_m, before: string, after: string) =>
-    before || after,
+  return out.replace(
+    new RegExp(`(${SEP}*)${GAP}(?:${SEP}*${GAP})*(${SEP}*)`, "gu"),
+    (_m, before: string, after: string) => before || after,
   );
-  return out;
 }
 
 /** Rule 3: collapse the spaces around dropped sections at the top level. */
@@ -184,6 +192,5 @@ function finishTopLevel(text: string): string {
   return text
     .replace(new RegExp(`(^|/)[ \\t]*(?:${GAP}[ \\t]*)+`, "gu"), "$1")
     .replace(new RegExp(`(?:[ \\t]*${GAP})+[ \\t]*($|/)`, "gu"), "$1")
-    .replace(new RegExp(`([ \\t]*)(?:${GAP}[ \\t]*)+`, "gu"), (m: string) => (/[ \t]/.test(m) ? " " : ""))
-    .replaceAll(GAP, "");
+    .replace(new RegExp(`([ \\t]*)(?:${GAP}[ \\t]*)+`, "gu"), (m: string) => (/[ \t]/.test(m) ? " " : ""));
 }

@@ -59,6 +59,7 @@ import {
 import { TaskFeedback, electronProgressArgs, type FeedbackNotification, type FeedbackSink } from "./taskFeedback";
 import { AppController, type SessionOverrides } from "./controller";
 import { WatchManager } from "./watchManager";
+import { previewTemplates } from "./templatePreview";
 import { REPO_URL, applyMenuState, buildMenuTemplate } from "./menu";
 import { PREFERENCES_FILE, loadPreferences, savePreferences } from "./preferences";
 import { UpdateController, resolveUpdateCapability, type UpdateEngine } from "./updater";
@@ -377,7 +378,7 @@ function startMain(
     return outcome;
   });
   handle(IPC.getSettings, () => controller.getSettingsPayload());
-  handle(IPC.previewTemplates, (templates) => controller.previewTemplates(parseTemplates(templates)));
+  handle(IPC.previewTemplates, (templates) => previewTemplates(parseTemplates(templates)));
   handle(IPC.saveSettings, async (settings) => {
     const result = await controller.saveSettings(parseEditableSettings(settings));
     if (result.ok) await watch.apply();
@@ -419,11 +420,11 @@ function startMain(
   handle(IPC.setAutoCheckForUpdates, (enabled) => updates?.setAutoCheck(parseEnabled(enabled)));
 
   // Output folders and history.
-  handle(IPC.chooseFolder, async (current) => {
+  const chooseFolder = async (current: unknown, title: string, buttonLabel: string) => {
     const start = parseOptionalFolder(current);
     const dialogOptions: OpenDialogOptions = {
-      title: "Choose Output Folder",
-      buttonLabel: "Choose",
+      title,
+      buttonLabel,
       properties: ["openDirectory", "createDirectory"],
       ...(start && existsSync(start) ? { defaultPath: start } : {}),
     };
@@ -431,7 +432,8 @@ function startMain(
       ? await dialog.showOpenDialog(mainWindow, dialogOptions)
       : await dialog.showOpenDialog(dialogOptions);
     return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]!;
-  });
+  };
+  handle(IPC.chooseFolder, (current) => chooseFolder(current, "Choose Output Folder", "Choose"));
   handle(IPC.getHistory, () => controller.getHistory());
 
   // Watch folders.
@@ -441,19 +443,7 @@ function startMain(
   handle(IPC.processExistingWatchFiles, () => watch.processExisting());
   handle(IPC.retryWatchNow, () => watch.retryNow());
   handle(IPC.getWatchActivity, () => watch.getActivity());
-  handle(IPC.chooseWatchFolder, async (current) => {
-    const start = parseOptionalFolder(current);
-    const dialogOptions: OpenDialogOptions = {
-      title: "Choose Folder to Watch",
-      buttonLabel: "Watch",
-      properties: ["openDirectory", "createDirectory"],
-      ...(start && existsSync(start) ? { defaultPath: start } : {}),
-    };
-    const result = mainWindow
-      ? await dialog.showOpenDialog(mainWindow, dialogOptions)
-      : await dialog.showOpenDialog(dialogOptions);
-    return result.canceled || result.filePaths.length === 0 ? null : result.filePaths[0]!;
-  });
+  handle(IPC.chooseWatchFolder, (current) => chooseFolder(current, "Choose Folder to Watch", "Watch"));
   handle(IPC.undoEntry, async (timestamp) => {
     const outcome = await controller.undoEntry(parseTimestamp(timestamp));
     feedback.undoFinished(outcome);

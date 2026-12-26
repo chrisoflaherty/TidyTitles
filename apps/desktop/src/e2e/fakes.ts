@@ -55,9 +55,6 @@ export const SHOWS: Record<string, TVShow[] | Error> = {
   "breaking bad": [breakingBad],
   "broken show": new ProviderError("TVDB API error: 503 Service Unavailable"),
 };
-export const EPISODES: Record<number, Episode> = {
-  81189: createEpisode({ show: breakingBad, season: 1, episode: 1, title: "Pilot", airDate: "2008-01-20" }),
-};
 
 // "The Office" finds the UK show; "The Office US" (or "Office") finds the US one.
 const officeUK: TVShow = createTVShow({ id: 78107, title: "The Office", originalTitle: "The Office", year: 2001, network: "BBC Two" });
@@ -72,16 +69,14 @@ function season1(show: TVShow, titles: string[]): Record<string, Episode> {
   );
 }
 
-/** Episodes by show id and "season:episode" (shows not listed here use `EPISODES`). */
+/** Episodes by show id and "season:episode". */
 export const EPISODE_LISTS: Record<number, Record<string, Episode>> = {
+  [breakingBad.id]: {
+    "1:1": createEpisode({ show: breakingBad, season: 1, episode: 1, title: "Pilot", airDate: "2008-01-20" }),
+    "1:2": createEpisode({ show: breakingBad, season: 1, episode: 2, title: "Cat's in the Bag...", airDate: "2008-01-27" }),
+  },
   [officeUK.id]: season1(officeUK, ["Downsize", "Work Experience", "The Quiz"]),
   [officeUS.id]: season1(officeUS, ["Pilot", "Diversity Day", "Health Care"]),
-};
-
-/** Episodes by show, season, and number; other numbers fall back to `EPISODES`. */
-export const EPISODES_BY_NUMBER: Record<string, Episode> = {
-  "81189:1:1": EPISODES[81189]!,
-  "81189:1:2": createEpisode({ show: breakingBad, season: 1, episode: 2, title: "Cat's in the Bag...", airDate: "2008-01-27" }),
 };
 
 const queen = createArtist({ id: "0383dadf-2a4e-4d10-a46a-e9e041da8eb3", name: "Queen" });
@@ -123,16 +118,16 @@ export class FakeTVProvider implements TVProvider {
   async getShow(): Promise<undefined> {
     return undefined;
   }
-  async getEpisode(showId: number, season?: number, episode?: number): Promise<Episode | undefined> {
-    const listed = EPISODE_LISTS[showId];
-    if (listed) return listed[`${season}:${episode}`];
-    return EPISODES_BY_NUMBER[`${showId}:${season}:${episode}`] ?? EPISODES[showId];
+  async getEpisode(showId: number, season: number, episode: number): Promise<Episode | undefined> {
+    return EPISODE_LISTS[showId]?.[`${season}:${episode}`];
   }
 }
 
 export class FakeMusicProvider implements MusicProvider {
-  async searchRecording(title: string): Promise<Track[]> {
-    return RECORDINGS[key(title)] ?? [];
+  async searchRecording(title: string, artist?: string, album?: string): Promise<Track[]> {
+    return (RECORDINGS[key(title)] ?? []).filter(
+      (track) => (!artist || key(track.artist.name) === key(artist)) && (!album || key(track.album?.title ?? "") === key(album)),
+    );
   }
   async searchRelease(): Promise<Album[]> {
     return [];

@@ -71,7 +71,6 @@
     --text-faint: #8f8f99;
     --accent: #2c6fd8;
     --accent-hover: #3a7be2;
-    --accent-text: #ffffff;
     --accent-soft: #23406b;
     --accent-soft-text: #d4e4ff;
     --focus: #63a4ff;
@@ -127,8 +126,7 @@ p {
 
 button,
 input,
-select,
-textarea {
+select {
   font: inherit;
   color: inherit;
 }
@@ -314,9 +312,7 @@ textarea {
   -webkit-app-region: drag;
 }
 
-:root[data-platform="darwin"] .toolbar button,
-:root[data-platform="darwin"] .toolbar select,
-:root[data-platform="darwin"] .toolbar input {
+:root[data-platform="darwin"] .toolbar button {
   -webkit-app-region: no-drag;
 }
 
@@ -1164,7 +1160,14 @@ input[aria-invalid="true"] {
 
 /* --------------------------------------------------------------- updates -- */
 
-/* The status-bar control: quiet text with one small action. */
+/* Status-bar controls */
+.update-indicator {
+  border: 0;
+  background: none;
+  white-space: nowrap;
+}
+
+.watch-indicator,
 .update-indicator {
   display: inline-flex;
   align-items: center;
@@ -1173,12 +1176,9 @@ input[aria-invalid="true"] {
   min-width: 0;
   height: 22px;
   padding: 0 0 0 12px;
-  border: 0;
   border-left: 1px solid var(--border);
-  background: none;
   color: var(--text-muted);
   font-size: var(--fs-sm);
-  white-space: nowrap;
 }
 
 button.update-indicator {
@@ -1194,6 +1194,7 @@ button.update-indicator:hover {
   color: var(--text);
 }
 
+.watch-indicator .btn-small,
 .update-indicator .btn-small {
   height: 22px;
 }
@@ -1313,10 +1314,6 @@ progress.update-progress {
   border-bottom: 1px solid var(--divider);
 }
 
-.placeholder-table td.mono.muted {
-  white-space: nowrap;
-}
-
 /* ---------------------------------------------------------------------------
    Output folders, transfer mode, and rename history
    --------------------------------------------------------------------------- */
@@ -1341,12 +1338,7 @@ progress.update-progress {
   min-width: 0;
 }
 
-.dest-elsewhere .mid-ellipsis {
-  min-width: 0;
-}
-
 .dest-mark {
-  flex: none;
   color: var(--accent);
 }
 
@@ -1379,10 +1371,6 @@ progress.update-progress {
   color: var(--accent-soft-text);
 }
 
-.output-chip .icon {
-  flex: none;
-}
-
 .output-chip-label {
   flex: none;
   font-weight: 500;
@@ -1410,7 +1398,6 @@ progress.update-progress {
 
 .folder-field input {
   flex: 1;
-  min-width: 0;
 }
 
 .input-number {
@@ -1425,7 +1412,6 @@ progress.update-progress {
 
 .confirm-destinations li {
   overflow-wrap: anywhere;
-  font-size: var(--fs-sm);
 }
 
 /* Rename History. */
@@ -1548,7 +1534,6 @@ progress.update-progress {
   text-align: left;
 }
 
-.row-menu-item:focus-visible,
 .row-menu-item:focus {
   outline: none;
   background: var(--accent);
@@ -1626,10 +1611,6 @@ progress.update-progress {
   padding-top: 22px;
 }
 
-.match-field-button .btn {
-  height: 28px;
-}
-
 .match-message {
   min-height: 18px;
   font-size: var(--fs-sm);
@@ -1667,23 +1648,6 @@ progress.update-progress {
 
 
 /* --------------------------------------------------------- watch folders -- */
-
-.watch-indicator {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-  min-width: 0;
-  height: 22px;
-  padding: 0 0 0 12px;
-  border-left: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: var(--fs-sm);
-}
-
-.watch-indicator .btn-small {
-  height: 22px;
-}
 
 .watch-summary {
   display: inline-flex;

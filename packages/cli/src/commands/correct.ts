@@ -2,11 +2,10 @@
  * Searching with different words in `rename` (interactive terminals only).
  *
  * - In the prompt that asks which match to use, "Search with different
- *   words..." asks for new words and lists what they find. A pick that was
- *   among the original options is answered right away; any other pick is
- *   applied after the lookup with core's PlanCorrector (marked
- *   "manual_selection"), and a TV show can be given to the other files with
- *   the same parsed show title.
+ *   words..." asks for new words and lists what they find. Original options
+ *   can be selected immediately. New matches and edits to episode numbers
+ *   go through core's PlanCorrector after the lookup. The user can also
+ *   apply a TV show to other files with the same parsed show title.
  * - After the lookup, each file without a match is offered the same search.
  *
  * Nothing here runs when stdin is not a terminal or with --auto-select.
@@ -49,7 +48,7 @@ function optionTitle(option: SelectableOption): string {
 }
 
 export class CliCorrections {
-  /** Picks made in the selection prompt that were not among its options, by file path. */
+  /** Picks that need more than an index into the original options, by file path. */
   private readonly chosen = new Map<string, Chosen>();
 
   constructor(
@@ -69,10 +68,16 @@ export class CliCorrections {
    * (the pick, if any, is applied after the lookup).
    */
   async searchFromSelection(options: readonly SelectableOption[], filePath: string): Promise<number | undefined> {
-    const picked = await this.searchLoop(await this.queryFor(filePath), path.basename(filePath), true);
+    const original = await this.queryFor(filePath);
+    const picked = await this.searchLoop(original, path.basename(filePath));
     if (!picked) return undefined;
+    const episodeChanged =
+      picked.query.mediaType === "tv_episode" &&
+      (original.mediaType !== "tv_episode" ||
+        original.season !== picked.query.season ||
+        original.episode !== picked.query.episode);
     const index = options.findIndex((o) => sameOption(o, picked.option));
-    if (index >= 0) return index;
+    if (index >= 0 && !episodeChanged) return index;
     this.chosen.set(path.normalize(filePath), picked);
     return undefined;
   }
@@ -81,14 +86,12 @@ export class CliCorrections {
    * Ask for words (prefilled with `query`), search, and let the user pick.
    * Returns undefined when the user skips.
    */
-  private async searchLoop(query: MatchQuery, filename: string, askFirst: boolean): Promise<Chosen | undefined> {
+  private async searchLoop(query: MatchQuery, filename: string): Promise<Chosen | undefined> {
     const { ui } = this.ctx;
     const ec = ui.ec;
     let current = query;
-    let ask = askFirst;
     for (;;) {
-      if (ask) current = await this.askWords(current);
-      ask = true;
+      current = await this.askWords(current);
       let options: SelectableOption[] = [];
       let problem: string | undefined;
       try {
@@ -200,8 +203,8 @@ export class CliCorrections {
    * offer a search for each file without a match. Returns the corrected
    * operations (the same ones when nothing changed).
    */
-  async afterPlan(operations: PlannedOperation[], destinationDir: string | undefined): Promise<PlannedOperation[]> {
-    const corrector = this.session.corrector(operations, { destinationDir });
+  async afterPlan(operations: PlannedOperation[]): Promise<PlannedOperation[]> {
+    const corrector = this.session.corrector(operations);
     const indexOf = (filePath: string) =>
       corrector.operations.findIndex((op) => path.normalize(op.source) === path.normalize(filePath));
 
@@ -228,7 +231,7 @@ export class CliCorrections {
       );
       if (answer === "skipAll") skipAll = true;
       if (answer !== "words") continue;
-      const picked = await this.searchLoop(corrector.query(i), name, true);
+      const picked = await this.searchLoop(corrector.query(i), name);
       if (picked) await this.apply(corrector, i, picked);
     }
     return corrector.operations;

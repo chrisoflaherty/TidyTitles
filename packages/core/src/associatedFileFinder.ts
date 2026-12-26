@@ -9,7 +9,7 @@
  * taken once per finder, so use one finder per plan.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import path from "node:path";
 import { getFileType, pathStem, pathSuffix, type AssociatedFile } from "./associatedFiles";
@@ -58,7 +58,7 @@ export class AssociatedFileFinder {
     // Files with the same base name (existence follows the filesystem's case rules).
     for (const ext of extensions) {
       const potential = path.join(parentDir, `${baseName}${ext}`);
-      if (potential !== media && existsSync(potential)) {
+      if (potential !== media && statSync(potential, { throwIfNoEntry: false })?.isFile()) {
         associated.push({ path: potential, fileType: getFileType(potential) });
       }
     }
@@ -80,7 +80,7 @@ export class AssociatedFileFinder {
     for (const i of matches) {
       const file = path.join(parentDir, names[i]!);
       if (file === media || associated.some((a) => a.path === file)) continue;
-      if (extensions.has(pathSuffix(file).toLowerCase())) {
+      if (extensions.has(pathSuffix(file).toLowerCase()) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
         associated.push({ path: file, fileType: getFileType(file) });
       }
     }

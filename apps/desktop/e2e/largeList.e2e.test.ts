@@ -1,27 +1,17 @@
 /**
  * The windowed file list with a large list, in the real window (see
- * app.e2e.test.ts for the harness): only rows near the viewport are in the
+ * harness.ts for the harness): only rows near the viewport are in the
  * DOM, the scrollbar reflects the whole list, keyboard focus survives
  * windowing, and rows whose height differs from the estimate do not make the
  * list jump while scrolling.
  */
 
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import electronPath from "electron";
-import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import type { ElectronApplication, Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { TidyTitlesApi } from "../src/shared/ipc";
-
-declare global {
-  interface Window {
-    readonly tidytitles: TidyTitlesApi;
-  }
-}
-
-const APP_DIR = path.resolve(import.meta.dirname, "..");
-const MAIN = path.join(APP_DIR, "out-e2e", "main", "index.js");
+import { cleanup, createConfig, launchApp } from "./harness";
 
 /** Half match the fake provider (each in its own folder, one in four with a subtitle), half find nothing. */
 const FILES = 2000;
@@ -68,7 +58,6 @@ function metrics() {
       scrollTop: el.scrollTop,
       scrollHeight: el.scrollHeight,
       clientHeight: el.clientHeight,
-      active: active?.dataset.testid === "file-row" ? active.textContent : null,
       activeRowIndex: active?.getAttribute("aria-rowindex") ?? null,
       /** The focused row is entirely inside the list, below the sticky header. */
       activeVisible: activeRect ? activeRect.top >= head.bottom - 0.5 && activeRect.bottom <= box.bottom + 0.5 : false,
@@ -78,14 +67,9 @@ function metrics() {
 
 beforeAll(async () => {
   tmp = await mkdtemp(path.join(os.tmpdir(), "tidytitles-e2e-large-"));
-  const configDir = path.join(tmp, "config");
+  const configDir = await createConfig(tmp);
   const mediaDir = path.join(tmp, "media");
-  await mkdir(configDir, { recursive: true });
   await mkdir(mediaDir, { recursive: true });
-  await writeFile(
-    path.join(configDir, "config.toml"),
-    '[api]\ntmdb_api_key = "e2e-not-a-real-key"\ntvdb_api_key = "e2e-not-a-real-key"\n',
-  );
   const writes: Promise<void>[] = [];
   for (let i = 0; i < MATCHED; i++) {
     const n = String(i).padStart(5, "0");
@@ -100,19 +84,7 @@ beforeAll(async () => {
   }
   await Promise.all(writes);
 
-  electronApp = await _electron.launch({
-    executablePath: electronPath as unknown as string,
-    args: [MAIN],
-    cwd: APP_DIR,
-    env: { ...process.env, TIDYTITLES_E2E: "1", TIDYTITLES_CONFIG_DIR: configDir, ELECTRON_RUN_AS_NODE: "" },
-  });
-  page = await electronApp.firstWindow();
-  await electronApp.evaluate(({ BrowserWindow }) => {
-    const win = BrowserWindow.getAllWindows()[0]!;
-    win.setContentSize(1180, 720);
-    win.center();
-  });
-  await page.waitForSelector(".app:not(.app-loading)");
+  ({ electronApp, page } = await launchApp(configDir, { nativeTheme: false }));
   await page.evaluate(async (dir) => {
     await window.tidytitles.setOptions({ recursive: true });
     await window.tidytitles.addPaths([dir]);
@@ -121,10 +93,7 @@ beforeAll(async () => {
   await settle();
 }, 90_000);
 
-afterAll(async () => {
-  await electronApp?.close();
-  if (tmp) await rm(tmp, { recursive: true, force: true });
-});
+afterAll(() => cleanup(electronApp, tmp));
 
 describe("a large file list", () => {
   it("keeps only the rows near the viewport in the DOM, with a full-length scrollbar", async () => {

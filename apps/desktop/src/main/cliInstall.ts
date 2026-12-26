@@ -6,7 +6,7 @@
 
 import { execFile } from "node:child_process";
 import { constants, existsSync } from "node:fs";
-import { access, chmod, copyFile, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { access, chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -120,9 +120,9 @@ export type ExistingLauncher = "none" | "ours" | "other";
 
 export async function inspectExisting(target: string): Promise<ExistingLauncher> {
   try {
-    await lstat(target);
-  } catch {
-    return "none";
+    if (!(await lstat(target)).isFile()) return "other";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "none" : "other";
   }
   try {
     const text = await readFile(target, "utf8");
@@ -132,16 +132,29 @@ export async function inspectExisting(target: string): Promise<ExistingLauncher>
   }
 }
 
+/** Publish by rename so an existing link never redirects a write or chmod. */
+async function replaceFile(target: string, write: (staged: string) => Promise<void>): Promise<void> {
+  const parent = path.dirname(target);
+  await mkdir(parent, { recursive: true });
+  const staging = await mkdtemp(path.join(parent, ".tidytitles-"));
+  try {
+    const staged = path.join(staging, path.basename(target));
+    await write(staged);
+    await rename(staged, target);
+  } finally {
+    await rm(staging, { recursive: true, force: true });
+  }
+}
+
 /** Write the launcher (and copy the bundle when needed). Returns the launcher path. */
 export async function installLauncher(locations: CliLocations, binDir: string): Promise<string> {
-  if (locations.copyBundleFrom) {
-    await mkdir(path.dirname(locations.bundle), { recursive: true });
-    await copyFile(locations.copyBundleFrom, locations.bundle);
-  }
-  await mkdir(binDir, { recursive: true });
+  const source = locations.copyBundleFrom;
+  if (source) await replaceFile(locations.bundle, (staged) => copyFile(source, staged));
   const target = path.join(binDir, LAUNCHER_NAME);
-  await writeFile(target, launcherScript(locations), { encoding: "utf8", mode: 0o755 });
-  await chmod(target, 0o755);
+  await replaceFile(target, async (staged) => {
+    await writeFile(staged, launcherScript(locations));
+    await chmod(staged, 0o755);
+  });
   return target;
 }
 

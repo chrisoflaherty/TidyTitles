@@ -24,9 +24,4 @@ export class RunMemo {
     });
     return promise;
   }
-
-  /** Number of results held (for tests). */
-  get size(): number {
-    return this.results.size;
-  }
 }

@@ -4,6 +4,8 @@ import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { touch as createFile } from "./fakes";
+import { fingerprintOf } from "../src/transfer";
 import { RenameError } from "../src/errors";
 import {
   createParsedInfo,
@@ -14,7 +16,7 @@ import { FileRenamer, isCaseOnlyRename } from "../src/renamer";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, rename: vi.fn(actual.rename) };
+  return { ...actual, link: vi.fn(actual.link) };
 });
 
 let tmpdir: string;
@@ -24,18 +26,13 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  vi.mocked(fsp.rename).mockClear();
+  vi.mocked(fsp.link).mockClear();
   await rm(tmpdir, { recursive: true, force: true });
 });
 
 const p = (...parts: string[]) => path.join(tmpdir, ...parts);
 
-async function touch(name: string, content = name): Promise<string> {
-  const file = p(name);
-  await fsp.mkdir(path.dirname(file), { recursive: true });
-  await writeFile(file, content);
-  return file;
-}
+const touch = (name: string, content?: string) => createFile(tmpdir, name, content);
 
 function op(
   source: string,
@@ -62,6 +59,24 @@ describe("FileRenamer.rename", () => {
     await new FileRenamer().rename(src, p("b.mkv"));
     expect(existsSync(src)).toBe(false);
     expect(await readFile(p("b.mkv"), "utf8")).toBe("data");
+  });
+
+  it.each(["b.mkv", path.join("other", "b.mkv")])("moves and undoes a relative symlink at %s without linking its target", async (name) => {
+    const target = await touch("real.mkv", "movie");
+    const source = p("a.mkv");
+    await fsp.symlink("real.mkv", source, "file");
+    const item = op(source, p(name));
+    const renamer = new FileRenamer();
+    await renamer.execute([item]);
+    expect(item.status).toBe("completed");
+    expect(existsSync(source)).toBe(false);
+    expect((await fsp.lstat(item.destination)).isSymbolicLink()).toBe(true);
+    expect(await readFile(item.destination, "utf8")).toBe("movie");
+    expect((await stat(target)).nlink).toBe(1);
+    await renamer.undo([item]);
+    expect(item.status).toBe("pending");
+    expect(await fsp.readlink(source)).toBe("real.mkv");
+    expect(existsSync(item.destination)).toBe(false);
   });
 
   it("creates destination directories for templates with path separators", async () => {
@@ -116,7 +131,7 @@ describe("FileRenamer.rename", () => {
     const src = await touch("a.mkv", "payload");
     const mtime = new Date("2020-01-02T03:04:05Z");
     await utimes(src, mtime, mtime);
-    vi.mocked(fsp.rename).mockRejectedValueOnce(exdev());
+    vi.mocked(fsp.link).mockRejectedValueOnce(exdev());
 
     await new FileRenamer().rename(src, p("b.mkv"));
 
@@ -127,7 +142,7 @@ describe("FileRenamer.rename", () => {
 
   it("reports other rename errors without copying", async () => {
     const src = await touch("a.mkv");
-    vi.mocked(fsp.rename).mockRejectedValueOnce(
+    vi.mocked(fsp.link).mockRejectedValueOnce(
       Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }),
     );
     await expect(new FileRenamer().rename(src, p("b.mkv"))).rejects.toThrow(
@@ -135,6 +150,19 @@ describe("FileRenamer.rename", () => {
     );
     expect(existsSync(src)).toBe(true);
     expect(existsSync(p("b.mkv"))).toBe(false);
+  });
+
+  it("does not clobber a file created after the initial check", async () => {
+    const source = await touch("a.mkv", "original");
+    const target = p("b.mkv");
+    const actual = await vi.importActual<typeof fsp>("node:fs/promises");
+    vi.mocked(fsp.link).mockImplementationOnce(async (from, to) => {
+      await writeFile(target, "late arrival");
+      return actual.link(from, to);
+    });
+    await expect(new FileRenamer().rename(source, target)).rejects.toThrow("already exists");
+    expect(await readFile(target, "utf8")).toBe("late arrival");
+    expect(await readFile(source, "utf8")).toBe("original");
   });
 
   it("changes only the letter case of a name", async () => {
@@ -219,6 +247,16 @@ describe("FileRenamer.execute", () => {
     await new FileRenamer().execute(ops);
     expect(ops[0]!.status).toBe("skipped");
     expect(existsSync(src)).toBe(true);
+  });
+
+  it.each(["copy", "hardlink", "move"] as const)("rechecks settled watch identity for %s", async (transferMode) => {
+    const source = await touch("a.mkv");
+    const planned = op(source, p("b.mkv"), { expectedSource: fingerprintOf(source) });
+    await writeFile(source, "new arrival");
+    await new FileRenamer({ transferMode }).execute([planned]);
+    expect(planned.status).toBe("failed");
+    expect(await readFile(source, "utf8")).toBe("new arrival");
+    expect(existsSync(planned.destination)).toBe(false);
   });
 
   it("renames associated files", async () => {
@@ -327,6 +365,25 @@ describe("FileRenamer.undo", () => {
     expect(ops[0]!.errorMessage).toBe(
       `Undo failed: Source file does not exist: ${p("renamed.mkv")}`,
     );
+  });
+
+  it.each(["source", "destination"] as const)("protects a replacement at the %s during move undo", async (which) => {
+    const renamer = new FileRenamer({ overwrite: true });
+    const item = op(await touch("a.mkv", "original"), p("b.mkv"));
+    await renamer.execute([item]);
+    await fsp.rename(await touch("other", "replacement"), item[which]);
+    await renamer.undo([item]);
+    expect(item.errorMessage).toMatch(/Undo failed/);
+    expect(await readFile(item[which], "utf8")).toBe("replacement");
+    expect(existsSync(item.destination)).toBe(true);
+  });
+
+  it.each(["copy", "hardlink"] as const)("dry-run undo leaves a real %s untouched", async (transferMode) => {
+    const item = op(await touch("a.mkv"), p("b.mkv"));
+    await new FileRenamer({ transferMode }).execute([item]);
+    await new FileRenamer({ dryRun: true }).undo([item]);
+    expect(item.status).toBe("completed");
+    expect(await readFile(item.destination, "utf8")).toBe("a.mkv");
   });
 
   it("undoes a case-only rename", async () => {

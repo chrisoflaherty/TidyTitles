@@ -1,9 +1,10 @@
 import type { ReactNode } from "react";
 import type { UndoKeptReason } from "@tidytitles/core";
 import type { RenameOutcome, UndoOutcome } from "../../../shared/ipc";
-import { formatCount, plural } from "../format";
+import { plural } from "../format";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
+import { SummaryRow } from "./SummaryRow";
 import { MetadataResultList, MetadataUndoList } from "./MetadataReport";
 
 export function ConfirmDialog({
@@ -57,15 +58,6 @@ function OkFooter() {
   );
 }
 
-function SummaryRow({ label, value, tone }: { label: string; value: number; tone?: string }) {
-  return (
-    <div className={`summary-row${tone ? ` tone-text-${tone}` : ""}`}>
-      <dt>{label}</dt>
-      <dd>{formatCount(value)}</dd>
-    </div>
-  );
-}
-
 export function RenameResultDialog({
   outcome,
   onClose,
@@ -73,18 +65,19 @@ export function RenameResultDialog({
   outcome: Extract<RenameOutcome, { kind: "done" }>;
   onClose: () => void;
 }) {
-  const { summary } = outcome;
-  const allGood = summary.failed === 0;
-  const verb = { move: "Renamed", copy: "Copied", hardlink: "Linked" }[outcome.transferMode ?? "move"];
-  const assocVerb = { move: "moved", copy: "copied", hardlink: "linked" }[outcome.transferMode ?? "move"];
+  const { summary, associatedFailures = [], historyError } = outcome;
+  const failures = [...outcome.failures, ...associatedFailures];
+  const allGood = failures.length === 0 && historyError === undefined;
+  const verb = { move: "Renamed", copy: "Copied", hardlink: "Linked" }[outcome.transferMode];
+  const assocVerb = { move: "moved", copy: "copied", hardlink: "linked" }[outcome.transferMode];
   return (
     <Dialog title="Rename Complete" className="dialog-small" onCancel={onClose} onSubmit={onClose} footer={<OkFooter />} testId="rename-result">
       <p className="result-lead">
         <Icon name={allGood ? "check" : "alert"} className={allGood ? "tone-text-success" : "tone-text-warning"} />
         <span>
-          {allGood
-            ? `${verb} ${plural(summary.completed, "file")}.`
-            : `${verb} ${plural(summary.completed, "file")}; ${plural(summary.failed, "file")} could not be renamed.`}
+          {verb} {plural(summary.completed, "file")}.
+          {summary.failed > 0 && ` ${plural(summary.failed, "file")} could not be ${verb.toLowerCase()}.`}
+          {associatedFailures.length > 0 && ` Some associated files could not be ${assocVerb}.`}
         </span>
       </p>
       <dl className="summary">
@@ -94,10 +87,15 @@ export function RenameResultDialog({
         {summary.skipped > 0 && <SummaryRow label="Skipped" value={summary.skipped} />}
         {outcome.coverArtAttempted && <SummaryRow label="Cover art downloaded" value={outcome.coverArtDownloaded} />}
       </dl>
-      {outcome.failures.length > 0 && (
+      {historyError !== undefined && (
+        <p className="notice tone-danger" role="alert">
+          The files changed, but the rename history could not be saved. Undo is unavailable for these changes. {historyError}
+        </p>
+      )}
+      {failures.length > 0 && (
         <ul className="failure-list">
-          {outcome.failures.map((f) => (
-            <li key={f.name}>
+          {failures.map((f, index) => (
+            <li key={index}>
               <strong>{f.name}</strong>: {f.message}
             </li>
           ))}
@@ -158,7 +156,7 @@ export function UndoResultDialog({
 
 const KEPT_TEXT: Record<UndoKeptReason, string> = {
   changed: "left in place, because it was replaced or changed after the rename.",
-  original_missing: "left in place, because the original is gone and this may be the only copy.",
+  original_missing: "left in place, because the original is gone, has changed, or could not be verified. This may be the only copy.",
   renamed_later: "left in place, because a later rename touched it. Undo that one first.",
 };
 

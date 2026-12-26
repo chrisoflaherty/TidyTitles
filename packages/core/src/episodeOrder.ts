@@ -8,9 +8,9 @@
  * - "dvd": the order of the DVD releases (TVDB "dvd", a TMDB episode group
  *   of type DVD)
  * - "absolute": one running number across the whole show, as anime is often
- *   numbered (TVDB "absolute"; on TMDB an episode group of type Absolute,
- *   otherwise the aired episodes counted in order). New names put every
- *   episode in season 1 with its absolute number; specials stay in season 0.
+ *   numbered (TVDB "absolute", or TMDB aired episodes counted in order
+ *   without specials). New names use season 1 with the absolute number.
+ *   Specials stay in season 0.
  *
  * Files without a season ("[Group] Show - 123") always carry an absolute
  * number, whatever the order; it is mapped to the chosen order. Date-based
@@ -37,15 +37,16 @@ export const EPISODE_ORDER_LABELS: Readonly<Record<EpisodeOrder, string>> = {
 
 /**
  * How well a TV provider delivers an order:
- * - "full": for every show
- * - "partial": only for shows that have the data (see `note`); other shows
- *   are left unmatched with lookup error kind "order_unavailable"
+ * - "full": the provider supports this order directly or by counting episodes.
+ *   A particular show can still lack a TVDB DVD or absolute listing.
+ * - "partial": the order requires an optional episode group (see `note`).
+ * Missing orders leave files unmatched with lookup error kind "order_unavailable".
  */
 export type EpisodeOrderSupport = "full" | "partial";
 
 export interface EpisodeOrderCapability {
   support: EpisodeOrderSupport;
-  /** One sentence for front ends to show next to the choice; undefined when "full". */
+  /** Optional explanation for front ends to show next to the choice. */
   note?: string;
 }
 

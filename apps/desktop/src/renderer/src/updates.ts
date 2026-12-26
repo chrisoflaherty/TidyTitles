@@ -62,7 +62,7 @@ export function percentText(percent: number | null): string {
  * What the update dialog shows. Until the check it started reports back, it
  * shows "checking" rather than the result of an earlier check.
  */
-export function dialogStatus(state: UpdateState, sinceCheckId: number): UpdateStatus | { kind: "off" } {
+export function dialogStatus(state: UpdateState, sinceCheckId: number): Exclude<UpdateStatus, { kind: "idle" }> | { kind: "off" } {
   if (state.capability.kind === "off") return { kind: "off" };
   const s = state.status;
   if (s.kind === "checking" || s.kind === "downloading" || s.kind === "ready") return s;

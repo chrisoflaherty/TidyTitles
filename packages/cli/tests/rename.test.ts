@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, readdir, rm } from "node:fs/promises";
+import { mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { AuthenticationError, ProviderError } from "@tidytitles/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { CancelledError } from "../src/errors";
 import { runCli } from "../src/program";
 import {
@@ -13,10 +13,11 @@ import {
   MATRIX_FILE,
   OutputBuffer,
   breakingBad,
-  createSandbox,
+  createTestSandbox,
   matrix,
   matrixReloaded,
   pilot,
+  requireHardLinks,
   runIn,
   strip,
   touch,
@@ -28,12 +29,8 @@ import {
 let sb: Sandbox;
 
 beforeEach(async () => {
-  sb = await createSandbox();
+  sb = await createTestSandbox();
   await writeKeys(sb.configDir, { tmdb: "tmdb-secret-key", tvdb: "tvdb-secret-key" });
-});
-
-afterEach(async () => {
-  await sb.cleanup();
 });
 
 function movies(results: Record<string, unknown> = { "The Matrix": [matrix] }) {
@@ -91,6 +88,32 @@ describe("rename", () => {
     expect(h).toHaveLength(1);
     expect(h[0]!.operations[0]!.source).toBe(path.join(sb.media, MATRIX_FILE));
     expect(h[0]!.operations[0]!.associated_files).toHaveLength(1);
+  });
+
+  it("warns when a subtitle disappears after preview and keeps the main file undoable", async () => {
+    await touch(sb.media, MATRIX_FILE);
+    const subtitle = await touch(sb.media, MATRIX_FILE.replace(/\.mkv$/, ".en.srt"));
+    const prompter = new FakePrompter([async () => {
+      await rm(subtitle);
+      return true;
+    }]);
+    const r = await rename([sb.media], { prompter });
+    expect(r.stdout).toContain("Completed: 1");
+    expect(r.stdout).toContain(`Warning: ${MATRIX_FILE}: Associated files:`);
+    const undo = await runIn(["undo", "-y", "--config-dir", sb.configDir]);
+    expect(undo.code).toBe(0);
+    expect(await readdir(sb.media)).toEqual([MATRIX_FILE]);
+  });
+
+  it.each([false, true])("reports completed files even if undo history cannot be saved (json: %s)", async (json) => {
+    await touch(sb.media, MATRIX_FILE);
+    await mkdir(path.join(sb.configDir, "history.json"));
+    const r = await rename([sb.media, "-y", ...(json ? ["--json"] : [])]);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain("Files were renamed, but the undo history could not be saved.");
+    if (json) expect(JSON.parse(r.stdout)).toMatchObject({ historySaved: 0, summary: { completed: 1 } });
+    else expect(r.stdout).toContain("Completed: 1");
+    expect(await readdir(sb.media)).toEqual(["The Matrix (1999).mkv"]);
   });
 
   it("does nothing when the user declines", async () => {
@@ -172,13 +195,28 @@ describe("rename", () => {
       expect(await readFile(file, "utf8")).toBe("DATA");
     });
 
-    it("--transfer hardlink, and transfer_mode from config.toml", async () => {
+    it.each([false, true])("undo keeps a copy after the original changes (json: %s)", async (json) => {
       await touch(sb.media, MATRIX_FILE, "DATA");
+      const r = await rename([sb.media, "-y", "--transfer", "copy"]);
+      expect(r.code).toBe(0);
+      await touch(sb.media, MATRIX_FILE, "NEW CONTENT");
+      const u = await runIn(["undo", "-y", "--config-dir", sb.configDir, ...(json ? ["--json"] : [])]);
+      expect(u.code).toBe(0);
+      if (json) expect(JSON.parse(u.stdout).items[0].kept[0].reason).toBe("original_missing");
+      else expect(u.stdout).toContain("the original is missing, changed, or could not be verified");
+      expect(await readFile(path.join(sb.media, "The Matrix (1999).mkv"), "utf8")).toBe("DATA");
+    });
+
+    it("uses a hard link when transfer_mode is set in config.toml", async ({ skip }) => {
+      const file = await touch(sb.media, MATRIX_FILE, "DATA");
+      await requireHardLinks(file, skip);
       await writeKeys(sb.configDir, { tmdb: "k", tvdb: "k" }, `[output]\ntransfer_mode = "hardlink"\n`);
       const r = await rename([sb.media, "-y", "--json"]);
+      expect(r.code).toBe(0);
       const out = JSON.parse(r.stdout);
       expect(out.transfer).toBe("hardlink");
       expect(out.operations[0].status).toBe("completed");
+      expect((await stat(file)).nlink).toBe(2);
       expect((await readdir(sb.media)).sort()).toEqual([MATRIX_FILE, "The Matrix (1999).mkv"].sort());
     });
 

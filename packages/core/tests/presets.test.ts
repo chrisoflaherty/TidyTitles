@@ -1,5 +1,6 @@
 /** Tests for the naming presets: each preset's names for a sample movie, episode, and track. */
 
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 import { createDefaultSettings } from "../src/config";
@@ -11,6 +12,7 @@ import {
   createTrack,
   createTVShow,
 } from "../src/models";
+import { GuessItParser } from "../src/parser";
 import { CUSTOM_PRESET_NAME, NAMING_PRESETS, findPreset, matchPreset, type NamingPreset } from "../src/presets";
 import { TemplateEngine } from "../src/template";
 
@@ -47,6 +49,20 @@ describe("naming presets", () => {
         expect(engine.validateTemplate(t), `${p.id}: ${t}`).toEqual({ isValid: true, errors: [] });
       }
     }
+  });
+
+  describe.each(NAMING_PRESETS)("$name multi-episode filenames", (preset) => {
+    it.each([
+      { numbers: [1, 3], title: "Part" },
+      { numbers: [1, 3], title: "" },
+      { numbers: [1, 2, 3], title: "Part" },
+    ])("round trips $numbers with title '$title'", ({ numbers, title }) => {
+      const parts = numbers.map((episode) => ({ episode, title }));
+      const filename = path.basename(engineFor(preset).renderEpisode({ ...episode, title, parts }, ".mkv"));
+      const letter = preset.id === "plex" ? "e" : "E";
+      expect(filename).toContain(`${letter}01${numbers.length === 3 ? "-" : ""}${letter}03`);
+      expect(new GuessItParser().parse(filename)).toMatchObject({ season: 1, episode: 1, episodes: numbers });
+    });
   });
 
   it("the TidyTitles preset is today's defaults", () => {

@@ -14,9 +14,9 @@
  * writing at all.
  */
 
-import { constants } from "node:fs";
-import { copyFile, lstat, open, rename, unlink, utimes, type FileHandle } from "node:fs/promises";
-import { temporaryNameFor, unchangedSince, type FileFingerprint } from "../transfer";
+import { constants, type BigIntStats } from "node:fs";
+import { copyFile, lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { fingerprintOf, temporaryNameFor, unchangedSince, type FileFingerprint } from "../transfer";
 import { parsePage, sealPage } from "./ogg";
 import { TagLayoutError, type ByteSource, type RewritePlan } from "./types";
 
@@ -60,9 +60,14 @@ export function fileSource(handle: FileHandle, size: number): ByteSource {
   };
 }
 
+export function fingerprintFromStat(s: BigIntStats): FileFingerprint {
+  return { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
+}
+
 export async function fingerprintFile(p: string): Promise<FileFingerprint> {
   const s = await lstat(p, { bigint: true });
-  return { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
+  if (!s.isFile()) throw new RewriteError("changed_during_write", "Expected a regular music file");
+  return fingerprintFromStat(s);
 }
 
 function errorText(error: unknown): string {
@@ -84,19 +89,25 @@ export async function rewriteFile(
   hooks: RewriteHooks = {},
   /** Called once the original is no longer read (close it, so Windows lets it be replaced). */
   releaseSource?: () => Promise<void>,
-): Promise<void> {
+  restoreMtimeNs?: string,
+): Promise<FileFingerprint> {
   const temp = temporaryNameFor(file);
-  let created = false;
+  let owned: FileFingerprint | undefined;
   try {
     try {
       await copyFile(file, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-      created = true;
+      owned = await fingerprintFile(temp);
     } catch (error) {
       throw new RewriteError("write_failed", `Could not create a temporary file: ${errorText(error)}`, { cause: error });
     }
     const out = await open(temp, "r+");
     let written = 0;
     try {
+      const opened = await out.stat({ bigint: true });
+      if (opened.nlink > 1n || !unchangedSince(fingerprintFromStat(opened), owned)) {
+        owned = undefined;
+        throw new RewriteError("changed_during_write", "The temporary file changed before writing");
+      }
       const write = async (data: Buffer, position: number) => {
         let done = 0;
         while (done < data.length) {
@@ -126,12 +137,21 @@ export async function rewriteFile(
       }
       if (position !== plan.size) throw new RewriteError("write_failed", "The rewritten file has an unexpected size");
       await out.truncate(plan.size);
+      if (restoreMtimeNs) {
+        // Restore the time on our own file, before publishing it under the final name.
+        const seconds = Number(BigInt(restoreMtimeNs) / 1000n) / 1e6;
+        await out.utimes(seconds, seconds).catch(() => undefined);
+      }
       await out.sync();
     } catch (error) {
       if (error instanceof RewriteError || error instanceof TagLayoutError) throw error;
       throw new RewriteError("write_failed", `Could not write the file: ${errorText(error)}`, { cause: error });
     } finally {
-      await out.close().catch(() => undefined);
+      try {
+        if (owned) owned = fingerprintFromStat(await out.stat({ bigint: true }));
+      } finally {
+        await out.close().catch(() => undefined);
+      }
     }
     await releaseSource?.();
 
@@ -142,19 +162,26 @@ export async function rewriteFile(
     }
     await hooks.beforeReplace?.(temp);
 
-    // Last check: nobody changed the original while it was being rewritten.
-    const now = await fingerprintFile(file).catch(() => undefined);
-    if (!now || !unchangedSince(now, before)) {
+    const now = await lstat(file, { bigint: true }).catch(() => undefined);
+    const ready = fingerprintOf(temp);
+    if (!ready || !unchangedSince(ready, owned)) {
+      throw new RewriteError("changed_during_write", "The temporary file changed during writing");
+    }
+    if (!now?.isFile() || now.nlink > 1n || !unchangedSince(fingerprintFromStat(now), before)) {
       throw new RewriteError("changed_during_write", "The file changed while its tags were being written");
     }
     try {
       await rename(temp, file);
-      created = false;
+      owned = undefined;
+      return ready;
     } catch (error) {
       throw new RewriteError("write_failed", `Could not replace the file: ${errorText(error)}`, { cause: error });
     }
   } finally {
-    if (created) await unlink(temp).catch(() => undefined);
+    if (owned) {
+      const current = fingerprintOf(temp);
+      if (current && unchangedSince(current, owned)) await unlink(temp).catch(() => undefined);
+    }
   }
 }
 
@@ -170,14 +197,13 @@ async function copyOggPages(
   write: (data: Buffer, position: number) => Promise<void>,
 ): Promise<number> {
   let buf = Buffer.alloc(0);
-  let bufStart = segment.start;
   let next = segment.start;
   let ended = false;
   for (;;) {
     let offset = 0;
     const out: Buffer[] = [];
     for (;;) {
-      const page = parsePage(buf, offset, bufStart + offset);
+      const page = parsePage(buf, offset);
       if (!page) break;
       const bytes = Buffer.from(buf.subarray(offset, offset + page.length));
       if (!ended && page.serial === segment.serial) {
@@ -194,7 +220,6 @@ async function copyOggPages(
       position += data.length;
     }
     buf = buf.subarray(offset);
-    bufStart += offset;
     if (next >= segment.end) break;
     const chunk = await source.read(next, Math.min(CHUNK, segment.end - next));
     if (chunk.length === 0) break;
@@ -203,10 +228,4 @@ async function copyOggPages(
   }
   if (buf.length > 0) throw new TagLayoutError("Unexpected data at the end of the Ogg stream");
   return position;
-}
-
-/** Set a file's modification (and access) time from nanoseconds. Best effort. */
-export async function setMtimeNs(file: string, mtimeNs: string): Promise<void> {
-  const seconds = Number(BigInt(mtimeNs) / 1000n) / 1e6;
-  await utimes(file, seconds, seconds).catch(() => undefined);
 }

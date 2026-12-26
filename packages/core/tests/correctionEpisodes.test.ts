@@ -4,18 +4,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ConfigService, createDefaultSettings } from "../src/config";
+import { createDefaultSettings } from "../src/config";
 import { createEpisode, type Episode, type TVShow } from "../src/models";
 import type { TVProvider } from "../src/providers/base";
-import { createSession } from "../src/session";
-import { FakeMovieProvider, FakeMusicParser, breakingBad, breakingBadRemake, touch } from "./fakes";
+import { RenameSession } from "../src/session";
+import { breakingBad, breakingBadRemake, touch } from "./fakes";
 
 let dir: string;
-let config: ConfigService;
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(os.tmpdir(), "tidytitles-correction-episodes-"));
-  config = new ConfigService({ configDir: path.join(dir, "config"), cacheDir: path.join(dir, "cache"), env: {} });
 });
 
 afterEach(async () => {
@@ -41,20 +39,15 @@ class TwoShows implements TVProvider {
     return airDate === "2024-03-15" ? this.episode(showId, 5, 40, { airDate }) : undefined;
   }
   async getEpisodeByAbsoluteNumber(showId: number, absoluteNumber: number): Promise<Episode | undefined> {
-    return absoluteNumber === 12 ? this.episode(showId, 2, 4, { absoluteNumber }) : undefined;
+    return [12, 13].includes(absoluteNumber) ? this.episode(showId, 2, absoluteNumber - 8, { absoluteNumber }) : undefined;
   }
 }
 
 async function correctorFor(names: string[]) {
-  const settings = createDefaultSettings();
-  settings.api.tmdbApiKey = "key";
-  settings.api.tvdbApiKey = "key";
-  await config.save(settings);
-  const session = await createSession(config, {
-    cache: false,
+  const session = new RenameSession(createDefaultSettings(), {
+    requireApiKeys: false,
     mediaType: "tv",
-    musicParser: new FakeMusicParser(),
-    providers: { movieProvider: new FakeMovieProvider(), tvProvider: new TwoShows() },
+    providers: { tvProvider: new TwoShows() },
   });
   const media = path.join(dir, "media");
   const paths = await Promise.all(names.map((name) => touch(media, name)));
@@ -100,6 +93,25 @@ describe("changing the show of files that are not a single numbered episode", ()
     expect(corrector.operations[0]!.mediaFile.matchedMetadata).toMatchObject({ season: 2, episode: 4, absoluteNumber: 12 });
 
     expect(await corrector.chooseMatch(1, corrector.query(1), breakingBadRemake)).toEqual({ kind: "needs_episode" });
+  });
+
+  it("keeps absolute ranges and air dates when changing the show twice", async () => {
+    const corrector = await correctorFor([
+      "Breaking.Bad.S01E03.mkv",
+      "[Group] Breaking Bad - 12-13 [1080p].mkv",
+      "Breaking.Bad.2024.03.15.mkv",
+    ]);
+    for (const show of [breakingBadRemake, breakingBad]) {
+      const result = await corrector.chooseMatch(0, corrector.query(0), show, { applyToSimilar: true });
+      expect(result).toMatchObject({ kind: "applied", changed: [0, 1, 2], unmatched: [] });
+      expect(corrector.operations[1]!.mediaFile.matchedMetadata).toMatchObject({
+        show: { id: show.id },
+        parts: [{ absoluteNumber: 12 }, { absoluteNumber: 13 }],
+      });
+      expect(corrector.operations[2]!.mediaFile.matchedMetadata).toMatchObject({
+        show: { id: show.id }, airDate: "2024-03-15",
+      });
+    }
   });
 
   it("applies a show to the other files of the same show, whatever they name", async () => {

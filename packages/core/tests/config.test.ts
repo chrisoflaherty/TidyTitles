@@ -1,11 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ConfigService,
+  HISTORY_LOCK_TIMEOUT_MS,
   createDefaultSettings,
   parseSettings,
   pythonIsoTimestamp,
@@ -16,7 +18,13 @@ import {
   type HistoryOperation,
 } from "../src/config";
 import { ConfigError } from "../src/errors";
+import { withHistoryLock } from "../src/historyLock";
 import { createParsedInfo, createRenameOperation } from "../src/models";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, readFile: vi.fn(actual.readFile), unlink: vi.fn(actual.unlink) };
+});
 
 let tmpdir: string;
 let configDir: string;
@@ -29,6 +37,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.mocked(readFile).mockReset();
+  vi.mocked(unlink).mockReset();
   await rm(tmpdir, { recursive: true, force: true });
 });
 
@@ -38,7 +49,6 @@ function service(env: Record<string, string> = {}): ConfigService {
 }
 
 async function writeConfig(text: string): Promise<void> {
-  const { mkdir } = await import("node:fs/promises");
   await mkdir(configDir, { recursive: true });
   await writeFile(path.join(configDir, "config.toml"), text);
 }
@@ -508,7 +518,6 @@ describe("history", () => {
     "operations": []
   }
 ]`;
-    const { mkdir } = await import("node:fs/promises");
     await mkdir(configDir, { recursive: true });
     const s = service();
     await writeFile(s.historyFile, pythonHistory);
@@ -564,12 +573,147 @@ describe("history", () => {
     expect(await s.loadHistory()).toEqual([]);
   });
 
-  it("treats a corrupt history file as empty", async () => {
-    const { mkdir } = await import("node:fs/promises");
-    await mkdir(configDir, { recursive: true });
+  it.each(["{not json", '{"unexpected": true}'])("displays invalid history as empty but preserves %s", async (text) => {
+    await mkdir(configDir);
     const s = service();
-    await writeFile(s.historyFile, "{not json");
+    await writeFile(s.historyFile, text);
     expect(await s.loadHistory()).toEqual([]);
+    await expect(s.saveHistory([opA])).rejects.toThrow(ConfigError);
+    expect(await readFile(s.historyFile, "utf8")).toBe(text);
+  });
+
+  it("rejects every history update after a read error without losing the previous entry", async () => {
+    const s = service();
+    await s.saveHistory([opA]);
+    const [entry] = await s.loadHistory();
+    const before = await readFile(s.historyFile, "utf8");
+    const error = Object.assign(new Error("I/O failure"), { code: "EIO" });
+    vi.mocked(readFile).mockRejectedValueOnce(error);
+    expect(await s.loadHistory()).toEqual([]);
+    for (const update of [
+      () => s.saveHistory([opA]),
+      () => s.replaceHistoryEntry(entry!, []),
+      () => s.clearLastHistory(),
+    ]) {
+      vi.mocked(readFile).mockRejectedValueOnce(error);
+      await expect(update()).rejects.toMatchObject({ name: "ConfigError", cause: error });
+      expect(await readFile(s.historyFile, "utf8")).toBe(before);
+    }
+    await s.saveHistory([opA]);
+    expect(await s.loadHistory()).toHaveLength(2);
+  });
+
+  it("respects an active legacy lock even if the OS can rename over it", async () => {
+    const s = service();
+    await mkdir(configDir);
+    const lock = s.historyFile + ".lock";
+    await writeFile(lock, "");
+    vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(HISTORY_LOCK_TIMEOUT_MS);
+    await expect(s.saveHistory([opA])).rejects.toThrow(/history is in use/);
+    expect(await readFile(lock, "utf8")).toBe("");
+    expect(await readdir(configDir)).toEqual(["history.json.lock"]);
+  });
+
+  it("times out if removing a stale lock keeps failing", async () => {
+    const s = service();
+    const lock = `${s.historyFile}.lock`;
+    await mkdir(configDir);
+    await writeFile(lock, "");
+    await utimes(lock, 1, 1);
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const denied = Object.assign(new Error("Access denied"), { code: "EPERM" });
+    vi.mocked(unlink).mockRejectedValueOnce(denied).mockImplementationOnce(async () => {
+      clock.mockReturnValue(HISTORY_LOCK_TIMEOUT_MS);
+      throw denied;
+    });
+    await expect(s.saveHistory([opA])).rejects.toThrow(/history is in use/);
+    expect(await readdir(configDir)).toEqual(["history.json.lock"]);
+  });
+
+  it("serializes competing writers recovering from a legacy stale lock", async () => {
+    const s = service();
+    const lock = `${s.historyFile}.lock`;
+    await mkdir(configDir);
+    await writeFile(lock, "");
+    await utimes(lock, 1, 1);
+    const sources = ["/one", "/two", "/three", "/four"];
+    await Promise.all(sources.map((source) => service().saveHistory([{ ...opA, source }])));
+    expect((await s.loadHistory()).map((e) => e.operations[0]!.source).sort()).toEqual(sources.sort());
+    expect(await readdir(configDir)).toEqual(["history.json"]);
+  });
+
+  it("reclaims an old lock only once its owner is gone", async () => {
+    const s = service();
+    const lock = `${s.historyFile}.lock`;
+    const marker = path.join(lock, `${process.pid}.${randomUUID()}`);
+    await mkdir(lock, { recursive: true });
+    await writeFile(marker, "");
+    await utimes(marker, 1, 1);
+    await utimes(lock, 1, 1);
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const probe = vi.spyOn(process, "kill").mockImplementationOnce(() => {
+      clock.mockReturnValue(HISTORY_LOCK_TIMEOUT_MS);
+      return true;
+    });
+    await expect(s.saveHistory([opA])).rejects.toThrow(/history is in use/);
+    expect(probe).toHaveBeenCalledWith(process.pid, 0);
+    expect(existsSync(marker)).toBe(true);
+    clock.mockRestore();
+
+    probe.mockImplementationOnce(() => {
+      throw Object.assign(new Error("No such process"), { code: "ESRCH" });
+    });
+    await s.saveHistory([opA]);
+    expect(await s.getLastOperations()).toEqual([opA]);
+    expect(existsSync(lock)).toBe(false);
+  });
+
+  it("leaves a successor's lock intact when the original owner finishes", async () => {
+    const s = service();
+    const lock = `${s.historyFile}.lock`;
+    await withHistoryLock(s.historyFile, async () => {
+      await rename(lock, `${lock}.old`);
+      await mkdir(lock);
+      await writeFile(path.join(lock, "successor"), "");
+    });
+    expect(await readdir(lock)).toEqual(["successor"]);
+  });
+
+  it("round-trips copy source identities and signed nanoseconds for media, sidecars, tags and NFOs", async () => {
+    const s = service();
+    const original = { dev: "1", ino: "2", size: "3", mtimeNs: "-1000000001" };
+    const copy = { ...original, ino: "4" };
+    const subtitle = { ...original, ino: "5" };
+    const op = createRenameOperation({
+      ...opA,
+      mediaFile: { path: opA.source, parsedInfo: createParsedInfo({ title: "a" }) },
+      transfer: { mode: "copy", fingerprint: copy, sourceFingerprint: original },
+      associatedFiles: [{
+        ...opA.associatedFiles[0]!,
+        fileType: "subtitle",
+        transfer: { mode: "copy", fingerprint: { ...subtitle, ino: "6" }, sourceFingerprint: subtitle },
+      }],
+    });
+    const record = toHistoryOperation(op);
+    record.tags = { format: "mp3", regionSize: 10, fields: {}, mtimeNs: "-99", fingerprint: copy };
+    record.createdFiles = [{ path: "/media/a.nfo", kind: "movie", fingerprint: { ...copy, ino: "7" } }];
+    await s.saveHistory([record]);
+    const disk = JSON.parse(await readFile(s.historyFile, "utf8"))[0].operations[0];
+    expect(disk.source_fingerprint).toEqual({ dev: "1", ino: "2", size: "3", mtime_ns: "-1000000001" });
+    expect(disk.associated_files[0].source_fingerprint).toEqual({ ...disk.source_fingerprint, ino: "5" });
+    expect(await service().getLastOperations()).toEqual([record]);
+  });
+
+  it.each(["dev", "ino", "size", "mtime_ns"])("ignores invalid %s in copy source fingerprints", async (field) => {
+    const s = service();
+    await mkdir(configDir);
+    const fingerprint = { dev: "1", ino: "2", size: "3", mtime_ns: "-1" };
+    const invalid = { ...fingerprint, [field]: field === "mtime_ns" ? "--1" : "-1" };
+    const operation = { source: "/a", destination: "/b", transfer: "copy", fingerprint, source_fingerprint: invalid };
+    await writeFile(s.historyFile, JSON.stringify([{ timestamp: "t", operations: [operation] }]));
+    const [loaded] = await s.getLastOperations();
+    expect(loaded).not.toHaveProperty("sourceFingerprint");
+    expect(loaded!.fingerprint?.mtimeNs).toBe("-1");
   });
 
   it("builds history records from rename operations", () => {

@@ -66,7 +66,7 @@ describe("check-update-feed", () => {
     expect(listed).toHaveLength(9);
   });
 
-  it("rejects a feed whose checksum does not match, or that misses an architecture", async () => {
+  it("rejects a feed whose checksum does not match", async () => {
     const d = await release(
       { ...mac("arm64"), ...mac("x64") },
       { name: "beta-mac.yml", version: V, urls: [...macUrls("arm64"), ...macUrls("x64")], tamper: `TidyTitles-${V}-macos-x64.zip` },
@@ -83,6 +83,23 @@ describe("check-update-feed", () => {
     expect(bad.stderr).toContain("no x64 zip");
   });
 
+  it("allows an explicit single Mac architecture and ignores unlisted installers", async () => {
+    const d = await release(
+      { ...mac("arm64"), ...mac("x64") },
+      { name: "beta-mac.yml", version: V, urls: macUrls("arm64") },
+    );
+    const result = await run(["--platform", "mac", "--dir", d, "--version", V, "--arch", "arm64", "--list"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual(["beta-mac.yml", ...Object.keys(mac("arm64"))].sort());
+  });
+
+  it.each(["", "arm64,", ".*"])("rejects an invalid Mac architecture list %j", async (arch) => {
+    const d = await release(mac("arm64"), { name: "beta-mac.yml", version: V, urls: macUrls("arm64").slice(1) });
+    const result = await run(["--platform", "mac", "--dir", d, "--version", V, "--arch", arch]);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("--arch");
+  });
+
   it("wants latest.yml for a stable Windows version and beta.yml for a beta", async () => {
     const exe = "TidyTitles-0.3.0-windows-setup.exe";
     const d = await release({ [exe]: "exe", [`${exe}.blockmap`]: "bm" }, { name: "latest.yml", version: "0.3.0", urls: [exe] });
@@ -90,6 +107,41 @@ describe("check-update-feed", () => {
     const wrong = await run(["--platform", "win", "--dir", d, "--version", "0.3.0-beta.1"]);
     expect(wrong.code).toBe(1);
     expect(wrong.stderr).toContain("missing beta.yml");
+  });
+
+  it("requires the setup executable's own block map even if a different exe comes first", async () => {
+    const setup = `TidyTitles-${V}-windows-setup.exe`;
+    const other = `TidyTitles-${V}-other.exe`;
+    const d = await release(
+      { [other]: "other", [`${other}.blockmap`]: "bm", [setup]: "setup" },
+      { name: "beta.yml", version: V, urls: [other, setup] },
+    );
+    const result = await run(["--platform", "win", "--dir", d, "--version", V, "--list"]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(`missing ${setup}.blockmap`);
+    expect(result.stderr).toContain(`unexpected or repeated url "${other}"`);
+    expect(result.stdout).toBe("");
+  });
+
+  it("rejects a beta.10 installer in a beta.1 feed even when its checksum matches", async () => {
+    const image = "TidyTitles-0.2.0-beta.10-x86_64.AppImage";
+    const version = "0.2.0-beta.1";
+    const d = await release({ [image]: "img" }, { name: "beta-linux.yml", version, urls: [image] });
+    const result = await run(["--platform", "linux", "--dir", d, "--version", version, "--list"]);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(image);
+    expect(result.stdout).toBe("");
+  });
+
+  it("lists only the Linux feed and AppImage with its embedded block map", async () => {
+    const image = `TidyTitles-${V}-x86_64.AppImage`;
+    const d = await release(
+      { [image]: "img", [`${image}.blockmap`]: "stray" },
+      { name: "beta-linux.yml", version: V, urls: [image] },
+    );
+    const result = await run(["--platform", "linux", "--dir", d, "--version", V, "--list"]);
+    expect(result.code).toBe(0);
+    expect(result.stdout.trim().split("\n")).toEqual([image, "beta-linux.yml"]);
   });
 
   it("checks the Linux feed name and refuses prerelease names beta testers are not offered", async () => {

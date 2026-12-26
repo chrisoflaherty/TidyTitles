@@ -3,25 +3,25 @@
  * linked, and how each of those is undone.
  *
  * Safety rules, shared by every mode:
- * - Nothing is ever written under the final name until it is complete. A
- *   copy goes to a hidden temporary file in the destination folder first
- *   and is then put in place in one step, so a failure or a crash leaves at
- *   most a `.…tidytitles-tmp` file, never a half-written file with the new
- *   name. A cross-volume move uses the same copy.
- * - With overwrite off, an existing destination is never replaced, also not
- *   by a race: the final step is a hard link (which fails when the name is
- *   taken) where the filesystem supports one.
+ * - Stage copies under a hidden name. Publish with a hard link when
+ *   possible. Volumes without links require an exclusive copy instead.
+ * - Never use a check followed by a replacing rename for an unoccupied
+ *   destination. Another process can claim the name in between.
  * - Every file the app moves or creates is recorded with a fingerprint
  *   (device, inode, size, modification time), so undo can tell whether the
  *   file at the destination is still the one the app put there.
  */
 
 import { randomUUID } from "node:crypto";
-import { constants, existsSync, lstatSync, statSync } from "node:fs";
+import { constants, createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
 import {
   copyFile,
   link,
   lstat,
+  open,
+  readlink,
+  realpath,
+  symlink,
   rename as fsRename,
   stat,
   unlink,
@@ -58,16 +58,21 @@ export interface FileFingerprint {
 
 /** What `FileRenamer` records on an operation (and its associated files) after a transfer. */
 export interface TransferRecord {
+  /** A copy may only be deleted if its original is still intact. */
+  sourceFingerprint?: FileFingerprint;
   mode: TransferMode;
   /** Absent when the file could not be examined afterward (it is then never removed by undo). */
   fingerprint?: FileFingerprint;
 }
 
+function fingerprint(s: BigIntStats): FileFingerprint {
+  return { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
+}
+
 /** The fingerprint of the file (not following links) at `p`, or undefined when nothing is there. */
 export function fingerprintOf(p: string): FileFingerprint | undefined {
   try {
-    const s = lstatSync(p, { bigint: true });
-    return { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
+    return fingerprint(lstatSync(p, { bigint: true }));
   } catch {
     return undefined;
   }
@@ -138,10 +143,7 @@ const NO_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLI
 
 /** A hidden temporary name next to `destination`. */
 export function temporaryNameFor(destination: string): string {
-  return path.join(
-    path.dirname(destination),
-    `.${path.basename(destination)}.${randomUUID().slice(0, 8)}.tidytitles-tmp`,
-  );
+  return path.join(path.dirname(destination), `.${randomUUID()}.tidytitles-tmp`);
 }
 
 /** The device of the nearest existing folder at or above `dir`, or undefined. */
@@ -173,57 +175,84 @@ export function crossesVolumes(source: string, destination: string): boolean {
   return destDev !== undefined && destDev !== sourceDev;
 }
 
-/**
- * Put a finished temporary file in place under `destination`. With
- * `overwrite` an existing file is replaced in one step; without it the
- * destination is never replaced: a hard link fails if the name is taken
- * (on filesystems without hard links, the name is checked just before).
- * The temporary file is gone afterward, whatever happens.
- */
-async function commitTemporary(temp: string, destination: string, overwrite: boolean): Promise<void> {
+async function preserveTimes(source: string, destination: string): Promise<void> {
   try {
-    if (overwrite) {
-      await fsRename(temp, destination);
-      return;
-    }
-    try {
-      await link(temp, destination);
-      await unlink(temp).catch(() => undefined);
-      return;
-    } catch (error) {
-      if (errnoCode(error) === "EEXIST") throw new RenameError(`Destination already exists: ${destination}`);
-      if (!NO_LINK_CODES.has(errnoCode(error) ?? "")) throw error;
-    }
-    if (existsSync(destination)) throw new RenameError(`Destination already exists: ${destination}`);
-    await fsRename(temp, destination);
-  } catch (error) {
-    await unlink(temp).catch(() => undefined);
-    if (error instanceof RenameError) throw error;
-    throw new RenameError(`Failed to put the file in place: ${errorText(error)}`, { cause: error });
+    const st = await stat(source);
+    await utimes(destination, st.atime, st.mtime);
+  } catch {
+    // Not every destination volume supports the source timestamps.
   }
 }
 
-/**
- * Copy `source` to `destination` safely: into a temporary file in the
- * destination folder (keeping the modification time), then into place. On
- * any failure the temporary file is removed and `destination` is untouched.
- * The destination folder must exist.
- */
-export async function safeCopy(source: string, destination: string, overwrite: boolean): Promise<void> {
+/** Publish without replacing a concurrent arrival, including on volumes without links. */
+export async function publishExclusive(temp: string, destination: string, staged: FileFingerprint): Promise<FileFingerprint> {
+  try {
+    await link(temp, destination);
+    return staged;
+  } catch (error) {
+    if (!NO_LINK_CODES.has(errnoCode(error) ?? "")) throw error;
+  }
+
+  return copyExclusive(temp, destination, staged);
+}
+
+async function copyExclusive(source: string, destination: string, expected: FileFingerprint): Promise<FileFingerprint> {
+  // No atomic no-replace rename in Node. On FAT the destination is visible
+  // during the copy. Keep the handle so a replacement cannot inherit our timestamps or identity.
+  const info = await lstat(source, { bigint: true });
+  if (!info.isFile() || !unchangedSince(fingerprint(info), expected)) {
+    throw new RenameError(`Cannot verify regular file for copy: ${source}`);
+  }
+  const file = await open(destination, "wx", Number(info.mode));
+  try {
+    await file.writeFile(createReadStream(source));
+    await file.utimes(info.atime, info.mtime).catch(() => undefined);
+    return fingerprint(await file.stat({ bigint: true }));
+  } catch (error) {
+    const partial = await file.stat({ bigint: true }).catch(() => undefined);
+    const current = fingerprintOf(destination);
+    if (partial && current && unchangedSince(current, fingerprint(partial))) {
+      await unlink(destination).catch(() => undefined);
+    }
+    throw error;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Publish a staged file. Return its identity for rollback if removing the source fails. */
+async function commitTemporary(temp: string, destination: string, overwrite: boolean): Promise<FileFingerprint> {
+  const staged = fingerprintOf(temp);
+  try {
+    if (!staged) throw new RenameError(`Cannot verify temporary file: ${temp}`);
+    if (!overwrite) return await publishExclusive(temp, destination, staged);
+    await fsRename(temp, destination);
+    return staged;
+  } catch (error) {
+    if (errnoCode(error) === "EEXIST") throw new RenameError(`Destination already exists: ${destination}`);
+    if (error instanceof RenameError) throw error;
+    throw new RenameError(`Failed to put the file in place: ${errorText(error)}`, { cause: error });
+  } finally {
+    const left = fingerprintOf(temp);
+    if (left && staged && sameFileIdentity(left, staged)) await unlink(temp).catch(() => undefined);
+  }
+}
+
+async function stagedCopy(source: string, destination: string, overwrite: boolean): Promise<FileFingerprint> {
   const temp = temporaryNameFor(destination);
   try {
     await copyFile(source, temp, constants.COPYFILE_EXCL);
-    try {
-      const st = await stat(source);
-      await utimes(temp, st.atime, st.mtime);
-    } catch {
-      // Timestamps are best effort, as with shutil.copy2 on some filesystems.
-    }
   } catch (error) {
-    await unlink(temp).catch(() => undefined);
+    if (errnoCode(error) !== "EEXIST") await unlink(temp).catch(() => undefined);
     throw new RenameError(`Failed to copy file: ${errorText(error)}`, { cause: error });
   }
-  await commitTemporary(temp, destination, overwrite);
+  await preserveTimes(source, temp);
+  return commitTemporary(temp, destination, overwrite);
+}
+
+/** Copy into an existing folder without replacing a concurrent arrival when overwrite is off. */
+export async function safeCopy(source: string, destination: string, overwrite: boolean): Promise<void> {
+  await stagedCopy(source, destination, overwrite);
 }
 
 /**
@@ -247,21 +276,92 @@ export async function hardLink(source: string, destination: string, overwrite: b
   if (overwrite) await commitTemporary(target, destination, true);
 }
 
-/**
- * Move across volumes: a safe copy, then delete the original. When the
- * original cannot be deleted, the copy is removed again so the file is not
- * left in two places (and the error is reported).
- */
-export async function moveAcrossVolumes(source: string, destination: string, overwrite: boolean): Promise<void> {
-  await safeCopy(source, destination, overwrite);
+/** Only roll back our own unchanged output, and only while the original is intact. */
+async function finishMove(source: string, destination: string, original: FileFingerprint, created: FileFingerprint) {
+  const intact = (name: string, expected: FileFingerprint) => {
+    const current = fingerprintOf(name);
+    return current && unchangedSince(current, expected);
+  };
+  if (!intact(source, original) || !intact(destination, created)) {
+    throw new RenameError(`File changed while moving: ${source}`);
+  }
   try {
     await unlink(source);
   } catch (error) {
-    const copy = fingerprintOf(destination);
-    const original = fingerprintOf(source);
-    // Only remove the copy while the original is certainly still there.
-    if (copy && original) await unlink(destination).catch(() => undefined);
+    if (intact(source, original) && intact(destination, created)) {
+      await unlink(destination).catch(() => undefined);
+    }
     throw new RenameError(`Failed to move file: ${errorText(error)}`, { cause: error });
+  }
+}
+
+// On macOS link() follows symlinks. Recreate the link itself and keep a
+// relative target pointing at the same location when the parent changes.
+async function moveSymlink(source: string, destination: string, original: FileFingerprint, overwrite: boolean) {
+  let target = await readlink(source);
+  if (!path.isAbsolute(target) && path.dirname(source) !== path.dirname(destination)) {
+    const from = await realpath(path.dirname(source));
+    const to = await realpath(path.dirname(destination));
+    target = path.relative(to, path.resolve(from, target));
+  }
+  const name = overwrite ? temporaryNameFor(destination) : destination;
+  await symlink(target, name, "file");
+  const created = overwrite ? await commitTemporary(name, destination, true) : fingerprintOf(name);
+  if (!created) throw new RenameError(`Cannot verify symbolic link: ${destination}`);
+  await finishMove(source, destination, original, created);
+}
+
+export async function moveAcrossVolumes(
+  source: string,
+  destination: string,
+  overwrite: boolean,
+  expected?: FileFingerprint,
+): Promise<void> {
+  try {
+    const current = lstatSync(source, { bigint: true });
+    const original = fingerprint(current);
+    if (expected && !unchangedSince(original, expected)) {
+      throw new RenameError(`File changed while moving: ${source}`);
+    }
+    if (current.isSymbolicLink()) return await moveSymlink(source, destination, original, overwrite);
+    if (!current.isFile()) throw new RenameError(`Cannot verify regular file for move: ${source}`);
+    const created = await stagedCopy(source, destination, overwrite);
+    await finishMove(source, destination, original, created);
+  } catch (error) {
+    if (error instanceof RenameError) throw error;
+    throw new RenameError(`Failed to move file: ${errorText(error)}`, { cause: error });
+  }
+}
+
+/** Claim the name before releasing the original. rename() would replace a concurrent arrival. */
+export async function moveFile(source: string, destination: string, overwrite = false): Promise<void> {
+  try {
+    const info = lstatSync(source, { bigint: true });
+    const original = fingerprint(info);
+    if (info.isSymbolicLink()) return await moveSymlink(source, destination, original, overwrite);
+    if (overwrite) {
+      try {
+        return await fsRename(source, destination);
+      } catch (error) {
+        if (errnoCode(error) !== "EXDEV") throw error;
+        return moveAcrossVolumes(source, destination, true, original);
+      }
+    }
+    let created = original;
+    try {
+      await link(source, destination);
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === "EXDEV") return moveAcrossVolumes(source, destination, false, original);
+      if (!NO_LINK_CODES.has(code ?? "")) throw error;
+      // We already know the volume cannot publish a staged copy by linking.
+      created = await copyExclusive(source, destination, original);
+    }
+    await finishMove(source, destination, original, created);
+  } catch (error) {
+    if (error instanceof RenameError) throw error;
+    if (errnoCode(error) === "EEXIST") throw new RenameError(`Destination already exists: ${destination}`);
+    throw new RenameError(`Failed to rename file: ${errorText(error)}`, { cause: error });
   }
 }
 
@@ -273,7 +373,7 @@ export async function moveAcrossVolumes(source: string, destination: string, ove
  * Why undo left a file alone:
  * - "changed": the file at the new name is not the one the app put there
  *   (replaced or edited since)
- * - "original_missing": a copy or link whose original is gone, so removing
+ * - "original_missing": a copy or link whose original cannot be verified, so removing
  *   it could lose the only copy
  * - "renamed_later": an entry recorded before fingerprints existed whose
  *   file a later rename in the history also touched; undo that one first
@@ -296,6 +396,7 @@ export type UndoFileOutcome =
 
 /** One file to undo: where it was, where the app put it, and how. */
 export interface UndoFileRecord {
+  sourceFingerprint?: FileFingerprint;
   source: string;
   destination: string;
   /** Absent: a move. */
@@ -305,7 +406,7 @@ export interface UndoFileRecord {
 
 export interface UndoFileOptions {
   /** Moves the file back (a FileRenamer with overwrite off, so nothing is replaced). */
-  moveBack: (from: string, to: string) => Promise<void>;
+  moveBack: (from: string, to: string, current?: FileFingerprint) => Promise<void>;
   /**
    * Paths a more recent history entry touched. Used only for records
    * without a fingerprint (written by older versions), which cannot
@@ -314,13 +415,9 @@ export interface UndoFileOptions {
   touchedLater?: ReadonlySet<string>;
 }
 
-function pathKey(p: string): string {
-  return path.normalize(p);
-}
-
 /** Normalized key for `touchedLater` sets. */
 export function historyPathKey(p: string): string {
-  return pathKey(p);
+  return path.normalize(p);
 }
 
 /**
@@ -328,7 +425,7 @@ export function historyPathKey(p: string): string {
  * - a move is moved back, if the file at the new name is still the one the
  *   app moved (its device and inode match the fingerprint);
  * - a copy is deleted, only if it is unchanged since it was made (device,
- *   inode, size, and modification time) and the original still exists;
+ *   inode, size, and modification time) and the original is verifiably unchanged;
  * - a hard link is deleted, only if it is still the link the app made and
  *   the original name still refers to the same data.
  * The original is never touched by undoing a copy or link.
@@ -341,20 +438,22 @@ export async function undoTransferredFile(
   let current: FileFingerprint | undefined;
   try {
     const s = await lstat(destination, { bigint: true });
-    current = { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
-  } catch {
-    return { kind: "missing" };
+    if (!s.isFile() && !s.isSymbolicLink()) return { kind: "kept", reason: "changed" };
+    current = fingerprint(s);
+  } catch (error) {
+    if (errnoCode(error) === "ENOENT") return { kind: "missing" };
+    return { kind: "failed", message: `Cannot inspect ${path.basename(destination)}: ${errorText(error)}` };
   }
 
   const recorded = record.fingerprint;
-  if (!recorded && options.touchedLater?.has(pathKey(destination))) {
+  if (!recorded && options.touchedLater?.has(historyPathKey(destination))) {
     return { kind: "kept", reason: "renamed_later" };
   }
 
   if (!record.transfer) {
     if (recorded && !sameFileIdentity(current, recorded)) return { kind: "kept", reason: "changed" };
     try {
-      await options.moveBack(destination, source);
+      await options.moveBack(destination, source, current);
       return { kind: "restored" };
     } catch (error) {
       if (!(error instanceof RenameError)) throw error;
@@ -364,13 +463,22 @@ export async function undoTransferredFile(
 
   // A copy or a link: never removed without proof that it is ours.
   if (!recorded) return { kind: "kept", reason: "changed" };
-  const original = fingerprintOf(source);
+  let sourceInfo: BigIntStats;
+  try {
+    sourceInfo = lstatSync(source, { bigint: true });
+  } catch {
+    return { kind: "kept", reason: "original_missing" };
+  }
+  const original = fingerprint(sourceInfo);
   if (record.transfer === "copy") {
     if (!unchangedSince(current, recorded)) return { kind: "kept", reason: "changed" };
-    if (!original || sameFileIdentity(original, current)) return { kind: "kept", reason: "original_missing" };
+    if (!sourceInfo.isFile() || !record.sourceFingerprint || !unchangedSince(original, record.sourceFingerprint) ||
+        sameFileIdentity(original, current)) {
+      return { kind: "kept", reason: "original_missing" };
+    }
   } else {
     if (!sameFileIdentity(current, recorded)) return { kind: "kept", reason: "changed" };
-    if (!original || !sameFileIdentity(original, current)) return { kind: "kept", reason: "original_missing" };
+    if (!sameFileIdentity(original, current)) return { kind: "kept", reason: "original_missing" };
   }
   try {
     await unlink(destination);

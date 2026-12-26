@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -89,6 +89,24 @@ describe("command-line tool installer", () => {
 
     const { stdout } = await run(target, ["rename", "--dry-run", "a b.mkv"]);
     expect(stdout.trim().split("\n")).toEqual(["node=1", `arg=${bundle}`, "arg=rename", "arg=--dry-run", "arg=a b.mkv"]);
+  });
+
+  it.skipIf(process.platform === "win32")("replaces launcher and bundle links without touching their targets", async () => {
+    const original = path.join(dir, "original");
+    const target = path.join(dir, "tidytitles");
+    const bundle = path.join(dir, "cli.mjs");
+    const source = path.join(dir, "source.mjs");
+    await writeFile(original, LAUNCHER_MARKER, { mode: 0o600 });
+    await writeFile(source, "bundle");
+    await symlink(original, target);
+    await symlink(original, bundle);
+    expect(await inspectExisting(target)).toBe("other");
+    await installLauncher({ executable: "/app", bundle, copyBundleFrom: source }, dir);
+    expect((await lstat(target)).isFile()).toBe(true);
+    expect(await inspectExisting(target)).toBe("ours");
+    expect(await readFile(bundle, "utf8")).toBe("bundle");
+    expect(await readFile(original, "utf8")).toBe(LAUNCHER_MARKER);
+    expect((await stat(original)).mode & 0o777).toBe(0o600);
   });
 
   it("copies the bundle when installing from an AppImage", async () => {

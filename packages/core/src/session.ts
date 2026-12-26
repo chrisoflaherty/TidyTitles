@@ -19,6 +19,7 @@
  */
 
 import path from "node:path";
+import { fileIdentity } from "./watcher";
 import {
   toHistoryOperation,
   type ConfigService,
@@ -29,7 +30,7 @@ import {
 import { isConflictStrategy, type ConflictStrategy } from "./conflictResolution";
 import { CoverArtDownloader } from "./coverArt";
 import type { EpisodeOrder } from "./episodeOrder";
-import { ConfigError, HistoryChangedError, RenameError } from "./errors";
+import { ConfigError, HistoryChangedError } from "./errors";
 import { PlanCorrector } from "./matchCorrection";
 import type { MediaType, RenameOperation } from "./models";
 import {
@@ -55,6 +56,7 @@ import {
   NullMusicProvider,
   NullTVProvider,
   RenameService,
+  type DestinationDirResolver,
   type PlannedOperation,
   type ProcessProgressCallback,
   type SelectionCallback,
@@ -71,6 +73,7 @@ import {
   type OutputPlan,
 } from "./output";
 import {
+  fingerprintOf,
   historyPathKey,
   undoTransferredFile,
   type TransferMode,
@@ -466,6 +469,8 @@ export async function recordHistory(
 export type UndoItemStatus = "undone" | "missing" | "kept" | "failed";
 
 export interface UndoItemResult {
+  /** Independent of missing, kept or failed sidecars. */
+  mainRestored?: boolean;
   operation: HistoryOperation;
   status: UndoItemStatus;
   /** "name: reason" for each move that failed. */
@@ -492,7 +497,7 @@ export interface UndoResult {
 
 export interface UndoOptions {
   progressCallback?: ProgressCallback;
-  /** Renamer used to move files back. Default: a new FileRenamer (no overwrite). */
+  /** A custom undo renamer must have both overwrite and dryRun off. */
   renamer?: FileRenamer;
   /**
    * `undoLastRename` only: the timestamp of the history entry the user
@@ -520,8 +525,12 @@ interface UndoItemInternal extends UndoItemResult {
 async function undoItems(
   operations: readonly HistoryOperation[],
   options: UndoOptions,
+  config?: ConfigService,
 ): Promise<UndoItemInternal[]> {
   const renamer = options.renamer ?? new FileRenamer();
+  if (renamer.dryRun || renamer.overwrite) {
+    throw new ConfigError("Undo requires a renamer with dry run and overwrite disabled.");
+  }
   const ordered = [...operations].reverse();
   const results: UndoItemInternal[] = [];
 
@@ -530,22 +539,18 @@ async function undoItems(
     const errors: string[] = [];
     const kept: UndoKeptFile[] = [];
     let moved = false;
+    let mainRestored = false;
 
     /** Undo one file; true when it needs no further undo (done, missing, or changed since). */
     const undoOne = async (record: HistoryOperation | HistoryOperation["associatedFiles"][number]) => {
-      let outcome;
-      try {
-        outcome = await undoTransferredFile(record, {
-          moveBack: (from, to) => renamer.rename(from, to),
-          touchedLater: options.touchedLater,
-        });
-      } catch (error) {
-        if (!(error instanceof RenameError)) throw error;
-        outcome = { kind: "failed" as const, message: error.message };
-      }
+      const outcome = await undoTransferredFile(record, {
+        moveBack: (from, to, current) => renamer.rename(from, to, current),
+        touchedLater: options.touchedLater,
+      });
       switch (outcome.kind) {
         case "restored":
           moved = true;
+          if (record === mainRecord) mainRestored = true;
           return true;
         case "missing":
           return true;
@@ -560,13 +565,13 @@ async function undoItems(
       }
     };
 
+    let mainRecord: HistoryOperation = op;
     const remainingAssoc: HistoryOperation["associatedFiles"] = [];
     for (const assoc of [...op.associatedFiles].reverse()) {
       if (!(await undoOne(assoc))) remainingAssoc.unshift(assoc);
     }
     // Tags written by the rename go back before the file does (moves only).
     const tagUndo = await restoreTagsForUndo(op, options.tagHooks);
-    let mainRecord: HistoryOperation = op;
     if (tagUndo.outcome && tagUndo.outcome.status === "restored" && tagUndo.fingerprint) {
       mainRecord = { ...op, fingerprint: tagUndo.fingerprint };
       delete mainRecord.tags;
@@ -574,10 +579,21 @@ async function undoItems(
       errors.push(`${path.basename(op.destination)}: tags not restored: ${tagUndo.outcome.message ?? "unknown error"}`);
     }
     const mainDone = tagUndo.outcome?.reason === "failed" ? false : await undoOne(mainRecord);
+    if (mainRestored && !op.transfer && config) {
+      const restored = fingerprintOf(op.source);
+      if (restored) {
+        try {
+          // Publish before moving the next file, which can take longer than the settle period.
+          await config.rememberRestored(fileIdentity(restored));
+        } catch (error) {
+          errors.push(`Restored ${path.basename(op.source)} but could not notify watch folders: ${String(error)}`);
+        }
+      }
+    }
 
     const status: UndoItemStatus =
       errors.length > 0 ? "failed" : kept.length > 0 ? "kept" : moved ? "undone" : "missing";
-    const item: UndoItemInternal = { operation: op, status, errors, kept, moved };
+    const item: UndoItemInternal = { operation: op, status, errors, kept, moved, mainRestored };
     if (tagUndo.outcome) item.tags = tagUndo.outcome;
     if (!mainDone || remainingAssoc.length > 0) {
       const remaining: HistoryOperation = { ...mainRecord, associatedFiles: remainingAssoc };
@@ -602,7 +618,8 @@ async function undoItems(
 function toUndoResult(items: UndoItemInternal[]): UndoResult {
   return {
     historyFound: true,
-    items: items.map(({ operation, status, errors, kept, tags, createdFiles }) => ({
+    items: items.map(({ operation, status, mainRestored, errors, kept, tags, createdFiles }) => ({
+      mainRestored,
       operation,
       status,
       errors,
@@ -642,11 +659,11 @@ async function undoEntry(
   entry: HistoryEntry,
   options: UndoOptions,
 ): Promise<UndoResult> {
-  const items = await undoItems(entry.operations, options);
+  const items = await undoItems(entry.operations, options, config);
   const left = items.filter((i) => i.remaining);
   if (left.length === 0) {
     await config.replaceHistoryEntry(entry, []);
-  } else if (items.some((i) => i.moved || i.kept.some((k) => k.reason === "changed"))) {
+  } else if (items.some((i) => i.moved || i.tags?.status === "restored" || i.kept.some((k) => k.reason === "changed"))) {
     // History is undone last-first; store the remainder in the original order.
     const remaining = left.map((i) => i.remaining!).reverse();
     await config.replaceHistoryEntry(entry, remaining);
@@ -929,7 +946,22 @@ export class RenameSession {
 
   /** The output folder for a planned operation, or undefined when it is renamed in place. */
   outputDirFor(operation: RenameOperation): string | undefined {
-    return outputDirFor(this.output, outputKindFor(operation.mediaFile.matchedMetadata));
+    return operation.outputOverride ?? outputDirFor(this.output, outputKindFor(operation.mediaFile.matchedMetadata));
+  }
+
+  private planningOptions(destinationDir?: string) {
+    const override = destinationDir === undefined ? undefined : path.resolve(destinationDir);
+    const resolveFolder: DestinationDirResolver = (file) => outputDirFor(this.output, outputKindFor(file.matchedMetadata));
+    return {
+      forceType: this.forceType,
+      destinationDir: override ?? resolveFolder,
+      afterPlan: (operations: PlannedOperation[]) => {
+        if (override !== undefined) {
+          for (const operation of operations) operation.outputOverride = override;
+        }
+        return applyTransferChecks(operations, this.transferMode);
+      },
+    };
   }
 
   /**
@@ -940,15 +972,10 @@ export class RenameSession {
    *   used (missing, a file, not writable).
    */
   async plan(paths: readonly string[], options: PlanOptions = {}): Promise<PlannedOperation[]> {
-    const operations = await this.service.processFiles(paths, {
-      destinationDir: (mediaFile) => outputDirFor(this.output, outputKindFor(mediaFile.matchedMetadata)),
-      ...options,
-      forceType: this.forceType,
-    });
-    if (options.destinationDir === undefined) {
-      await checkOutputFolders(this.output, operations, { dryRun: true });
-    }
-    return applyTransferChecks(operations, this.transferMode);
+    const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
+    const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
+    await checkOutputFolders(this.output, operations, { dryRun: true });
+    return operations;
   }
 
   /**
@@ -963,13 +990,7 @@ export class RenameSession {
     operations: readonly PlannedOperation[],
     options: { destinationDir?: string } = {},
   ): PlanCorrector {
-    return new PlanCorrector(this.service, operations, {
-      forceType: this.forceType,
-      destinationDir:
-        options.destinationDir ??
-        ((mediaFile) => outputDirFor(this.output, outputKindFor(mediaFile.matchedMetadata))),
-      afterPlan: (planned) => applyTransferChecks(planned, this.transferMode),
-    });
+    return new PlanCorrector(this.service, operations, this.planningOptions(options.destinationDir));
   }
 
   /**

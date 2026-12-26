@@ -47,6 +47,13 @@ export function buildUrl(
   return query ? `${url}?${query}` : url;
 }
 
+function transportFailure(error: unknown, timeoutMs?: number): string {
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return timeoutMs === undefined ? "timed out" : `timed out after ${timeoutMs} ms`;
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 /**
  * Send a request with a timeout. Network failures and timeouts are rethrown
  * as `ProviderError` (with the original error as `cause`).
@@ -61,12 +68,7 @@ export async function sendRequest(
   try {
     return await fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
-    const reason =
-      error instanceof Error && error.name === "TimeoutError"
-        ? `timed out after ${timeoutMs} ms`
-        : error instanceof Error
-          ? error.message
-          : String(error);
+    const reason = transportFailure(error, timeoutMs);
     throw new ProviderError(`${label} request failed: ${reason}`, {
       cause: error,
     });
@@ -93,11 +95,6 @@ export class InflightRequests<T> {
     };
     promise.then(forget, forget);
     return promise;
-  }
-
-  /** Number of requests in flight (for tests). */
-  get size(): number {
-    return this.pending.size;
   }
 }
 
@@ -163,7 +160,11 @@ export async function readJson(response: Response, label: string): Promise<unkno
   try {
     return await response.json();
   } catch (error) {
-    throw new ProviderError(`${label} returned invalid JSON`, { cause: error });
+    if (error instanceof SyntaxError) {
+      throw new ProviderError(`${label} returned invalid JSON`, { cause: error });
+    }
+    const reason = transportFailure(error);
+    throw new ProviderError(`${label} response body read failed: ${reason}`, { cause: error });
   }
 }
 
@@ -272,9 +273,4 @@ export function parseIsoDate(value: unknown): string | undefined {
   const maxDay = month === 2 ? (isLeap ? 29 : 28) : daysInMonth;
   if (day > maxDay) return undefined;
   return `${match[1]}-${match[2]}-${match[3]}`;
-}
-
-/** The year of an ISO "YYYY-MM-DD" date string. */
-export function isoDateYear(isoDate: string): number {
-  return Number(isoDate.slice(0, 4));
 }

@@ -6,8 +6,15 @@
  * Provider values always win; tags only fill gaps.
  */
 
-import { createArtist } from "./models";
-import type { ParsedMusicInfo, Track } from "./models";
+import { createAlbum, createArtist } from "./models";
+import type { Album, ParsedMusicInfo, Track } from "./models";
+
+/** MusicBrainz supplies this placeholder when a release has no artist credit. */
+export function albumArtistName(album?: Album): string | undefined {
+  const artist = album?.artist;
+  if (!artist?.name || (!artist.id && artist.name === "Unknown Artist")) return undefined;
+  return artist.name;
+}
 
 export function withTagDetails(track: Track, tags: ParsedMusicInfo): Track {
   let out = track;
@@ -16,18 +23,24 @@ export function withTagDetails(track: Track, tags: ParsedMusicInfo): Track {
     out = { ...out, genres: [tags.genre] };
   }
 
-  const album = out.album;
-  if (album) {
-    let next = album;
-    // An album built from tags has the track artist as its artist; use the
-    // album artist tag instead (compilations: "Various Artists").
-    if (album.provider === "local" && tags.albumArtist && tags.albumArtist !== album.artist.name) {
-      next = { ...next, artist: createArtist({ id: "local", name: tags.albumArtist, provider: "local" }) };
-    }
-    if (next.totalTracks == null && tags.totalTracks) next = { ...next, totalTracks: tags.totalTracks };
-    if (next.totalDiscs == null && tags.totalDiscs) next = { ...next, totalDiscs: tags.totalDiscs };
-    if (next !== album) out = { ...out, album: next };
+  let album = out.album;
+  if (!album) {
+    if (!tags.album && !tags.albumArtist && !tags.totalTracks && !tags.totalDiscs) return out;
+    album = createAlbum({
+      id: "local",
+      provider: "local",
+      title: tags.album ?? "",
+      year: tags.year,
+      artist: createArtist({ id: "local", name: tags.albumArtist ?? "", provider: "local" }),
+    });
   }
 
-  return out;
+  // Local albums may initially carry the track artist (e.g. a compilation).
+  const artist = albumArtistName(album);
+  if (tags.albumArtist && (album.provider === "local" || !artist) && tags.albumArtist !== artist) {
+    album = { ...album, artist: createArtist({ id: "local", name: tags.albumArtist, provider: "local" }) };
+  }
+  if (album.totalTracks == null && tags.totalTracks) album = { ...album, totalTracks: tags.totalTracks };
+  if (album.totalDiscs == null && tags.totalDiscs) album = { ...album, totalDiscs: tags.totalDiscs };
+  return album === out.album ? out : { ...out, album };
 }

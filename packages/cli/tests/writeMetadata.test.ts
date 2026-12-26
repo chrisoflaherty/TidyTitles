@@ -4,14 +4,15 @@ import { existsSync } from "node:fs";
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createAlbum, createArtist, createTrack, readTags, type Track } from "@tidytitles/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   FakeMovieProvider,
   FakeMusicProvider,
   FakeTVProvider,
   MATRIX_FILE,
-  createSandbox,
+  createTestSandbox,
   matrix,
+  requireHardLinks,
   runIn,
   strip,
   touch,
@@ -23,11 +24,8 @@ const FLAC = path.resolve(__dirname, "../../core/tests/fixtures/audio/tagged.fla
 
 let sb: Sandbox;
 beforeEach(async () => {
-  sb = await createSandbox();
+  sb = await createTestSandbox();
   await writeKeys(sb.configDir, { tmdb: "tmdb-secret-key", tvdb: "" });
-});
-afterEach(async () => {
-  await sb.cleanup();
 });
 
 const queen = createArtist({ id: "q-1", name: "Queen" });
@@ -99,19 +97,32 @@ describe("rename --write-tags", () => {
     expect(out.operations[0].nfo).toBeNull();
   });
 
-  it("follows [write_metadata] music_tags, and --no-write-tags turns it off", async () => {
+  it("writes tags when [write_metadata] music_tags is enabled without a flag", async () => {
+    await setWriteMetadata("music_tags = true");
+    await song();
+    const r = await rename([sb.media, "-t", "music", "-y", "--json"]);
+    expect(r.code).toBe(0);
+    const op = JSON.parse(r.stdout).operations[0];
+    expect(op.tags.status).toBe("written");
+    expect((await readTags(op.destination)).values.title).toBe("Bohemian Rhapsody");
+  });
+
+  it("--no-write-tags overrides [write_metadata] music_tags", async () => {
     await setWriteMetadata("music_tags = true");
     await song();
     const off = await rename([sb.media, "-t", "music", "-y", "--no-write-tags", "--json"]);
     expect(JSON.parse(off.stdout).operations[0].tags).toBeNull();
   });
 
-  it("says when a hard link keeps the tags from being written", async () => {
-    await song();
+  it("says when a hard link keeps the tags from being written", async ({ skip }) => {
+    const source = await song();
+    await requireHardLinks(source, skip);
     const r = await rename([sb.media, "-t", "music", "-y", "--write-tags", "--transfer", "hardlink", "--json"]);
+    expect(r.code).toBe(0);
     const op = JSON.parse(r.stdout).operations[0];
-    if (op.status !== "completed") return; // No hard links on this volume.
+    expect(op.status).toBe("completed");
     expect(op.tags).toMatchObject({ status: "not_written", reason: "hard_link" });
+    expect((await readFile(source)).equals(await readFile(FLAC))).toBe(true);
   });
 });
 

@@ -190,7 +190,7 @@ After the rename, **Rename Complete** adds **Tags written**, **Tags already righ
 
 Undo reads the rename history saved on disk, so it works after restarting the app, and it can undo a rename made with the command-line tool (or the Python version). The history keeps the last 200 renames (change it in **Settings** → **Output**); each Undo reverts the newest one that is left.
 
-Undoing a copy or hard link deletes the copy or link, only if it is unchanged since the rename, and never touches the original.
+Undo removes a copy only when both it and the original match their recorded fingerprints. It removes a hard link only when both names still point to the same recorded file. The original stays in place.
 
 Undo also puts back the tags a rename wrote into music files, and removes the NFO files it created if they are unchanged (a `tvshow.nfo` only when no episode is left in its folder). **Undo Complete** then shows **Tags put back** and **NFO files removed**, and lists files left as they were: tags of a file changed after the rename, an NFO file you edited, or a `tvshow.nfo` other episodes still use.
 
@@ -202,7 +202,7 @@ The **Undo Complete** summary shows:
 
 - **Restored**: files moved back.
 - **Not found (moved or deleted since)**: nothing was at the renamed path any more, so nothing was moved.
-- **Left in place**: a file undo deliberately did not touch: it was replaced or changed after the rename, or it is a copy whose original is gone (so it may be the only copy). Copies whose originals are missing stay in the history, so undo works once the original's drive is back.
+- **Left in place** includes changed or replaced files and copies whose originals cannot be verified. If the original drive is offline, reconnect it and retry. Copies from older history entries without an original fingerprint need manual review.
 - **Failed**: the file could not be moved back, for example because its original name is now taken by another file. Undo never overwrites. Files that failed stay in the history, so you can fix the problem and click Undo again.
 
 Folders created by the rename are not removed by Undo.

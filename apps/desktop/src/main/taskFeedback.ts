@@ -8,6 +8,7 @@
  * `FeedbackSink`, and the tests use a fake.
  */
 
+import { COUNT, plural } from "./counts";
 import type { AppState, BusyKind, ProgressEvent, RenameOutcome, UndoOutcome } from "../shared/ipc";
 
 /** What the icon's progress bar shows. */
@@ -35,12 +36,6 @@ export interface FeedbackSink {
 
 /** Tasks that show progress on the icon. Adding files and saving settings are too quick to bother. */
 const PROGRESS_TASKS: ReadonlySet<BusyKind> = new Set(["fetching", "renaming", "undoing"]);
-
-const COUNT = new Intl.NumberFormat("en-US");
-
-function plural(n: number, one: string, many = `${one}s`): string {
-  return `${COUNT.format(n)} ${n === 1 ? one : many}`;
-}
 
 function clamp01(value: number): number {
   return Math.min(1, Math.max(0, value));
@@ -91,9 +86,16 @@ export function renameNotification(outcome: RenameOutcome): FeedbackNotification
   const details: string[] = [];
   if (failed > 0) details.push(`${plural(failed, "file")} could not be renamed`);
   if (skipped > 0) details.push(`${COUNT.format(skipped)} skipped`);
-  if (outcome.associatedRenamed > 0) details.push(`${plural(outcome.associatedRenamed, "associated file")} moved`);
+  if (outcome.associatedRenamed > 0) {
+    const verb = { move: "moved", copy: "copied", hardlink: "linked" }[outcome.transferMode];
+    details.push(`${plural(outcome.associatedRenamed, "associated file")} ${verb}`);
+  }
+  if (outcome.associatedFailures?.length) details.push("some associated files failed");
+  if (outcome.historyError !== undefined) details.push("undo history could not be saved");
   return {
-    title: failed > 0 ? "Rename Finished with Errors" : "Rename Complete",
+    title: failed > 0 || outcome.associatedFailures?.length || outcome.historyError !== undefined
+      ? "Rename Finished with Errors"
+      : "Rename Complete",
     body: `${{ move: "Renamed", copy: "Copied", hardlink: "Linked" }[outcome.transferMode]} ${plural(completed, "file")}${details.length > 0 ? `; ${details.join(", ")}` : ""}.`,
   };
 }
@@ -174,14 +176,6 @@ export class TaskFeedback {
   /** Files from the watch folders were renamed or wait for review. */
   watchFinished(summary: { renamed: number; review: number }): void {
     this.notifyInBackground(watchNotification(summary));
-  }
-
-  /** Clear the icon (the window is going away). */
-  reset(): void {
-    this.busy = null;
-    this.progress = null;
-    this.asked.clear();
-    this.update();
   }
 
   /** Show the current progress again (a new window starts without it). */

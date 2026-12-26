@@ -1,5 +1,6 @@
 /** Tests for the filename parsers (port of tests/test_parser.py, plus parity cases). */
 
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import type { ParsedInfo } from "../src/models";
@@ -242,7 +243,10 @@ describe("GuessItParser parity with guessit", () => {
   });
 
   it("covers a broad slice of the corpus", () => {
-    expect(GUESSIT_CASES.length).toBeGreaterThanOrEqual(60);
+    const corpus = readFileSync(new URL("../scripts/parser-corpus.txt", import.meta.url), "utf8");
+    const names = new Set(corpus.split(/\r?\n/));
+    const covered = new Set(GUESSIT_CASES.map(([name]) => name).filter((name) => names.has(name)));
+    expect(covered.size).toBeGreaterThanOrEqual(128);
   });
 });
 
@@ -291,7 +295,12 @@ describe("GuessItParser edge cases", () => {
   });
 
   it("keeps an unknown extension as part of the name", () => {
-    expect(parser.parse("Some.Movie.2010.xyz")).toMatchObject({ title: "Some Movie", year: 2010 });
+    expect(parser.parse("Some.Movie.xyz").title).toBe("Some Movie xyz");
+  });
+
+  it("keeps inherited dictionary keys in the title", () => {
+    const rawFilename = "Constructor.1999.mkv";
+    expect(parser.parse(rawFilename)).toEqual({ title: "Constructor", mediaType: "movie", year: 1999, rawFilename });
   });
 
   it("omits absent fields instead of setting them to undefined", () => {

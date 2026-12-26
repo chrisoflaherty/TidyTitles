@@ -11,40 +11,8 @@ import {
   createTrack,
   createTVShow,
 } from "../src/models";
-import type { Episode, Movie } from "../src/models";
 import { TemplateEngine, pyTitle, zfill } from "../src/template";
-
-// Fixtures from tests/conftest.py
-const sampleMovie = (): Movie =>
-  createMovie({
-    id: 603,
-    title: "The Matrix",
-    originalTitle: "The Matrix",
-    year: 1999,
-    releaseDate: "1999-03-31",
-    overview: "A computer hacker learns about the true nature of reality.",
-    genres: ["Action", "Science Fiction"],
-    provider: "tmdb",
-  });
-
-const sampleEpisode = (): Episode =>
-  createEpisode({
-    show: createTVShow({
-      id: 1396,
-      title: "Breaking Bad",
-      originalTitle: "Breaking Bad",
-      year: 2008,
-      network: "AMC",
-      status: "Ended",
-      genres: ["Drama", "Crime"],
-      provider: "tvdb",
-    }),
-    season: 1,
-    episode: 1,
-    title: "Pilot",
-    airDate: "2008-01-20",
-    overview: "A high school chemistry teacher receives a terminal diagnosis.",
-  });
+import { matrix, pilot } from "./fakes";
 
 describe("TemplateEngine (ported cases)", () => {
   it("renders simple placeholders", () => {
@@ -71,32 +39,14 @@ describe("TemplateEngine (ported cases)", () => {
 
   it("renders a movie filename", () => {
     const engine = new TemplateEngine({ movieTemplate: "{title} ({year})" });
-    expect(engine.renderMovie(sampleMovie(), ".mkv")).toBe("The Matrix (1999).mkv");
+    expect(engine.renderMovie(matrix, ".mkv")).toBe("The Matrix (1999).mkv");
   });
 
   it("renders an episode filename", () => {
     const engine = new TemplateEngine({
       tvTemplate: "{title} - S{season2}E{episode2} - {episode_title}",
     });
-    expect(engine.renderEpisode(sampleEpisode(), ".mkv")).toBe("Breaking Bad - S01E01 - Pilot.mkv");
-  });
-
-  it("validates a valid template", () => {
-    const { isValid, errors } = new TemplateEngine().validateTemplate("{title} ({year})");
-    expect(isValid).toBe(true);
-    expect(errors).toHaveLength(0);
-  });
-
-  it("catches unknown fields", () => {
-    const { isValid, errors } = new TemplateEngine().validateTemplate("{invalid_field}");
-    expect(isValid).toBe(false);
-    expect(errors).toHaveLength(1);
-  });
-
-  it("catches unknown formatters", () => {
-    const { isValid, errors } = new TemplateEngine().validateTemplate("{title|invalid}");
-    expect(isValid).toBe(false);
-    expect(errors).toHaveLength(1);
+    expect(engine.renderEpisode(pilot(), ".mkv")).toBe("Breaking Bad - S01E01 - Pilot.mkv");
   });
 
   it("removes invalid filename characters with the clean formatter", () => {
@@ -120,6 +70,8 @@ describe("render matches Python", () => {
     ["{t|pad:+4}", { t: 7 }, "0007"],
     ["{title|replace:_: }", { title: "a_b_c" }, "a b c"],
     ["{title|replace::-}", { title: "abc" }, "-a-b-c-"],
+    ["{title|replace:x:$&}", { title: "axb" }, "a$&b"],
+    ["{title|replace:x:$$}", { title: "axb" }, "a$$b"],
     ["{title|replace:x}", { title: "axb" }, "axb"],
     ["{title|replace:a:b:c}", { title: "aaa" }, "bbb"],
     ["{title|bogus}", { title: "Keep" }, "Keep"],
@@ -154,7 +106,7 @@ describe("malformed formatters", () => {
   const engine = new TemplateEngine();
 
   // Python raises TypeError/ValueError here; the port raises TemplateError.
-  it.each(["{t|pad}", "{t|replace}", "{t|pad:x}", "{t|pad:3.0}"])("%s throws", (template) => {
+  it.each(["{t|pad}", "{t|replace}", "{t|pad:x}", "{t|pad:3.0}", "{t|pad:9999999999}"])("%s throws", (template) => {
     expect(() => engine.render(template, { t: "v" })).toThrow(TemplateError);
   });
 

@@ -5,6 +5,7 @@
  * requires an identifying User-Agent header and allows one request per second.
  */
 
+import pkg from "../../package.json" with { type: "json" };
 import { ProviderError, RateLimitError } from "../errors";
 import {
   createAlbum,
@@ -52,7 +53,7 @@ export class MusicBrainzClient implements MusicProvider {
   static readonly BASE_URL = "https://musicbrainz.org/ws/2";
   static readonly PROVIDER_NAME = "musicbrainz";
   /** MusicBrainz requires an identifying User-Agent. */
-  static readonly USER_AGENT = "TidyTitles/0.1.0 (https://github.com/user/tidytitles)";
+  static readonly USER_AGENT = `TidyTitles/${pkg.version} (https://github.com/chrisoflaherty/TidyTitles)`;
 
   readonly rateLimitDelayMs: number;
   private readonly cache?: ResponseCache;
@@ -82,10 +83,7 @@ export class MusicBrainzClient implements MusicProvider {
   }
 
   private enqueue(endpoint: string, params: QueryParams): Promise<JsonObject> {
-    const run = this.queue.then(
-      () => this.requestNow(endpoint, params),
-      () => this.requestNow(endpoint, params),
-    );
+    const run = this.queue.then(() => this.requestNow(endpoint, params));
     this.queue = run.catch(() => undefined);
     return run;
   }
@@ -289,9 +287,6 @@ export function parseReleaseTracks(data: JsonObject): Track[] {
 export function parseRelease(data: JsonObject): Album {
   const artist = firstCreditedArtist(data, false);
 
-  let year: number | undefined;
-  if (truthy(data.date)) year = yearPrefix(data.date);
-
   let totalTracks: number | undefined = optionalNumber(data["track-count"]);
   if (!totalTracks) {
     for (const rawMedium of optionalArray(data.media, LABEL, "media")) {
@@ -304,7 +299,7 @@ export function parseRelease(data: JsonObject): Album {
     id: optionalString(data.id) ?? "",
     title: optionalString(data.title) ?? "",
     artist,
-    year,
+    year: yearPrefix(data.date),
     totalTracks,
   });
 }

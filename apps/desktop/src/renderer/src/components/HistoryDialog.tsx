@@ -6,8 +6,7 @@
  */
 
 import { useEffect, useState } from "react";
-import type { HistoryEntryView } from "../../../shared/ipc";
-import { getApi } from "../api";
+import type { HistoryEntryView, LastRenameInfo } from "../../../shared/ipc";
 import { baseName, formatCount, formatTimestamp, plural } from "../format";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
@@ -16,8 +15,30 @@ const HOW: Record<HistoryEntryView["transfer"], string> = {
   move: "Renamed",
   copy: "Copied",
   hardlink: "Hard linked",
-  mixed: "Renamed and copied",
+  mixed: "Mixed transfers",
 };
+
+export function UndoDescription({ entry }: { entry: LastRenameInfo }) {
+  const { transfer, files, operations } = entry;
+  const action = {
+    move: `Move ${plural(files, "file")} back to their original names`,
+    copy: `Delete the ${plural(files, "copy", "copies")} and keep the originals`,
+    hardlink: `Delete the ${plural(files, "hard link")} and keep the original names`,
+    mixed: `Restore renamed files and delete copies or hard links from this batch of ${plural(files, "file")}`,
+  }[transfer];
+  return (
+    <>
+      <p>{action}.</p>
+      <p className="muted">
+        {HOW[transfer]} {formatTimestamp(entry.timestamp)}.
+        {files > operations && ` This includes ${plural(files - operations, "associated file")}.`}
+      </p>
+      {(transfer === "copy" || transfer === "mixed") && (
+        <p className="muted small">A copy is deleted only if TidyTitles can verify that both it and the original are unchanged.</p>
+      )}
+    </>
+  );
+}
 
 export function HistoryDialog({
   onClose,
@@ -29,7 +50,7 @@ export function HistoryDialog({
   onUndo: (entry: HistoryEntryView) => void;
   busy: boolean;
 }) {
-  const api = getApi();
+  const api = window.tidytitles;
   const [entries, setEntries] = useState<HistoryEntryView[] | null>(null);
   const [confirming, setConfirming] = useState<HistoryEntryView | null>(null);
 
@@ -73,20 +94,12 @@ export function HistoryDialog({
     >
       {confirming ? (
         <div data-testid="history-confirm">
-          <p>
-            {confirming.transfer === "copy" || confirming.transfer === "hardlink"
-              ? `Delete the ${plural(confirming.files, confirming.transfer === "copy" ? "copy" : "link", confirming.transfer === "copy" ? "copies" : "links")} made`
-              : `Move ${plural(confirming.files, "file")} back to their original names`}{" "}
-            from {formatTimestamp(confirming.timestamp)}.
-          </p>
+          <UndoDescription entry={confirming} />
           {confirming.position > 0 && (
             <p className="muted">
               {plural(confirming.position, "later rename")} will stay as {confirming.position === 1 ? "it is" : "they are"}. Files they
               moved or replaced are left in place, and you’ll see which.
             </p>
-          )}
-          {(confirming.transfer === "copy" || confirming.transfer === "hardlink" || confirming.transfer === "mixed") && (
-            <p className="muted small">The originals are never touched. A copy that changed since is kept.</p>
           )}
         </div>
       ) : entries === null ? (

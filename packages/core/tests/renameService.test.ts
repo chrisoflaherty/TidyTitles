@@ -76,9 +76,9 @@ describe("movie flow", () => {
     const file = await touch(dir, MATRIX_FILE);
     const ops = await service({
       movieProvider: new FakeMovieProvider({ "The Matrix": [matrix] }),
-      templateEngine: new TemplateEngine({ movieTemplate: "{title} [{quality} {source} {group}]" }),
+      templateEngine: new TemplateEngine({ movieTemplate: "{title} [{quality} {source} {codec} {group}]" }),
     }).processFiles([file]);
-    expect(path.basename(ops[0]!.destination)).toBe("The Matrix [1080p Blu-ray SPARKS].mkv");
+    expect(path.basename(ops[0]!.destination)).toBe("The Matrix [1080p Blu-ray H.264 SPARKS].mkv");
   });
 
   it("uses the first result when there is no selection callback", async () => {
@@ -125,6 +125,24 @@ describe("TV flow", () => {
       kind: "episode",
       verificationStatus: "auto_matched",
     });
+  });
+
+  it("stops between parts of an aborted refetch and keeps the previous correction", async () => {
+    const controller = new AbortController();
+    const tv = new FakeTVProvider({ "Breaking Bad": [breakingBad] });
+    const lookup = vi.spyOn(tv, "getEpisode").mockImplementation(async () => {
+      controller.abort(new Error("stop"));
+      return pilot();
+    });
+    const svc = service({ tvProvider: tv });
+    const files = await svc.parseFiles([await touch(dir, "Breaking.Bad.S01E01E02.mkv")]);
+    files[0]!.matchedMetadata = pilot();
+    files[0]!.correction = { sequence: 1, customName: "Original" };
+    const before = structuredClone(files);
+    await expect(svc.fetchMetadata(files, { signal: controller.signal })).rejects.toThrow("stop");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(files).toEqual(before);
   });
 
   it("does not search when season or episode is missing", async () => {
@@ -181,6 +199,25 @@ describe("music flow", () => {
     }).processFiles([file], { forceType: "movie" });
     expect(movies.calls).toEqual([]);
     expect(ops[0]!.mediaFile.matchedMetadata?.kind).toBe("track");
+  });
+
+  it("does not start fetching album tracks after an abort during release search", async () => {
+    const controller = new AbortController();
+    const musicProvider = Object.assign(new FakeMusicProvider(), {
+      searchRelease: async () => {
+        controller.abort(new Error("stop"));
+        return [bohemian.album!];
+      },
+      getReleaseTracks: vi.fn(async () => [bohemian]),
+    });
+    const svc = service({
+      musicProvider,
+      musicParser: new FakeMusicParser({ "one.mp3": completeTags, "two.mp3": completeTags }),
+    });
+    const files = await svc.parseFiles([path.join(dir, "one.mp3"), path.join(dir, "two.mp3")]);
+    await expect(svc.fetchMetadata(files, { signal: controller.signal })).rejects.toThrow("stop");
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(musicProvider.getReleaseTracks).not.toHaveBeenCalled();
   });
 
   it("complete tags that MusicBrainz confirms are verified", async () => {
@@ -421,6 +458,32 @@ describe("unmatched files and errors", () => {
     expect(describeLookupError("string")).toEqual({ kind: "other", name: "Error", message: "string" });
   });
 
+  it.each([
+    [new ProviderError("offline"), "lookup_failed"],
+    [[], "no_match"],
+    [[matrix, matrixReloaded], "no_match"],
+    [[matrixReloaded], "pending"],
+  ] as const)("replaces old corrections and metadata on refetch with %j", async (result, status) => {
+    const file = await touch(dir, MATRIX_FILE);
+    const svc = service({
+      movieProvider: new FakeMovieProvider({ "The Matrix": result instanceof Error ? result : [...result] }),
+      selectionCallback: () => undefined,
+    });
+    const files = await svc.parseFiles([file]);
+    files[0]!.matchedMetadata = matrix;
+    files[0]!.correction = { customName: "My Matrix", sequence: 1 };
+    await svc.fetchMetadata(files);
+    expect(files[0]).not.toHaveProperty("correction");
+    const [op] = await svc.generatePreview(files);
+    expect(op!.skipReason ?? op!.status).toBe(status);
+    if (status === "pending") {
+      expect(op!.destination).toBe(path.join(dir, "The Matrix Reloaded (2003).mkv"));
+    } else {
+      expect(files[0]).not.toHaveProperty("matchedMetadata");
+      expect(op!.destination).toBe(file);
+    }
+  });
+
   it("clears an old lookup error when fetched again", async () => {
     const file = await touch(dir, MATRIX_FILE);
     let fail = true;
@@ -640,14 +703,18 @@ describe("conflict strategies", () => {
         conflictStrategy,
         fileRenamer: new FileRenamer({ overwrite: conflictStrategy === "overwrite" }),
       });
-      const ops = await svc.processFiles([a, b]);
-      expect(ops[0]!.status).toBe("pending");
+      const destinationDir = path.join(dir, "out");
+      const ops = await svc.processFiles([a, b], { destinationDir });
+      const destination = path.join(destinationDir, "The Matrix (1999).mkv");
+      expect(ops[0]).toMatchObject({ status: "pending", destination });
       expect(ops[1]).toMatchObject({
         status: "skipped",
         skipReason: "duplicate_destination",
-        destination: b,
+        source: b,
+        destination,
       });
       await svc.executeRename(ops);
+      expect(await readFile(destination, "utf8")).toBe(MATRIX_FILE);
       expect(existsSync(b)).toBe(true);
     },
   );

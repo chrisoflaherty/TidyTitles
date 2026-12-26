@@ -6,8 +6,3 @@ declare global {
     readonly tidytitles: TidyTitlesApi;
   }
 }
-
-/** The preload API. Tests replace `window.tidytitles` with a fake. */
-export function getApi(): TidyTitlesApi {
-  return window.tidytitles;
-}

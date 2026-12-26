@@ -219,6 +219,51 @@ describe("temporary download names", () => {
 });
 
 describe("no loops", () => {
+  it("notices a new file replacing a handled path between scans", async () => {
+    const watcher = create();
+    await watcher.start();
+    const file = fs.write(at("Movie.mkv"), 10);
+    await watcher.markHandled([file]);
+    fs.write(file, 10); // Same size and timestamp, different inode.
+    await watcher.rescanNow();
+    await clock.advance(SETTLE);
+    expect(readyPaths()).toEqual([file]);
+    watcher.stop();
+  });
+
+  it("acknowledges only the queued file when a replacement arrives before the batch returns", async () => {
+    const watcher = create();
+    await watcher.start();
+    const file = fs.write(at("Movie.mkv"), 10);
+    await watcher.rescanNow();
+    await clock.advance(SETTLE);
+    fs.write(file, 20);
+    await watcher.markHandled([file]);
+    await watcher.rescanNow();
+    await clock.advance(SETTLE);
+    expect(readyPaths()).toEqual([file, file]);
+    expect(ready[0]!.identity).not.toEqual(ready[1]!.identity);
+    watcher.stop();
+  });
+
+  it("refreshes history just before handoff even without another rescan", async () => {
+    let recorded = false;
+    let known = false;
+    const watcher = create({
+      beforeScan: async () => { known = recorded; },
+      isKnown: () => known,
+    });
+    await watcher.start();
+    const file = fs.write(at("Movie.mkv"), 10);
+    await watcher.rescanNow();
+    expect(ofType("arriving")).toEqual([{ type: "arriving", path: file }]);
+    recorded = true;
+    await clock.advance(SETTLE + 1_000);
+    expect(ready).toEqual([]);
+    expect(watcher.counts()).toMatchObject({ queued: 0, arriving: 0 });
+    watcher.stop();
+  });
+
   it("never hands on a file again after it was handled, under any name", async () => {
     const watcher = create();
     await watcher.start();
@@ -265,6 +310,28 @@ describe("no loops", () => {
 });
 
 describe("real life", () => {
+  it("delivers on resume after a pause during the companion check", async () => {
+    const watcher = create();
+    await watcher.start();
+    const file = fs.write(at("Movie.mkv"), 10);
+    await watcher.rescanNow();
+    const readdir = fs.readdir.bind(fs);
+    fs.readdir = async (dir) => {
+      const entries = await readdir(dir);
+      watcher.stop();
+      return entries;
+    };
+    await clock.advance(SETTLE);
+    expect(watcher.isRunning).toBe(false);
+    expect(watcher.counts()).toMatchObject({ arriving: 1, queued: 0 });
+    expect(ready).toEqual([]);
+    fs.readdir = readdir;
+    await watcher.start();
+    await clock.advance(SETTLE);
+    expect(readyPaths()).toEqual([file]);
+    watcher.stop();
+  });
+
   it("survives a watched folder that disappears and comes back", async () => {
     const watcher = create({ pollingRescanMs: 5_000 });
     fs.write(at("Before.2001.mkv"), 1_000);
@@ -343,15 +410,19 @@ describe("real life", () => {
     watcher.stop();
   });
 
-  it("reports a file it cannot examine", async () => {
+  it("reports an unreadable file once and resumes settling when it becomes readable", async () => {
     const watcher = create();
     await watcher.start();
     const file = fs.write(at("Locked.2010.mkv"), 1_000);
     fs.errors.set(file, "EACCES");
     fs.fire(file);
-    await clock.advance(SETTLE * 2);
+    await clock.advance(60_000);
     expect(ready).toEqual([]);
     expect(ofType("unreadable").map((e) => e.path)).toEqual([file]);
+    fs.errors.delete(file);
+    await watcher.rescanNow();
+    await clock.advance(SETTLE);
+    expect(readyPaths()).toEqual([file]);
     watcher.stop();
   });
 

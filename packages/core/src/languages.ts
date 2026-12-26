@@ -95,8 +95,7 @@ export function metadataLanguageName(code: string): string {
 export function tvdbLanguageCode(code: string): string {
   const listed = findMetadataLanguage(code);
   if (listed) return listed.tvdb;
-  if (/^zh-(?:TW|HK|MO)$/.test(code)) return "zhtw";
-  if (code === "pt-BR") return "pt";
+  if (code === "zh-HK" || code === "zh-MO") return "zhtw";
   return TVDB_BY_LANGUAGE[code.slice(0, 2)] ?? "eng";
 }
 

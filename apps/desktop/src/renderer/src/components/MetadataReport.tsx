@@ -14,7 +14,8 @@ import type {
   TransferMode,
 } from "@tidytitles/core";
 import type { RenameMetadataReport, UndoItemView } from "../../../shared/ipc";
-import { formatCount, plural } from "../format";
+import { plural } from "../format";
+import { SummaryRow } from "./SummaryRow";
 
 const MUSIC_EXTENSIONS = /\.(mp3|flac|m4a|ogg|oga|opus|wav|aiff|wma|aac|ape)$/i;
 
@@ -105,36 +106,11 @@ export function MetadataResultList({ report }: { report: RenameMetadataReport })
   return (
     <div className="metadata-result" data-testid="rename-metadata">
       <dl className="summary">
-        {report.musicTags && (
-          <div className="summary-row tone-text-success">
-            <dt>Tags written</dt>
-            <dd data-testid="tags-written">{formatCount(tagged.length)}</dd>
-          </div>
-        )}
-        {unchanged.length > 0 && (
-          <div className="summary-row">
-            <dt>Tags already right</dt>
-            <dd>{formatCount(unchanged.length)}</dd>
-          </div>
-        )}
-        {tagProblems.length > 0 && (
-          <div className="summary-row tone-text-warning">
-            <dt>Tags not written</dt>
-            <dd>{formatCount(tagProblems.length)}</dd>
-          </div>
-        )}
-        {report.nfo && (
-          <div className="summary-row tone-text-success">
-            <dt>NFO files written</dt>
-            <dd data-testid="nfo-written">{formatCount(nfoWritten.length)}</dd>
-          </div>
-        )}
-        {nfoSkipped.length > 0 && (
-          <div className="summary-row tone-text-warning">
-            <dt>NFO files not written</dt>
-            <dd>{formatCount(nfoSkipped.length)}</dd>
-          </div>
-        )}
+        {report.musicTags && <SummaryRow label="Tags written" value={tagged.length} tone="success" testId="tags-written" />}
+        {unchanged.length > 0 && <SummaryRow label="Tags already right" value={unchanged.length} />}
+        {tagProblems.length > 0 && <SummaryRow label="Tags not written" value={tagProblems.length} tone="warning" />}
+        {report.nfo && <SummaryRow label="NFO files written" value={nfoWritten.length} tone="success" testId="nfo-written" />}
+        {nfoSkipped.length > 0 && <SummaryRow label="NFO files not written" value={nfoSkipped.length} tone="warning" />}
       </dl>
       {(tagged.length > 0 || tagProblems.length > 0 || nfoSkipped.length > 0) && (
         <ul className="failure-list metadata-list" data-testid="metadata-details">
@@ -171,18 +147,8 @@ export function MetadataUndoList({ items }: { items: readonly UndoItemView[] }) 
   return (
     <div className="metadata-result" data-testid="undo-metadata">
       <dl className="summary">
-        {(restored > 0 || notRestored.length > 0) && (
-          <div className="summary-row">
-            <dt>Tags put back</dt>
-            <dd>{formatCount(restored)}</dd>
-          </div>
-        )}
-        {created.length > 0 && (
-          <div className="summary-row">
-            <dt>NFO files removed</dt>
-            <dd>{formatCount(removed)}</dd>
-          </div>
-        )}
+        {(restored > 0 || notRestored.length > 0) && <SummaryRow label="Tags put back" value={restored} />}
+        {created.length > 0 && <SummaryRow label="NFO files removed" value={removed} />}
       </dl>
       {(notRestored.length > 0 || kept.length > 0) && (
         <ul className="failure-list metadata-list">

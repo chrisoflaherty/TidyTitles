@@ -1,5 +1,3 @@
-/** `rename PATH`: look up metadata and rename media files. */
-
 import { statSync } from "node:fs";
 import path from "node:path";
 import {
@@ -166,6 +164,8 @@ function showResults(ui: Ui, operations: PlannedOperation[]): void {
   for (const op of operations) {
     if (op.status === "failed") {
       ui.print(`  ${c.red("Error:")} ${base(op.source)}: ${op.errorMessage ?? "unknown error"}`);
+    } else if (op.status === "completed" && op.errorMessage) {
+      ui.print(`  ${c.yellow("Warning:")} ${base(op.source)}: ${op.errorMessage}`);
     }
   }
 }
@@ -278,7 +278,7 @@ export async function renameCommand(
   if (!json) ui.print(`Found ${c.cyan(formatCount(files.length))} file(s) to process.`);
 
   const progress = ui.progress;
-  const operations = await raceAbort(
+  let operations = await raceAbort(
     session.plan(files, {
       signal,
       progressCallback: (current, total, message) => progress.update(message, current, total),
@@ -287,13 +287,7 @@ export async function renameCommand(
   );
   progress.clear();
 
-  if (corrections) {
-    const corrected = await corrections.afterPlan(
-      operations,
-      options.output ? path.resolve(options.output) : undefined,
-    );
-    operations.splice(0, operations.length, ...corrected);
-  }
+  if (corrections) operations = await corrections.afterPlan(operations);
 
   if (!autoSelect && !ctx.stdinIsTTY) {
     for (const op of operations) {
@@ -346,15 +340,24 @@ export async function renameCommand(
 
   // Renaming is not interrupted halfway, not even by a second Ctrl+C: Ctrl+C
   // takes effect once it is done and the history (for undo) has been saved.
-  result.historySaved = await uninterruptible(async () => {
+  const historyFailure = await uninterruptible(async () => {
     await session.execute(operations, progress.callback());
     progress.clear();
-    return session.saveHistory(operations);
+    try {
+      result.historySaved = await session.saveHistory(operations);
+    } catch (error) {
+      return { error };
+    }
   });
 
   if (!json) {
     showResults(ui, operations);
     showMetadataResults(ui, operations, false);
+  }
+  if (historyFailure) {
+    ui.note("Files were renamed, but the undo history could not be saved.");
+    finish(operations, EXIT_ERROR);
+    throw historyFailure.error;
   }
   if (signal?.aborted) throw new CancelledError();
 

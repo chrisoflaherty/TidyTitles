@@ -62,7 +62,6 @@ export function UpdateDialog({ state, sinceCheckId, busy, onClose, onRestart, on
   );
 
   switch (status.kind) {
-    case "idle":
     case "checking":
       body = (
         <>

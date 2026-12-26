@@ -1,19 +1,15 @@
 /** `rename --order` and `--language`, with the real TMDB client on a scripted fetch. */
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createSandbox, runIn, strip, touch, writeKeys, type Sandbox } from "./helpers";
+import { beforeEach, describe, expect, it } from "vitest";
+import { createTestSandbox, runIn, strip, touch, writeKeys, type Sandbox } from "./helpers";
 
 let sb: Sandbox;
 const requests: URL[] = [];
 
 beforeEach(async () => {
-  sb = await createSandbox();
+  sb = await createTestSandbox();
   requests.length = 0;
   await writeKeys(sb.configDir, { tmdb: "tmdb-secret-key", tvdb: "" });
-});
-
-afterEach(async () => {
-  await sb.cleanup();
 });
 
 /** TMDB with one show (two seasons) and no episode groups. */

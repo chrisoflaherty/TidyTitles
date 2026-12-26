@@ -6,18 +6,15 @@
  */
 
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import electronPath from "electron";
 import { readTags } from "@tidytitles/core";
-import { _electron, type ElectronApplication, type Page } from "playwright-core";
+import type { ElectronApplication, Page } from "playwright-core";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { AUDIO_FIXTURES, SHOTS, cleanup, createConfig, launchApp, screenshotThemes, stubOpenDialog } from "./harness";
 
-const APP_DIR = path.resolve(import.meta.dirname, "..");
-const MAIN = path.join(APP_DIR, "out-e2e", "main", "index.js");
-const SHOTS = process.env.TIDYTITLES_SCREENSHOT_DIR ?? path.join(APP_DIR, "out-e2e", "screenshots");
-const FLAC = path.resolve(APP_DIR, "../../packages/core/tests/fixtures/audio/tagged.flac");
+const FLAC = path.join(AUDIO_FIXTURES, "tagged.flac");
 
 let tmp: string;
 let configDir: string;
@@ -25,58 +22,22 @@ let inbox: string;
 let electronApp: ElectronApplication;
 let page: Page;
 
-const KEYS = '[api]\ntmdb_api_key = "e2e-not-a-real-key"\ntvdb_api_key = "e2e-not-a-real-key"\n';
 const SONG = "Daft Punk - One More Time.flac";
 
-async function stubOpenDialog(paths: string[]) {
-  await electronApp.evaluate(({ dialog }, filePaths) => {
-    dialog.showOpenDialog = (async () => ({ canceled: false, filePaths })) as typeof dialog.showOpenDialog;
-  }, paths);
-}
-
-async function shoot(name: string) {
-  for (const theme of ["light", "dark"] as const) {
-    await electronApp.evaluate(({ nativeTheme }, t) => {
-      nativeTheme.themeSource = t;
-    }, theme);
-    await page.waitForFunction((t) => window.matchMedia("(prefers-color-scheme: dark)").matches === (t === "dark"), theme);
-    await page.waitForTimeout(150);
-    await page.screenshot({ path: path.join(SHOTS, `${name}-${theme}.png`) });
-  }
-  await electronApp.evaluate(({ nativeTheme }) => {
-    nativeTheme.themeSource = "light";
-  });
-}
+const shoot = (name: string) => screenshotThemes(electronApp, page, name, { waitForLight: false });
 
 beforeAll(async () => {
   tmp = await mkdtemp(path.join(os.tmpdir(), "tidytitles-e2e-metadata-"));
-  configDir = path.join(tmp, "config");
+  configDir = await createConfig(tmp);
   inbox = path.join(tmp, "Inbox");
-  for (const d of [configDir, inbox, SHOTS]) await mkdir(d, { recursive: true });
-  await writeFile(path.join(configDir, "config.toml"), KEYS);
+  for (const d of [inbox, SHOTS]) await mkdir(d, { recursive: true });
   await copyFile(FLAC, path.join(inbox, SONG));
   await writeFile(path.join(inbox, "Inception.2010.720p.WEB-DL.mkv"), "INCEPTION");
 
-  electronApp = await _electron.launch({
-    executablePath: electronPath as unknown as string,
-    args: [MAIN],
-    cwd: APP_DIR,
-    colorScheme: null,
-    env: { ...process.env, TIDYTITLES_E2E: "1", TIDYTITLES_CONFIG_DIR: configDir, ELECTRON_RUN_AS_NODE: "" },
-  });
-  page = await electronApp.firstWindow();
-  await electronApp.evaluate(({ BrowserWindow }) => {
-    const win = BrowserWindow.getAllWindows()[0]!;
-    win.setContentSize(1180, 720);
-    win.center();
-  });
-  await page.waitForSelector(".app:not(.app-loading)");
+  ({ electronApp, page } = await launchApp(configDir));
 }, 60_000);
 
-afterAll(async () => {
-  await electronApp?.close();
-  if (tmp) await rm(tmp, { recursive: true, force: true });
-});
+afterAll(() => cleanup(electronApp, tmp));
 
 describe("writing tags and NFO files", () => {
   it("turns both on in Settings", async () => {
@@ -94,7 +55,7 @@ describe("writing tags and NFO files", () => {
   });
 
   it("says in the confirmation what will be written", async () => {
-    await stubOpenDialog([inbox]);
+    await stubOpenDialog(electronApp, [inbox]);
     await page.getByTestId("add-folder").click();
     await page.getByTestId("file-row").nth(1).waitFor();
     await page.getByTestId("fetch").click();

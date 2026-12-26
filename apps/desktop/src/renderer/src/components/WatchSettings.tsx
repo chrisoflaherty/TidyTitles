@@ -10,7 +10,6 @@ import {
   WATCH_MODE_CHOICES,
   type EditableSettings,
 } from "../../../shared/ipc";
-import { getApi } from "../api";
 import { formatCount } from "../format";
 
 type Mode = (typeof WATCH_MODE_CHOICES)[number];
@@ -36,7 +35,7 @@ export function WatchSettings({
   draft: EditableSettings;
   update: (fn: (d: EditableSettings) => EditableSettings) => void;
 }) {
-  const api = getApi();
+  const api = window.tidytitles;
   const settleId = useId();
   const watch = draft.watch;
   const setWatch = (patch: Partial<EditableSettings["watch"]>) => update((d) => ({ ...d, watch: { ...d.watch, ...patch } }));

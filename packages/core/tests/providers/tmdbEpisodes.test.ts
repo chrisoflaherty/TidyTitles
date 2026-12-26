@@ -5,9 +5,9 @@
 
 import { describe, expect, it } from "vitest";
 import { EpisodeOrderUnavailableError } from "../../src/errors";
-import { cacheKey } from "../../src/providers/cache";
 import { isPlaceholderEpisodeName, TMDBClient, type TMDBClientOptions } from "../../src/providers/tmdb";
 import { mockFetch, queryOf, type RecordedRequest, type Route } from "./mock-fetch";
+import { testCache } from "./test-cache";
 
 const KEY = "v3-key";
 
@@ -19,7 +19,6 @@ interface TmdbEp {
 
 /** Seasons by language ("en-US" is the fallback); episode groups by type. */
 function tmdb(options: {
-  show?: Record<string, unknown>;
   seasons: Record<number, { air_date?: string; episodes: Record<string, TmdbEp[]> }>;
   groups?: Array<{ type: number; episode_count?: number; groups: Array<{ name: string; order: number; episodes: Array<{ season_number: number; episode_number: number; order: number }> }> }>;
 }) {
@@ -34,7 +33,6 @@ function tmdb(options: {
       air_date: s.air_date,
       episode_count: (s.episodes["en-US"] ?? Object.values(s.episodes)[0] ?? []).length,
     })),
-    ...options.show,
   };
   const routes: Route[] = [
     { path: "/3/tv/1", reply: { json: show } },
@@ -79,13 +77,20 @@ const eps = (count: number, prefix: string, start = "2010-01-01"): TmdbEp[] =>
 
 describe("TMDB metadata language", () => {
   it("sends the language with every request and keys the cache by it", async () => {
-    const { fetch, requests } = tmdb({ seasons: { 1: { episodes: { "de-DE": eps(2, "Folge Name ") } } } });
-    const episode = await client(fetch, { language: "de-DE" }).getEpisode(1, 1, 2);
-    expect(episode?.title).toBe("Folge Name 2");
-    expect(requests.every((r) => queryOf(r).language === "de-DE")).toBe(true);
-    expect(cacheKey("tmdb", "/tv/1/season/1", { language: "de-DE" })).not.toBe(
-      cacheKey("tmdb", "/tv/1/season/1", { language: "en-US" }),
-    );
+    const cache = testCache();
+    const { fetch, requests } = tmdb({
+      seasons: { 1: { episodes: { "de-DE": eps(2, "Folge Name "), "en-US": eps(2, "Title ") } } },
+    });
+    const lookup = (language: string) => client(fetch, { cache, language }).getEpisode(1, 1, 2);
+    expect((await lookup("de-DE"))?.title).toBe("Folge Name 2");
+    expect((await lookup("en-US"))?.title).toBe("Title 2");
+    expect((await lookup("de-DE"))?.title).toBe("Folge Name 2");
+    expect(paths(requests)).toEqual([
+      "/3/tv/1?language=de-DE",
+      "/3/tv/1/season/1?language=de-DE",
+      "/3/tv/1?language=en-US",
+      "/3/tv/1/season/1?language=en-US",
+    ]);
   });
 
   it("falls back to the English name for a missing or placeholder episode name", async () => {
@@ -124,6 +129,8 @@ describe("TMDB metadata language", () => {
 
   it("recognizes generated episode names", () => {
     expect(isPlaceholderEpisodeName("Episode 5", 5)).toBe(true);
+    expect(isPlaceholderEpisodeName("Episode No. 5", 5)).toBe(true);
+    expect(isPlaceholderEpisodeName("Episodio N. 5", 5)).toBe(true);
     expect(isPlaceholderEpisodeName("Folge 5", 5)).toBe(true);
     expect(isPlaceholderEpisodeName("Épisode 05", 5)).toBe(true);
     expect(isPlaceholderEpisodeName("第5話", 5)).toBe(true);
@@ -220,6 +227,35 @@ describe("TMDB episode orders", () => {
     expect(paths(requests).filter((p) => p.startsWith("/3/tv/episode_group/"))).toEqual([
       "/3/tv/episode_group/g1?language=en-US",
     ]);
+  });
+
+  it("retries failed detail requests on the same client", async () => {
+    let shows = 0;
+    let listings = 0;
+    const { fetch } = mockFetch([
+      { path: "/3/tv/1", reply: () => ++shows === 1 ? { status: 503 } : { json: { id: 1, name: "Show" } } },
+      {
+        path: "/3/tv/1/season/1",
+        reply: () => ++listings === 1 ? { status: 503 } : { json: { episodes: eps(1, "Title ") } },
+      },
+    ]);
+    const c = client(fetch);
+    expect(await c.getShow(1)).toBeUndefined();
+    expect(await c.getEpisode(1, 1, 1)).toBeUndefined();
+    expect((await c.getEpisode(1, 1, 1))?.title).toBe("Title 1");
+    expect([shows, listings]).toEqual([2, 2]);
+  });
+
+  it("propagates failed DVD group requests and retries before declaring a missing order", async () => {
+    let calls = 0;
+    const { fetch } = mockFetch([
+      { path: "/3/tv/1", reply: { json: { id: 1, name: "Show" } } },
+      { path: "/3/tv/1/episode_groups", reply: () => ++calls === 1 ? { status: 503 } : { json: { results: [] } } },
+    ]);
+    const c = client(fetch, { episodeOrder: "dvd" });
+    await expect(c.getEpisode(1, 1, 1)).rejects.toThrow("TMDB API error: 503");
+    await expect(c.getEpisode(1, 1, 1)).rejects.toBeInstanceOf(EpisodeOrderUnavailableError);
+    expect(calls).toBe(2);
   });
 
   it("reports a show without a DVD group as order_unavailable", async () => {

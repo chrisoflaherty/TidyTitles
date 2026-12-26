@@ -13,7 +13,7 @@
 
 import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { _electron, type ElectronApplication } from "playwright-core";
@@ -26,9 +26,9 @@ import {
   createTrack,
   parseSettings,
 } from "@tidytitles/core";
-import type { TidyTitlesApi } from "../src/shared/ipc";
+import { APP_DIR, AUDIO_FIXTURES, cleanup, createConfig } from "./harness";
 
-const FLAC = path.resolve(import.meta.dirname, "../../../packages/core/tests/fixtures/audio/tagged.flac");
+const FLAC = path.join(AUDIO_FIXTURES, "tagged.flac");
 
 /** Rename `source` with tag writing on (core from source) and record it in `configDir`'s history. */
 async function taggedRename(configDir: string, source: string): Promise<void> {
@@ -52,59 +52,32 @@ async function taggedRename(configDir: string, source: string): Promise<void> {
   if (ops[0]!.metadataWrites?.tags?.status !== "written") throw new Error("tags were not written");
 }
 
-declare global {
-  interface Window {
-    readonly tidytitles: TidyTitlesApi;
-  }
-}
-
-const APP_DIR = path.resolve(import.meta.dirname, "..");
+const override = process.env.TIDYTITLES_PACKAGED_APP;
+const macDir = process.arch === "x64" ? "mac" : `mac-${process.arch}`;
 const EXECUTABLE =
-  process.env.TIDYTITLES_PACKAGED_APP ??
-  path.join(APP_DIR, "release", `mac-${process.arch}`, "TidyTitles.app", "Contents", "MacOS", "TidyTitles");
-
-/** A minimal MP3: an ID3v2.3 tag (title, artist) followed by silent MPEG frames. */
-function taggedMp3(title: string, artist: string): Buffer {
-  const frame = (id: string, text: string) => {
-    const body = Buffer.concat([Buffer.from([0x03]), Buffer.from(text, "utf8")]); // UTF-8 encoding byte
-    const header = Buffer.alloc(10);
-    header.write(id, 0, "latin1");
-    header.writeUInt32BE(body.length, 4);
-    return Buffer.concat([header, body]);
-  };
-  const frames = Buffer.concat([frame("TIT2", title), frame("TPE1", artist)]);
-  const size = frames.length;
-  const syncsafe = Buffer.from([(size >> 21) & 0x7f, (size >> 14) & 0x7f, (size >> 7) & 0x7f, size & 0x7f]);
-  const id3 = Buffer.concat([Buffer.from("ID3"), Buffer.from([0x03, 0x00, 0x00]), syncsafe, frames]);
-  // MPEG-1 Layer III, 128 kbps, 44.1 kHz frames (417 bytes each).
-  const mpegFrame = Buffer.alloc(417);
-  mpegFrame.set([0xff, 0xfb, 0x90, 0x64]);
-  return Buffer.concat([id3, ...Array.from({ length: 8 }, () => mpegFrame)]);
-}
+  override ?? path.join(APP_DIR, "release", macDir, "TidyTitles.app", "Contents", "MacOS", "TidyTitles");
 
 let app: ElectronApplication | undefined;
 let tmp: string | undefined;
-afterAll(async () => {
-  await app?.close();
-  if (tmp) await rm(tmp, { recursive: true, force: true });
-});
+afterAll(() => cleanup(app, tmp));
 
-describe.skipIf(!existsSync(EXECUTABLE))("packaged app", () => {
+describe.skipIf(override === undefined && !existsSync(EXECUTABLE))("packaged app", () => {
   it("starts and runs core inside the package", async () => {
+    if (!existsSync(EXECUTABLE)) throw new Error("TIDYTITLES_PACKAGED_APP not found: " + EXECUTABLE);
     tmp = await mkdtemp(path.join(os.tmpdir(), "tidytitles-packaged-"));
-    const configDir = path.join(tmp, "config");
+    const userData = path.join(tmp, "electron-user-data");
     const media = path.join(tmp, "media");
-    await mkdir(configDir, { recursive: true });
+    await mkdir(userData);
     await mkdir(media, { recursive: true });
-    await writeFile(
-      path.join(configDir, "config.toml"),
+    const configDir = await createConfig(
+      tmp,
       '[templates]\nmusic = "{artist} - {title}"\n\n[api]\ntmdb_api_key = "packaged-test-not-a-key"\n\n[behavior]\nconflict_resolution = "auto_version"\n',
     );
-    await writeFile(path.join(media, "track01.mp3"), taggedMp3("Packaged Song", "TidyTitles Band"));
+    await copyFile(path.join(AUDIO_FIXTURES, "tagged.mp3"), path.join(media, "track01.mp3"));
 
     app = await _electron.launch({
       executablePath: EXECUTABLE,
-      args: [],
+      args: [`--user-data-dir=${userData}`],
       colorScheme: null,
       // No update checks: a test never contacts the network.
       env: { ...process.env, TIDYTITLES_CONFIG_DIR: configDir, TIDYTITLES_DISABLE_UPDATES: "1", ELECTRON_RUN_AS_NODE: "" },
@@ -112,6 +85,9 @@ describe.skipIf(!existsSync(EXECUTABLE))("packaged app", () => {
     const page = await app.firstWindow();
     await page.waitForSelector(".app:not(.app-loading)");
     expect(await app.evaluate(({ app: a }) => [a.isPackaged, a.getName()])).toEqual([true, "TidyTitles"]);
+
+    const profile = await app.evaluate(({ app }) => app.getPath("userData"));
+    expect(await realpath(profile)).toBe(await realpath(userData));
 
     const result = await page.evaluate(async (dir) => {
       const api = window.tidytitles;
@@ -132,8 +108,8 @@ describe.skipIf(!existsSync(EXECUTABLE))("packaged app", () => {
     // music-metadata read the ID3 tags.
     expect(result.fetched.kind).toBe("done");
     const op = result.state.operations![0]!;
-    expect(op.mediaFile.parsedMusicInfo).toMatchObject({ source: "tags", title: "Packaged Song", artist: "TidyTitles Band" });
-    expect(op.destination.endsWith("TidyTitles Band - Packaged Song.mp3")).toBe(true);
+    expect(op.mediaFile.parsedMusicInfo).toMatchObject({ source: "tags", title: "Wrong Title", artist: "Somebody" });
+    expect(op.destination.endsWith("Somebody - Wrong Title.mp3")).toBe(true);
     // The CLI bundle is packaged, so the menu item is enabled.
     const cliEnabled = await app.evaluate(({ Menu }) => Menu.getApplicationMenu()?.getMenuItemById("installCli")?.enabled);
     expect(cliEnabled).toBe(true);

@@ -89,7 +89,6 @@ export class MemoryFs implements WatchFileSystem {
   watchThrows: string | undefined;
   /** Counts of calls, to check that a big folder is not examined over and over. */
   statCalls = 0;
-  readdirCalls = 0;
   private nextIno = 100;
   private clock: { now(): number };
 
@@ -169,7 +168,6 @@ export class MemoryFs implements WatchFileSystem {
   }
 
   async readdir(dir: string): Promise<WatchDirEntry[]> {
-    this.readdirCalls += 1;
     const d = this.norm(dir);
     const code = this.errors.get(d);
     if (code) throw coded(code, d);

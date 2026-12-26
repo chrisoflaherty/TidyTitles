@@ -29,7 +29,6 @@ function indicator(state: UpdateState | null, over: Partial<UpdateIndicatorProps
 }
 
 function dialog(state: UpdateState, over: Partial<UpdateDialogProps> = {}) {
-  createFakeApi();
   const props: UpdateDialogProps = {
     state,
     sinceCheckId: 0,
@@ -180,7 +179,7 @@ describe("update wording", () => {
   it("summarizes the state for the settings tab", () => {
     expect(updateSummary(updateState())).toMatch(/download in the background/);
     expect(updateSummary(updateState({ capability: { kind: "manual", reason: "notAppImage" } }))).toMatch(/AppImage/);
-    expect(updateSummary(updateState({ status: { kind: "downloading", version: NEW, percent: 1234 } }))).toContain("1,234%");
+    expect(updateSummary(updateState({ status: { kind: "downloading", version: NEW, percent: 100 } }))).toContain("100%");
   });
 });
 
@@ -208,6 +207,18 @@ describe("App: update flow", () => {
     act(() => emit(EVENTS.updateState, updateState({ status: { kind: "ready", version: NEW }, manual: true, checkId: 1 })));
     await userEvent.click(screen.getByTestId("update-restart"));
     expect(api.restartToUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ kind: "upToDate" }, "TidyTitles is up to date."],
+    [{ kind: "error", error: "offline" }, "Couldn’t check for updates."],
+    [{ kind: "unsupported", version: NEW, reason: "unsigned" }, `TidyTitles ${NEW} is available.`],
+  ] as const)("reports %j when the menu joins an existing check", async (status, text) => {
+    const { emit } = await renderApp({}, updateState({ status: { kind: "checking" }, checkId: 4 }));
+    act(() => emit(EVENTS.menuCommand, "checkForUpdates"));
+    expect(screen.getByTestId("update-dialog").textContent).toContain("Checking for updates…");
+    act(() => emit(EVENTS.updateState, updateState({ status, manual: true, checkId: 4 })));
+    expect(screen.getByTestId("update-dialog").textContent).toContain(text);
   });
 
   it("confirms before restarting when files are in the list", async () => {

@@ -39,7 +39,7 @@ import { isCaseOnlyRename } from "./renamer";
 import type { RenameSession } from "./session";
 import type { WatchReviewReason } from "./watchEvents";
 import type { WatchMode } from "./watchConfig";
-import { fileIdentity, type ReadyFile, type WatchFileSystem, nodeWatchFileSystem } from "./watcher";
+import { fileIdentity, type ReadyFile, type WatchFileSystem, type WatchStat, nodeWatchFileSystem } from "./watcher";
 
 /** What happened to one file of a batch. */
 export type WatchFileOutcome =
@@ -58,6 +58,8 @@ export interface WatchBatchResult {
   operations: PlannedOperation[];
   /** Operations saved to the history (automatic renames, one entry per batch). */
   historySaved: number;
+  /** Renames completed but could not be recorded for undo. */
+  historyError?: string;
   coverArt: string[];
 }
 
@@ -105,11 +107,10 @@ const UNAMBIGUOUS = new Set(["auto_matched", "verified", "from_provider"]);
  */
 export function automaticBlocker(op: PlannedOperation): WatchReviewReason | undefined {
   if (op.lookupError) return "lookup_failed";
+  if (op.mediaFile.selectionSkipped) return "several_matches";
   if (op.status !== "pending") {
-    if (op.mediaFile.selectionSkipped) return "several_matches";
     return (op.skipReason && SKIP_REVIEW[op.skipReason]) ?? "not_renamable";
   }
-  if (op.mediaFile.selectionSkipped) return "several_matches";
   const metadata = op.mediaFile.matchedMetadata;
   if (!metadata) return "no_match";
   if (metadata.verificationStatus === "unverified") return "unverified";
@@ -140,9 +141,8 @@ async function nameTaken(source: string, destination: string): Promise<boolean> 
 /**
  * Look up a batch of finished files and, in automatic mode, rename the
  * unambiguous ones. The session's selection callback is replaced by one
- * that never chooses. Throws only when `signal` aborts; any other failure
- * of the whole batch (an output folder missing, an unexpected error) makes
- * every file "retry".
+ * that never chooses. Planning failures are retryable. After execution,
+ * report any failure to save the history alongside the actual outcomes.
  */
 export async function processWatchBatch(
   session: RenameSession,
@@ -156,10 +156,10 @@ export async function processWatchBatch(
   const result: WatchBatchResult = { outcomes, operations: [], historySaved: 0, coverArt: [] };
 
   // Still the same file that finished arriving?
-  const current = async (file: ReadyFile): Promise<"same" | "changed" | "gone"> => {
+  const current = async (file: ReadyFile): Promise<WatchStat | "changed" | "gone"> => {
     try {
       const s = await fs.stat(file.path);
-      return fileIdentity(s) === file.identity ? "same" : "changed";
+      return s.kind === "file" && fileIdentity(s) === file.identity ? s : "changed";
     } catch {
       return "gone";
     }
@@ -167,10 +167,12 @@ export async function processWatchBatch(
 
   const lookup: ReadyFile[] = [];
   for (const file of files) {
+    options.signal?.throwIfAborted();
     const state = await current(file);
-    if (state === "same") lookup.push(file);
+    if (typeof state !== "string") lookup.push(file);
     else outcomes.push({ path: file.path, result: state });
   }
+  options.signal?.throwIfAborted();
   if (lookup.length === 0) return result;
 
   // Nobody is asked anything: several results always means "skip".
@@ -189,8 +191,14 @@ export async function processWatchBatch(
     return result;
   }
   result.operations = operations;
+  options.signal?.throwIfAborted();
 
   const byPath = new Map(lookup.map((f) => [f.path, f]));
+  // The planner skips later claims. In automatic mode the first claimant
+  // must wait for the user too.
+  const conflicts = new Set(operations
+    .filter((op) => op.skipReason === "duplicate_destination")
+    .map((op) => path.normalize(op.destination)));
   const eligible: PlannedOperation[] = [];
   for (const op of operations) {
     const error = op.lookupError;
@@ -202,6 +210,10 @@ export async function processWatchBatch(
     if (blocker) {
       const message = WITH_MESSAGE.has(blocker) ? op.errorMessage : undefined;
       outcomes.push({ path: op.source, result: "review", reason: blocker, operation: op, ...(message ? { message } : {}) });
+      continue;
+    }
+    if (options.mode === "automatic" && conflicts.has(path.normalize(op.destination))) {
+      outcomes.push({ path: op.source, result: "review", reason: "conflict", operation: op });
       continue;
     }
     if (samePath(op.source, op.destination)) {
@@ -218,9 +230,10 @@ export async function processWatchBatch(
   // Automatic: check the disk once more, right before renaming.
   const toRename: PlannedOperation[] = [];
   for (const op of eligible) {
+    options.signal?.throwIfAborted();
     const file = byPath.get(op.source)!;
     const state = await current(file);
-    if (state !== "same") {
+    if (typeof state === "string") {
       outcomes.push({ path: op.source, result: state });
       continue;
     }
@@ -243,13 +256,23 @@ export async function processWatchBatch(
       outcomes.push({ path: op.source, result: "changed" });
       continue;
     }
+    // A later file's checks and transfers can take time. FileRenamer
+    // verifies this fingerprint again at the individual transfer.
+    const { dev, ino, size, mtimeNs } = state;
+    op.expectedSource = { dev, ino, size, mtimeNs };
     toRename.push(op);
   }
+  options.signal?.throwIfAborted();
   if (toRename.length === 0) return result;
 
   await guard(async () => {
+    options.signal?.throwIfAborted();
     await session.execute(toRename);
-    result.historySaved = await session.saveHistory(toRename);
+    try {
+      result.historySaved = await session.saveHistory(toRename);
+    } catch (error) {
+      result.historyError = error instanceof Error ? error.message : String(error);
+    }
   });
   if (session.coverArtEnabled && toRename.some((op) => op.status === "completed")) {
     try {
@@ -265,7 +288,9 @@ export async function processWatchBatch(
     else if (op.status === "skipped") {
       outcomes.push({ path: op.source, result: "review", reason: (op.skipReason && SKIP_REVIEW[op.skipReason]) ?? "not_renamable", operation: op, ...(op.errorMessage ? { message: op.errorMessage } : {}) });
     } else {
-      outcomes.push({ path: op.source, result: "review", reason: "rename_failed", operation: op, message: op.errorMessage ?? "Unknown error" });
+      const state = await current(byPath.get(op.source)!);
+      if (typeof state === "string") outcomes.push({ path: op.source, result: state });
+      else outcomes.push({ path: op.source, result: "review", reason: "rename_failed", operation: op, message: op.errorMessage ?? "Unknown error" });
     }
   }
   return result;

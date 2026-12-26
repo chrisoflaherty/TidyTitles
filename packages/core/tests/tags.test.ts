@@ -14,7 +14,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { copyFile, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { parseFile } from "music-metadata";
@@ -127,7 +127,7 @@ function oggAudio(buf: Buffer, headerPackets: number): Buffer {
   let current: Buffer[] = [];
   let offset = 0;
   for (;;) {
-    const page = parsePage(buf, offset, offset);
+    const page = parsePage(buf, offset);
     if (!page) break;
     let at = 0;
     for (const size of page.lacing) {
@@ -161,6 +161,7 @@ describe.each(ALL)("%s", (name) => {
 
     await applyTagChanges(file, () => allFields(NEW));
 
+    expect(await readdir(dir)).toEqual([name]);
     const after = await readFile(file);
     expect(audioOf(name, after).equals(audioOf(name, before))).toBe(true);
     expect(audioOf(name, after).length).toBeGreaterThan(0);
@@ -177,11 +178,9 @@ describe.each(ALL)("%s", (name) => {
     expect(mm.common.disk).toEqual({ no: 1, of: 2 });
     expect(mm.common.year).toBe(1999);
     expect(mm.common.genre).toEqual(["Jazz"]);
-    // Duration and stream properties read the same.
     expect(mm.format.codec).toBe(mmBefore.format.codec);
     expect(mm.format.sampleRate).toBe(mmBefore.format.sampleRate);
     expect(mm.format.numberOfChannels).toBe(mmBefore.format.numberOfChannels);
-    // Artwork is untouched.
     expect(mm.common.picture?.map((p) => Buffer.from(p.data).toString("hex"))).toEqual(
       mmBefore.common.picture?.map((p) => Buffer.from(p.data).toString("hex")),
     );
@@ -199,7 +198,6 @@ describe.each(ALL)("%s", (name) => {
 
     const restored = await readFile(file);
     expect((await readTags(file)).values).toEqual(before.values);
-    expect(audioOf(name, restored).equals(audioOf(name, original))).toBe(true);
     expect(restored.equals(original)).toBe(true);
   });
 
@@ -212,11 +210,23 @@ describe.each(ALL)("%s", (name) => {
       expect(after.raw[field].map((b) => b.toString("hex"))).toEqual(before.raw[field].map((b) => b.toString("hex")));
     }
   });
+});
 
-  it("leaves no temporary file behind", async () => {
+describe("repeated fields", () => {
+  it.each(["tagged.mp3", "tagged.m4a", "tagged.flac"])("replaces duplicates once in the first position and restores them in %s", async (name) => {
     const file = await fixture(name);
-    await applyTagChanges(file, () => allFields(NEW));
-    expect(await readdir(dir)).toEqual([name]);
+    const { raw } = await readTags(file);
+    const title = raw.title[0]!;
+    await applyTagChanges(file, () => ({ title: { kind: "raw", entries: [title, title] } }));
+    const original = await readFile(file);
+    const { before } = await applyTagChanges(file, () => allFields({ title: "Replacement" }));
+    const after = await readFile(file);
+    const rewritten = await readTags(file);
+    expect(rewritten.raw.title).toHaveLength(1);
+    expect(after.indexOf(rewritten.raw.title[0]!)).toBe(original.indexOf(title));
+    expect(JSON.stringify((await parseFile(file)).native)).toContain("keep me");
+    await applyTagChanges(file, () => ({ title: { kind: "raw", entries: before.raw.title } }), { targetRegionSize: before.regionSize });
+    expect((await readFile(file)).equals(original)).toBe(true);
   });
 });
 
@@ -246,6 +256,23 @@ describe("safe writing", () => {
     ).rejects.toBeInstanceOf(RewriteError);
     expect(await readFile(file, "utf8")).toBe("someone else's data");
     expect(await readdir(dir)).toEqual(["tagged.flac"]);
+  });
+
+  it("does not publish or clean up a replacement of the verified temporary file", async () => {
+    const file = await fixture("tagged.mp3");
+    const original = await readFile(file);
+    let tempPath = "";
+    await expect(applyTagChanges(file, () => allFields(NEW), {
+      hooks: {
+        beforeReplace: async (temp) => {
+          tempPath = temp;
+          await rename(temp, path.join(dir, "moved"));
+          await writeFile(temp, "belongs to someone else");
+        },
+      },
+    })).rejects.toMatchObject({ reason: "changed_during_write" });
+    expect(await readFile(tempPath, "utf8")).toBe("belongs to someone else");
+    expect(await readFile(file)).toEqual(original);
   });
 
   it("keeps the file's permissions", async () => {
@@ -310,30 +337,33 @@ describe("layouts that are refused", () => {
 });
 
 describe("Ogg header pages that grow", () => {
-  it.each(["tagged.ogg", "tagged.opus"])("renumbers the later pages of %s and keeps every audio packet", async (name) => {
+  // Computed with a separate bit-at-a-time CRC-32 implementation (polynomial 0x04c11db7).
+  it.each([
+    ["tagged.ogg", [0xf516974c, 0xa55d6212, 0xad48fa84, 0x04df2435, 0xc46fa53c, 0xe9b1df08]],
+    ["tagged.opus", [0x794a7de5, 0x178e4e68, 0x126b070c, 0xbbfcd9bd, 0x6520a9b4, 0x17b33d19]],
+  ] as const)("renumbers the later pages of %s and keeps every audio packet", async (name, crcs) => {
     const file = await fixture(name);
     const before = await readFile(file);
     // A title long enough that the comment header needs more pages.
     const long = "x".repeat(200_000);
-    await applyTagChanges(file, () => ({ title: { kind: "value", values: { title: long } } }));
+    const { before: tags } = await applyTagChanges(file, () => allFields({ title: long }));
     const after = await readFile(file);
     expect(audioOf(name, after).equals(audioOf(name, before))).toBe(true);
-    // Every page checksum and sequence number is valid.
     let offset = 0;
     let seq = 0;
     for (;;) {
-      const page = parsePage(after, offset, offset);
+      const page = parsePage(after, offset);
       if (!page) break;
       expect(page.seq).toBe(seq);
-      const copy = Buffer.from(after.subarray(offset, offset + page.length));
-      const crc = copy.readUInt32LE(22);
-      const { sealPage } = await import("../src/tags/ogg");
-      expect(sealPage(copy).readUInt32LE(22)).toBe(crc);
+      expect(after.readUInt32LE(offset + 22)).toBe(crcs[seq]);
       seq += 1;
       offset += page.length;
     }
     expect(offset).toBe(after.length);
+    expect(seq).toBe(crcs.length);
     expect((await parseFile(file)).common.title).toBe(long);
+    await applyTagChanges(file, () => ({ title: { kind: "raw", entries: tags.raw.title } }), { targetRegionSize: tags.regionSize });
+    expect((await readFile(file)).equals(before)).toBe(true);
   });
 });
 

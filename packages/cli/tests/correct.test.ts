@@ -1,4 +1,5 @@
 import { readdir } from "node:fs/promises";
+import path from "node:path";
 import {
   createEpisode,
   createMovie,
@@ -7,13 +8,13 @@ import {
   type TVProvider,
   type TVShow,
 } from "@tidytitles/core";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   FakeMovieProvider,
   FakePrompter,
   FakeTVProvider,
   MATRIX_FILE,
-  createSandbox,
+  createTestSandbox,
   matrix,
   matrixReloaded,
   runIn,
@@ -26,12 +27,8 @@ import {
 let sb: Sandbox;
 
 beforeEach(async () => {
-  sb = await createSandbox();
+  sb = await createTestSandbox();
   await writeKeys(sb.configDir, { tmdb: "tmdb-secret-key", tvdb: "tvdb-secret-key" });
-});
-
-afterEach(async () => {
-  await sb.cleanup();
 });
 
 const revolutions = createMovie({ id: 605, title: "The Matrix Revolutions", originalTitle: "The Matrix Revolutions", year: 2003 });
@@ -120,6 +117,22 @@ describe("searching with different words", () => {
     const inputs = prompter.calls.filter((c) => c.kind === "input").map((c) => c.message);
     expect(inputs.slice(4)).toEqual(["Show title:", "Year (optional):", "Season:", "Episode:"]);
     expect(r.stdout).toContain("(skipped: no match)");
+  });
+
+  it("keeps an edited episode number when the selected show was among the original options", async () => {
+    await touch(sb.media, "The.Office.S01E01.mkv");
+    const tv = new EpisodeTV(
+      { "The Office": [officeUK, officeUS], "Office US": [officeUS] },
+      { [officeUS.id]: usEpisodes },
+    );
+    const prompter = new FakePrompter([], ["search", 0], ["Office US", "", "", "2"]);
+    const output = path.join(sb.root, "output");
+    const r = await rename([sb.media, "-n", "-o", output, "--json"], { prompter, stdinIsTTY: true }, { tv });
+    expect(r.code).toBe(0);
+    expect(JSON.parse(r.stdout).operations[0]).toMatchObject({
+      destination: path.join(output, "The Office (US) - S01E02 - Diversity Day.mkv"),
+      correction: "chosen",
+    });
   });
 
   it("gives a chosen show to the other episodes with the same parsed title", async () => {

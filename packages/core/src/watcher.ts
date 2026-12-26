@@ -168,7 +168,7 @@ export interface FolderWatcherOptions {
   statConcurrency?: number;
   /** Files known from elsewhere (the rename history): never handed on. */
   isKnown?: (identity: string, filePath: string) => boolean;
-  /** Called before each rescan (to refresh what `isKnown` knows); errors are ignored. */
+  /** Refreshes `isKnown` before each rescan and handoff. Errors are ignored. */
   beforeScan?: () => Promise<void>;
   fs?: WatchFileSystem;
   clock?: WatchClock;
@@ -194,9 +194,8 @@ type Stage =
 interface Tracked {
   stage: Stage;
   root: string;
-  size?: string;
-  mtimeNs?: string;
-  /** When its size or modification time last changed (or it was first seen). */
+  identity?: string;
+  /** When the identity last changed (or the file was first seen). */
   changedAt: number;
 }
 
@@ -400,6 +399,14 @@ export class FolderWatcher {
   async markHandled(paths: readonly string[]): Promise<void> {
     await this.mapLimited(paths, async (p) => {
       const abs = path.resolve(p);
+      const tracked = this.files.get(abs);
+      if (tracked?.stage === "queued" && tracked.identity) {
+        // A replacement may already be at the original path. Acknowledge
+        // only the identity handed to the batch.
+        this.handled.add(tracked.identity);
+        tracked.stage = "handled";
+        return;
+      }
       try {
         const s = await this.fs.stat(abs);
         if (s.kind === "file") this.handled.add(fileIdentity(s));
@@ -421,8 +428,7 @@ export class FolderWatcher {
     const t = this.files.get(path.resolve(filePath));
     if (!t) return;
     t.stage = "arriving";
-    t.size = undefined;
-    t.mtimeNs = undefined;
+    t.identity = undefined;
     t.changedAt = this.clock.now();
     this.scheduleCheck();
   }
@@ -465,17 +471,13 @@ export class FolderWatcher {
     this.scheduleScan(root, root.polling || !root.handle ? this.pollingRescanMs : this.rescanMs);
   }
 
-  private onFsEvent(root: RootState): void {
-    this.scheduleScan(root, this.eventDelayMs);
-  }
-
   private ensureWatch(root: RootState): void {
     if (root.handle || !this.running) return;
     try {
       root.handle = this.fs.watch(
         root.folder,
         { recursive: this.options.recursive },
-        () => this.onFsEvent(root),
+        () => this.scheduleScan(root, this.eventDelayMs),
         (error) => {
           // The watch stopped (folder deleted, Windows EPERM, inotify limits):
           // rescans continue; the next one tries to watch again.
@@ -487,7 +489,6 @@ export class FolderWatcher {
       );
       root.polling = false;
     } catch (error) {
-      root.polling = true;
       this.reportPolling(root, errorMessage(error));
     }
   }
@@ -524,37 +525,40 @@ export class FolderWatcher {
     this.scheduleCheck();
   }
 
-  private async scanRoot(root: RootState): Promise<void> {
+  private async refreshKnown(): Promise<void> {
     try {
       await this.options.beforeScan?.();
     } catch {
       // Only a hint: scanning goes on without it.
     }
-    let rootStat: WatchStat | undefined;
-    let problem: unknown;
+  }
+
+  private rootFailure(root: RootState, code: string, error?: unknown): void {
+    root.handle?.close();
+    root.handle = undefined;
+    if (GONE.has(code)) {
+      if (root.status !== "missing") {
+        root.status = "missing";
+        this.emit({ type: "folder_missing", folder: root.folder });
+      }
+    } else if (root.status !== "error" || root.errorCode !== code) {
+      root.status = "error";
+      root.errorCode = code;
+      this.emit({ type: "folder_error", folder: root.folder, code, message: errorMessage(error) });
+    }
+  }
+
+  private async scanRoot(root: RootState): Promise<void> {
+    await this.refreshKnown();
+    let rootStat: WatchStat;
     try {
       rootStat = await this.fs.stat(root.folder);
     } catch (error) {
-      problem = error;
-    }
-    if (!this.running) return;
-
-    if (!rootStat || rootStat.kind !== "directory") {
-      const code = rootStat ? "ENOTDIR" : errorCode(problem);
-      root.handle?.close();
-      root.handle = undefined;
-      if (GONE.has(code)) {
-        if (root.status !== "missing") {
-          root.status = "missing";
-          this.emit({ type: "folder_missing", folder: root.folder });
-        }
-      } else if (root.status !== "error" || root.errorCode !== code) {
-        root.status = "error";
-        root.errorCode = code;
-        this.emit({ type: "folder_error", folder: root.folder, code, message: errorMessage(problem) });
-      }
+      if (this.running) this.rootFailure(root, errorCode(error), error);
       return;
     }
+    if (!this.running) return;
+    if (rootStat.kind !== "directory") return this.rootFailure(root, "ENOTDIR");
 
     const wasAway = root.status === "missing" || root.status === "error";
     // Files found at the first scan, or when a folder comes back, are existing.
@@ -563,7 +567,6 @@ export class FolderWatcher {
     const seen = new Set<string>();
     const fresh: string[] = [];
     const dirs = [root.folder];
-    let rootReadable = true;
     while (dirs.length > 0) {
       const dir = dirs.shift()!;
       let entries: WatchDirEntry[];
@@ -572,20 +575,8 @@ export class FolderWatcher {
         this.reportedErrors.delete(dir);
       } catch (error) {
         const code = errorCode(error);
-        if (dir === root.folder) {
-          rootReadable = false;
-          if (GONE.has(code)) {
-            if (root.status !== "missing") {
-              root.status = "missing";
-              this.emit({ type: "folder_missing", folder: root.folder });
-            }
-          } else if (root.status !== "error" || root.errorCode !== code) {
-            root.status = "error";
-            root.errorCode = code;
-            this.emit({ type: "folder_error", folder: root.folder, code, message: errorMessage(error) });
-          }
-          break;
-        }
+        if (!this.running) return;
+        if (dir === root.folder) return this.rootFailure(root, code, error);
         if (!GONE.has(code) && !this.reportedErrors.has(dir)) {
           this.reportedErrors.add(dir);
           this.emit({ type: "folder_error", folder: dir, code, message: errorMessage(error) });
@@ -608,15 +599,18 @@ export class FolderWatcher {
           if (!finalName || !this.isMedia(finalName)) continue;
           seen.add(full);
           if (!this.files.has(full)) {
-            this.files.set(full, { stage: baseline ? "existing" : "temporary", root: root.folder, changedAt: this.clock.now() });
+            this.files.set(full, { stage: "temporary", root: root.folder, changedAt: this.clock.now() });
             if (!baseline) this.emit({ type: "temporary", path: full, finalName });
           }
           continue;
         }
         if (!this.isMedia(entry.name)) continue;
         seen.add(full);
-        if (this.files.has(full)) continue;
-        if (baseline) {
+        const tracked = this.files.get(full);
+        // A download may replace a handled file between scans without ever
+        // leaving a gap in the directory listing. Retry unreadable files too.
+        if (tracked && tracked.stage !== "handled" && tracked.stage !== "unreadable") continue;
+        if (baseline && !tracked) {
           this.files.set(full, { stage: "existing", root: root.folder, changedAt: this.clock.now() });
           continue;
         }
@@ -627,12 +621,6 @@ export class FolderWatcher {
     // New files are examined together, a few at a time (thousands may arrive at once).
     await this.mapLimited(fresh, (full) => this.noticeNewFile(full, root.folder));
     if (!this.running) return;
-
-    if (!rootReadable) {
-      root.handle?.close();
-      root.handle = undefined;
-      return;
-    }
 
     // Forget what is no longer there.
     for (const [p, t] of this.files) {
@@ -655,27 +643,32 @@ export class FolderWatcher {
     return this.options.extensions.has(path.extname(name).toLowerCase());
   }
 
-  /** A media file not seen before: examine it and start waiting for it to finish. */
+  private alreadyHandled(identity: string, filePath: string): boolean {
+    if (this.handled.has(identity)) return true;
+    if (!this.options.isKnown?.(identity, filePath)) return false;
+    this.handled.add(identity);
+    return true;
+  }
+
+  /** Check a new or previously handled path for an arrival. */
   private async noticeNewFile(full: string, root: string): Promise<void> {
     let s: WatchStat;
     try {
       s = await this.fs.stat(full);
     } catch (error) {
       const code = errorCode(error);
-      if (GONE.has(code)) return;
+      if (GONE.has(code) || this.files.get(full)?.stage === "unreadable") return;
       this.files.set(full, { stage: "unreadable", root, changedAt: this.clock.now() });
       this.emit({ type: "unreadable", path: full, code, message: errorMessage(error) });
       return;
     }
     if (s.kind !== "file") return;
     const identity = fileIdentity(s);
-    if (this.handled.has(identity) || this.options.isKnown?.(identity, full)) {
-      // Renamed by TidyTitles (here, in the other front end, or by undo): not new.
-      this.handled.add(identity);
+    if (this.alreadyHandled(identity, full)) {
       this.files.set(full, { stage: "handled", root, changedAt: this.clock.now() });
       return;
     }
-    this.files.set(full, { stage: "arriving", root, size: s.size, mtimeNs: s.mtimeNs, changedAt: this.clock.now() });
+    this.files.set(full, { stage: "arriving", root, identity, changedAt: this.clock.now() });
     this.emit({ type: "arriving", path: full });
   }
 
@@ -696,53 +689,57 @@ export class FolderWatcher {
     return this.roots.find((r) => r.folder === folder)?.status === "ok";
   }
 
+  /** Check the same conditions before and after reading companion names. */
+  private async settledFile(p: string, now: number): Promise<ReadyFile | undefined> {
+    const t = this.files.get(p);
+    if (t?.stage !== "arriving" || !this.rootOk(t.root)) return;
+    let s: WatchStat;
+    try {
+      s = await this.fs.stat(p);
+    } catch (error) {
+      const code = errorCode(error);
+      if (this.files.get(p) !== t) return;
+      if (!GONE.has(code)) {
+        t.stage = "unreadable";
+        this.emit({ type: "unreadable", path: p, code, message: errorMessage(error) });
+      } else if (!(await this.rootPresent(t.root))) {
+        // The whole folder may be gone (unplugged): let the rescan decide.
+        const root = this.roots.find((r) => r.folder === t.root);
+        if (root) this.scheduleScan(root, 0);
+      } else if (this.files.get(p) === t) {
+        this.files.delete(p);
+        this.emit({ type: "gone", path: p });
+      }
+      return;
+    }
+    if (this.files.get(p) !== t || t.stage !== "arriving") return;
+    const identity = fileIdentity(s);
+    if (s.kind !== "file" || identity !== t.identity || isFinderBusyDate(s.birthtimeMs)) {
+      t.identity = identity;
+      t.changedAt = now;
+      return;
+    }
+    if (now - t.changedAt >= this.options.settleMs) return { path: p, identity };
+  }
+
   private async check(): Promise<void> {
     if (!this.running || this.checking) return;
     this.checking = true;
     try {
       const now = this.clock.now();
-      const candidates: string[] = [];
-      const arriving = [...this.files].filter(([, t]) => t.stage === "arriving" && this.rootOk(t.root));
-      await this.mapLimited(arriving, async ([p, t]) => {
-        let s: WatchStat;
-        try {
-          s = await this.fs.stat(p);
-        } catch (error) {
-          const code = errorCode(error);
-          if (this.files.get(p) !== t) return;
-          if (GONE.has(code)) {
-            // The whole folder may be gone (unplugged): keep the file and let the rescan decide.
-            if (!(await this.rootPresent(t.root))) {
-              const root = this.roots.find((r) => r.folder === t.root);
-              if (root) this.scheduleScan(root, 0);
-              return;
-            }
-            this.files.delete(p);
-            this.emit({ type: "gone", path: p });
-          } else {
-            t.stage = "unreadable";
-            this.emit({ type: "unreadable", path: p, code, message: errorMessage(error) });
-          }
-          return;
-        }
-        if (this.files.get(p) !== t || t.stage !== "arriving") return;
-        if (s.size !== t.size || s.mtimeNs !== t.mtimeNs || isFinderBusyDate(s.birthtimeMs)) {
-          t.size = s.size;
-          t.mtimeNs = s.mtimeNs;
-          t.changedAt = now;
-          return;
-        }
-        if (now - t.changedAt >= this.options.settleMs) candidates.push(p);
+      const byDir = new Map<string, string[]>();
+      const arriving = [...this.files].filter(([, t]) => t.stage === "arriving");
+      await this.mapLimited(arriving, async ([p]) => {
+        if (!(await this.settledFile(p, now))) return;
+        const dir = path.dirname(p);
+        const paths = byDir.get(dir);
+        if (paths) paths.push(p);
+        else byDir.set(dir, [p]);
       });
       if (!this.running) return;
 
       // A companion such as "X.mkv.part" next to the file: still arriving.
-      const ready: ReadyFile[] = [];
-      const byDir = new Map<string, string[]>();
-      for (const p of candidates) {
-        const dir = path.dirname(p);
-        byDir.set(dir, [...(byDir.get(dir) ?? []), p]);
-      }
+      const ready: string[] = [];
       for (const [dir, paths] of byDir) {
         let names: Set<string>;
         try {
@@ -757,18 +754,10 @@ export class FolderWatcher {
             t.changedAt = now;
             continue;
           }
-          t.stage = "queued";
-          ready.push({ path: p, identity: fileIdentity({ dev: "", ino: "", size: t.size!, mtimeNs: t.mtimeNs! }) });
+          ready.push(p);
         }
       }
-      if (ready.length > 0) {
-        // The full identity (with device and inode) is read once more on hand-over.
-        const full = await this.withIdentity(ready);
-        if (full.length > 0 && this.running) {
-          this.emit({ type: "ready", paths: full.map((f) => f.path) });
-          this.options.onReady(full);
-        }
-      }
+      if (this.running && ready.length > 0) await this.deliver(ready);
     } finally {
       this.checking = false;
     }
@@ -783,24 +772,32 @@ export class FolderWatcher {
     }
   }
 
-  private async withIdentity(files: ReadyFile[]): Promise<ReadyFile[]> {
-    const out: ReadyFile[] = [];
-    await this.mapLimited(files, async (f) => {
-      const t = this.files.get(f.path);
-      try {
-        const s = await this.fs.stat(f.path);
-        if (t && (s.size !== t.size || s.mtimeNs !== t.mtimeNs)) {
-          this.resettle(f.path);
-          return;
-        }
-        out.push({ path: f.path, identity: fileIdentity(s) });
-      } catch {
-        this.files.delete(f.path);
-        this.emit({ type: "gone", path: f.path });
-      }
+  private async deliver(paths: string[]): Promise<void> {
+    await this.refreshKnown();
+    const checked: ReadyFile[] = [];
+    const now = this.clock.now();
+    await this.mapLimited(paths, async (p) => {
+      const file = await this.settledFile(p, now);
+      if (file) checked.push(file);
     });
-    // Hand files on in a stable order.
-    return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    if (!this.running) return;
+
+    // No awaits between marking a file queued and delivering it. A pause
+    // during any earlier read leaves it arriving for the next check.
+    const ready = checked.filter(({ path, identity }) => {
+      const t = this.files.get(path);
+      if (t?.stage !== "arriving" || t.identity !== identity) return false;
+      if (this.alreadyHandled(identity, path)) {
+        t.stage = "handled";
+        return false;
+      }
+      t.stage = "queued";
+      return true;
+    });
+    if (ready.length === 0) return;
+    ready.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    this.emit({ type: "ready", paths: ready.map((f) => f.path) });
+    this.options.onReady(ready);
   }
 
   private async mapLimited<T>(items: readonly T[], fn: (item: T) => Promise<void>): Promise<void> {

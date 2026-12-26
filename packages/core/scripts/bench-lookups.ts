@@ -14,7 +14,7 @@
  * order, and German titles (TVDB and TMDB).
  */
 
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createParsedMusicInfo, type ParsedMusicInfo } from "../src/models";
@@ -348,7 +348,6 @@ async function main(): Promise<void> {
     const dir = await mkdtemp(path.join(os.tmpdir(), "tidytitles-bench-"));
     try {
       const mediaDir = path.join(dir, "media");
-      const { mkdir } = await import("node:fs/promises");
       await mkdir(mediaDir);
       const files = await Promise.all(
         scenario.files.map(async (name) => {

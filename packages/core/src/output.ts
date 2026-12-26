@@ -129,13 +129,17 @@ export async function checkOutputFolder(
   let isDir: boolean | undefined;
   try {
     isDir = statSync(folder).isDirectory();
-  } catch {
-    isDir = undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") {
+      const reason = code === "ENOTDIR" ? "not_directory" : "not_writable";
+      throw new OutputFolderError(reason, folder, kind, { cause: error });
+    }
+    if (!create) throw new OutputFolderError("missing", folder, kind, { cause: error });
+    if (dryRun) return;
   }
   if (isDir === false) throw new OutputFolderError("not_directory", folder, kind);
   if (isDir === undefined) {
-    if (!create) throw new OutputFolderError("missing", folder, kind);
-    if (dryRun) return;
     try {
       await mkdir(folder, { recursive: true });
     } catch (error) {
@@ -167,11 +171,13 @@ export async function checkOutputFolders(
   for (const op of operations) {
     if (op.status !== "pending") continue;
     const kind = outputKindFor(op.mediaFile.matchedMetadata);
-    const folder = outputDirFor(plan, kind);
-    if (folder && !used.has(folder)) used.set(folder, plan.override ? undefined : kind);
+    const folder = op.outputOverride ?? outputDirFor(plan, kind);
+    // A configured mount must already exist even if another operation explicitly targets it.
+    if (folder && !used.has(folder)) used.set(folder, undefined);
+    if (folder && !op.outputOverride && !plan.override) used.set(folder, kind);
   }
   for (const [folder, kind] of used) {
-    await checkOutputFolder(folder, kind, { create: folder === plan.override, dryRun: options.dryRun });
+    await checkOutputFolder(folder, kind, { create: kind === undefined, dryRun: options.dryRun });
   }
 }
 

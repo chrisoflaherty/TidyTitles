@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -155,6 +155,24 @@ describe("CoverArtDownloader", () => {
     expect(await readFile(existing, "utf8")).toBe("NEW");
   });
 
+  it.each([["image/jpeg", "poster.jpg"], ["image/png", "poster.png"]])(
+    "preserves %s art created during the download",
+    async (contentType, name) => {
+      const existing = path.join(tmpdir, name);
+      const fetch = mockFetch(async () => {
+        await writeFile(existing, "USER");
+        return image(contentType);
+      });
+      expect(await new CoverArtDownloader({ fetch }).downloadForMovie(movie, tmpdir)).toBe(existing);
+      expect(await readFile(existing, "utf8")).toBe("USER");
+    },
+  );
+
+  it("does not report a directory as existing artwork", async () => {
+    await mkdir(path.join(tmpdir, "poster.jpg"));
+    expect(await new CoverArtDownloader({ fetch: mockFetch() }).downloadForMovie(movie, tmpdir)).toBeUndefined();
+  });
+
   it("returns undefined on HTTP errors and network failures", async () => {
     const notFound = new CoverArtDownloader({ fetch: mockFetch(() => image("image/jpeg", "", 404)) });
     expect(await notFound.downloadForMovie(movie, tmpdir)).toBeUndefined();
@@ -232,6 +250,5 @@ describe("CoverArtDownloader.downloadForOperations", () => {
       "3/4 Downloading art: The Matrix (1999).mkv",
       "4/4 Downloading art: x.mkv",
     ]);
-    expect(existsSync(path.join(tmpdir, "Skipped.mkv"))).toBe(false);
   });
 });

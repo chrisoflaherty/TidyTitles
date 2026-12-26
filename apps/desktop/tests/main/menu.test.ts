@@ -88,6 +88,6 @@ describe("application menu", () => {
     expect(
       commandEnabled({ ...base, plan: "planned", operations: [{ status: "pending" }] } as unknown as AppState).rename,
     ).toBe(true);
-    expect(commandEnabled({ ...base, lastRename: { timestamp: "", operations: 1, files: 1 } }).undo).toBe(true);
+    expect(commandEnabled({ ...base, lastRename: { timestamp: "", operations: 1, files: 1, transfer: "move" } }).undo).toBe(true);
   });
 });

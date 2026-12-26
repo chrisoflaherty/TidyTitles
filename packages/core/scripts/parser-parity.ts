@@ -19,13 +19,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { GuessItParser } from "../src/parser";
-import type { ParsedInfo } from "../src/models";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
 const argValue = (flag: string): string | undefined => {
   const i = args.indexOf(flag);
-  return i === -1 ? undefined : args[i + 1];
+  if (i === -1) return undefined;
+  const value = args[i + 1];
+  if (!value || value.startsWith("--")) throw new Error(`Missing value for ${flag}`);
+  return value;
 };
 
 const corpusPath = argValue("--corpus") ?? path.join(here, "parser-corpus.txt");
@@ -52,9 +54,11 @@ const FIELDS = [
 type Field = (typeof FIELDS)[number];
 const KEY_FIELDS: readonly Field[] = ["mediaType", "title", "year", "season", "episode"];
 
-const fields: Field[] = argValue("--fields")
-  ? (argValue("--fields")!.split(",") as Field[])
-  : [...FIELDS];
+const requested = argValue("--fields")?.split(",").map((field) => field.trim());
+const fields = new Set(requested ?? FIELDS);
+for (const field of fields) {
+  if (!FIELDS.some((known) => known === field)) throw new Error(`Unknown field: ${field}`);
+}
 
 const names = readFileSync(corpusPath, "utf8")
   .split("\n")
@@ -87,16 +91,16 @@ const fmt = (v: unknown): string => (v === undefined || v === null ? "-" : JSON.
 
 names.forEach((name, i) => {
   const py = expected[i]!;
-  const ts = parser.parse(name) as unknown as Record<string, unknown>;
+  const ts = parser.parse(name);
   const diffs: string[] = [];
   let keyOk = true;
-  for (const field of fields) {
+  for (const field of FIELDS) {
     const a = py[field] ?? undefined;
-    const b = (ts as Partial<ParsedInfo> & Record<string, unknown>)[field] ?? undefined;
+    const b = ts[field];
     if (a === b || (Array.isArray(a) && JSON.stringify(a) === JSON.stringify(b))) {
       agree[field] = (agree[field] ?? 0) + 1;
     } else {
-      diffs.push(`    ${field.padEnd(13)} guessit=${fmt(a)}  ts=${fmt(b)}`);
+      if (fields.has(field)) diffs.push(`    ${field.padEnd(13)} guessit=${fmt(a)}  ts=${fmt(b)}`);
       if (KEY_FIELDS.includes(field)) keyOk = false;
     }
   }

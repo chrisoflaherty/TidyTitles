@@ -348,12 +348,12 @@ Use **History** in the app (or **Rename** → **Rename History…**), or `tidyti
 Undo found a file at the renamed path but did not touch it, because:
 
 - **it was replaced or changed after the rename**: another file now has that name (for example, a later rename put a different file there), or a copy was edited. Undo only moves back, or deletes, the exact file the rename produced.
-- **the original is gone**: undoing a copy or hard link deletes it, which would lose your only copy if the original was deleted or its drive is not connected. Reconnect the drive and undo again; the entry stays in the history.
+- **The original is missing, changed, or could not be verified.** Reconnect the original drive and try again. If the original was edited or replaced, the source was a symbolic link, or the entry predates original fingerprints for copies, compare the files manually before deleting anything.
 - **a later rename touched it** (renames recorded by versions before 0.2, which could not tell files apart): undo the later rename first.
 
 ### Undoing a copy left the original
 
-That is intended: undoing a copy or hard link deletes the copy or link and never touches the original.
+Undo removes a copy only when both it and the original match their recorded fingerprints. It removes a hard link only when both names still point to the same recorded file. The original stays in place.
 
 ## Configuration
 
@@ -371,7 +371,7 @@ Saving rewrites the whole file in a fixed layout, without comments or unknown ke
 
 ### The rename history is in use by another TidyTitles process
 
-The CLI and the app take turns writing `history.json`, using a lock file. If one process crashed while holding it, the lock is ignored after 30 seconds. If the message persists, make sure no other TidyTitles is running and delete `history.json.lock` from the settings folder.
+The CLI and the app take turns writing `history.json`, using a lock directory. After 30 seconds, TidyTitles checks whether the owner has exited before clearing a stale lock. If the message persists, make sure no other TidyTitles is running and delete `history.json.lock` from the settings folder.
 
 ## Desktop app
 

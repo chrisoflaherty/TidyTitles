@@ -4,9 +4,10 @@ Prints one JSON object per line with ParsedInfo fields in camelCase, so the
 TypeScript parity script can compare them. Used by parser-parity.ts.
 
 The mapping from guessit's result to the first eleven fields is the one the
-original Python app used (its GuessItParser): the first of several episodes
-or seasons, `screen_size` as quality, `video_codec` as codec, `release_group`
-as group. Needs the `guessit` package.
+original Python app used (its GuessItParser), except we retain mixed seasons
+so a false match on the first season is visible. The first episode,
+`screen_size` as quality, `video_codec` as codec, and `release_group` as group
+match the original. Needs the `guessit` package.
 """
 
 import json
@@ -22,7 +23,7 @@ HDR_OTHER = ("HDR10", "Dolby Vision")
 
 
 def first(value):
-    """guessit returns a list for several episodes or seasons: take the first."""
+    """guessit returns a list for several episodes: take the first."""
     if isinstance(value, list):
         return value[0] if value else None
     return value
@@ -49,7 +50,7 @@ for line in sys.stdin:
         "rawFilename": name,
         "title": result.get("title", ""),
         "year": result.get("year"),
-        "season": first(result.get("season")),
+        "season": result.get("season"),
         "episode": first(result.get("episode")),
         "episodeTitle": result.get("episode_title"),
         "mediaType": MEDIA_TYPES.get(result.get("type"), "unknown"),
