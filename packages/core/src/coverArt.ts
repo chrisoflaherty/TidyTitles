@@ -9,7 +9,7 @@ import { statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathStem, pathSuffix } from "./associatedFiles";
-import { Limiter, mapConcurrent, OrderedProgress } from "./concurrency";
+import { mapConcurrent, OrderedProgress } from "./concurrency";
 import type {
   Album,
   Episode,
@@ -44,26 +44,14 @@ export interface CoverArtDownloaderOptions {
   fetch?: FetchFn;
   /** Request timeout in milliseconds. Default 30,000. */
   timeoutMs?: number;
-  /** Wait before lost downloads are tried again, in milliseconds. Default 5,000. */
-  retryDelayMs?: number;
 }
 
 /**
- * Folders worked on at once, and so the most images in flight (and in memory).
+ * Folders whose TMDB posters download at once, while nothing goes wrong.
  * TMDB staff say its image CDN only limits simultaneous connections, to 20:
  * https://www.themoviedb.org/talk/62edd3ca46aed400917de201
  */
-const DOWNLOAD_CONCURRENCY = 6;
-
-/**
- * Downloads at once from any other host. The Cover Art Archive has no rate
- * limiting rules (https://wiki.musicbrainz.org/Cover_Art_Archive/API), but
- * it serves the images from archive.org, where we know of no stated limit.
- */
-const OTHER_HOST_CONCURRENCY = 3;
-
-/** Wait before the second try of downloads lost to a dropped connection or a busy host. */
-const RETRY_DELAY_MS = 5_000;
+const TMDB_CONCURRENCY = 6;
 
 /** Where an item's art is saved, and the URLs to try in order. */
 interface ArtRequest {
@@ -74,8 +62,18 @@ interface ArtRequest {
 interface DownloadResult {
   /** The saved or existing file. Absent when there is no art. */
   path?: string;
-  /** The connection dropped or the host was busy (429, 5xx): a later try may work. */
-  retry?: boolean;
+  /**
+   * Why there is no answer to share. "failed": no response, or an error other
+   * than a 404. "slow": the image was arriving when the time ran out.
+   */
+  trouble?: "failed" | "slow";
+}
+
+/** Shared by the folders downloading at once, so that all stop at the first trouble. */
+interface ParallelRun {
+  stopped: boolean;
+  /** Operations whose request failed. */
+  failed: number[];
 }
 
 /** Replace a path's final extension, like Python's `Path.with_suffix`. */
@@ -106,8 +104,6 @@ export class CoverArtDownloader {
   size: string;
   private readonly fetchFn: FetchFn;
   private readonly timeoutMs: number;
-  private readonly retryDelayMs: number;
-  private readonly otherHosts = new Limiter(OTHER_HOST_CONCURRENCY);
 
   constructor(options: CoverArtDownloaderOptions = {}) {
     this.filename = options.filename ?? "poster.jpg";
@@ -116,7 +112,6 @@ export class CoverArtDownloader {
     this.size = options.size ?? "w500";
     this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options.timeoutMs ?? 30_000;
-    this.retryDelayMs = options.retryDelayMs ?? RETRY_DELAY_MS;
   }
 
   /** TMDB image URL for a poster path such as "/abc.jpg". */
@@ -184,13 +179,13 @@ export class CoverArtDownloader {
   /** Try each URL in order until one gives a file. */
   private async downloadArt(art: ArtRequest, destinationDir: string): Promise<DownloadResult> {
     const destPath = path.join(destinationDir, art.filename);
-    let retry = false;
+    let trouble: DownloadResult["trouble"];
     for (const url of art.urls) {
       const result = await this.download(url, destPath);
       if (result.path) return result;
-      retry ||= result.retry ?? false;
+      trouble ??= result.trouble;
     }
-    return { retry };
+    return { trouble };
   }
 
   /**
@@ -203,25 +198,20 @@ export class CoverArtDownloader {
     const existing = this.overwrite ? undefined : existingArt(destPath);
     if (existing) return existing;
 
-    const request = () => this.request(url, destPath);
-    return url.startsWith(`${CoverArtDownloader.TMDB_IMAGE_BASE}/`)
-      ? request()
-      : this.otherHosts.run(request);
-  }
-
-  private async request(url: string, destPath: string): Promise<DownloadResult> {
+    let response: Response | undefined;
     let body: Buffer | undefined;
     try {
-      const response = await this.fetchFn(url, {
+      response = await this.fetchFn(url, {
         redirect: "follow",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
-      // Read an error page too: left unread, it keeps its connection open.
-      body = Buffer.from(await response.arrayBuffer());
       if (response.status !== 200) {
-        return { retry: response.status === 429 || response.status >= 500 };
+        // Left unread, an error page keeps its connection open.
+        await response.arrayBuffer().catch(() => undefined);
+        return response.status === 404 ? {} : { trouble: "failed" };
       }
 
+      body = Buffer.from(await response.arrayBuffer());
       await mkdir(path.dirname(destPath), { recursive: true });
 
       const contentType = response.headers.get("content-type") ?? "";
@@ -240,10 +230,9 @@ export class CoverArtDownloader {
       }
       return { path: finalPath };
     } catch (error) {
-      // A timeout has already waited long enough, and a file that could not
-      // be written is not a connection problem.
+      if (body) return {};
       const timedOut = error instanceof Error && error.name === "TimeoutError";
-      return { retry: !body && !timedOut };
+      return { trouble: response && timedOut ? "slow" : "failed" };
     }
   }
 
@@ -261,13 +250,13 @@ export class CoverArtDownloader {
    * destination's directory. Progress counts only completed operations, in
    * order: each is reported once all before it are done.
    *
-   * Folders are worked on a few at a time, the operations of one folder one
-   * after the other. Operations that want the same image in the same place
-   * share one request and its result, a missing image included.
+   * Operations that want the same image in the same place share one request
+   * and its result, a missing image (404) included. Any other failure is not
+   * shared: the next such operation asks again.
    *
-   * Images lost to a dropped connection or a busy host are tried once more
-   * after all the others, following a pause: a short drop fails many folders
-   * within a moment. A missing image or a timeout is final.
+   * TMDB posters download a few folders at a time until the first failure.
+   * From then on, and for every other host, downloads run one by one, so a
+   * lost connection or a busy host is met by one request at a time.
    *
    * The returned list has one entry per completed operation that produced or
    * found art, in operation order, so the same path can appear more than once
@@ -287,39 +276,52 @@ export class CoverArtDownloader {
     };
     start(0);
 
-    const folders = new Map<string, number[]>();
+    const byFolder = new Map<string, number[]>();
     for (const [i, op] of completed.entries()) {
       // Spellings that may be one folder on disk are never worked on at once.
       const key = path.dirname(op.destination).normalize("NFC").toLowerCase();
-      const indexes = folders.get(key);
+      const indexes = byFolder.get(key);
       if (indexes) indexes.push(i);
-      else folders.set(key, [i]);
+      else byFolder.set(key, [i]);
     }
+    const folders = [...byFolder.values()];
+    const download = (indexes: readonly number[], run?: ParallelRun) =>
+      this.downloadFolder(completed, indexes, results, (i) => start(i + 1), run);
 
-    const lost = await mapConcurrent([...folders.values()], DOWNLOAD_CONCURRENCY, (indexes) =>
-      this.downloadFolder(completed, indexes, results, (i) => start(i + 1)),
+    const run: ParallelRun = { stopped: false, failed: [] };
+    const rest = await mapConcurrent(folders, TMDB_CONCURRENCY, async (indexes) =>
+      run.stopped || !this.canRunInParallel(completed, indexes) ? indexes : download(indexes, run),
     );
-    const again = lost.filter((indexes) => indexes.length > 0);
-    if (again.length > 0) {
-      await new Promise((resolve) => setTimeout(resolve, this.retryDelayMs));
-      await mapConcurrent(again, DOWNLOAD_CONCURRENCY, (indexes) =>
-        this.downloadFolder(completed, indexes, results),
-      );
-    }
+
+    // One by one, only the first failed request would have been made by now:
+    // it counts, and the others that failed beside it are asked for again.
+    const failed = run.failed.length > 0 ? Math.min(...run.failed) : undefined;
+    if (failed !== undefined) start(failed + 1);
+    for (const indexes of rest) await download(indexes.filter((i) => i !== failed));
 
     return results.filter((result) => result !== undefined);
   }
 
+  /** Full-size posters are large enough to slow each other down past the timeout. */
+  private canRunInParallel(
+    operations: readonly RenameOperation[],
+    indexes: readonly number[],
+  ): boolean {
+    if (this.size === CoverArtDownloader.TMDB_ORIGINAL_SIZE) return false;
+    return indexes.every((i) => operations[i]!.mediaFile.matchedMetadata?.kind !== "track");
+  }
+
   /**
    * Download the art for the operations at `indexes`, all in one folder, into
-   * `results`. Returns the indexes worth a second try.
+   * `results`. In a parallel run, returns the operations left when it stopped.
    */
   private async downloadFolder(
     operations: readonly RenameOperation[],
     indexes: readonly number[],
     results: Array<string | undefined>,
-    onDone?: (index: number) => void,
-  ): Promise<number[]> {
+    onDone: (index: number) => void,
+    run?: ParallelRun,
+  ): Promise<readonly number[]> {
     const wanted = new Map<number, { key: string; art: ArtRequest; directory: string }>();
     const lastUse = new Map<string, number>();
     for (const i of indexes) {
@@ -338,8 +340,8 @@ export class CoverArtDownloader {
     const ordered = this.overwrite ? [...indexes].sort((a, b) => turn(a) - turn(b)) : indexes;
 
     const shared = new Map<string, DownloadResult>();
-    const lost: number[] = [];
-    for (const i of ordered) {
+    for (const [n, i] of ordered.entries()) {
+      if (run?.stopped) return ordered.slice(n);
       const want = wanted.get(i);
       if (want) {
         const { key, art, directory } = want;
@@ -347,14 +349,16 @@ export class CoverArtDownloader {
           ? undefined
           : existingArt(path.join(directory, art.filename));
         const result = existing ?? shared.get(key) ?? (await this.downloadArt(art, directory));
-        if (!existing) shared.set(key, result);
+        if (result.trouble && run) {
+          run.stopped = true;
+          if (result.trouble === "failed") run.failed.push(i);
+          return ordered.slice(n);
+        }
+        if (!existing && !result.trouble) shared.set(key, result);
         results[i] = result.path;
-        // A second try must not replace the image of a later operation.
-        if (result.path) lost.length = 0;
-        else if (result.retry) lost.push(i);
       }
-      onDone?.(i);
+      onDone(i);
     }
-    return lost;
+    return [];
   }
 }

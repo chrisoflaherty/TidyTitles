@@ -347,95 +347,97 @@ describe("CoverArtDownloader.downloadForOperations", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
-  it("tries images lost to a short drop again, after the others", async () => {
-    const urls: string[] = [];
-    const fetch = mockFetch((url) => {
-      urls.push(url.slice(url.lastIndexOf("/")));
-      if (urls.length <= 2) throw new TypeError("fetch failed");
-      return image();
+  /** Records the most requests in flight; answers with `respond(url, n)` after a moment. */
+  function trackedFetch(respond: (url: string, n: number) => Response) {
+    const seen = { active: 0, most: 0, urls: [] as string[] };
+    const fetch = mockFetch(async (url) => {
+      const n = seen.urls.push(url.slice(url.lastIndexOf("/")));
+      seen.most = Math.max(seen.most, ++seen.active);
+      await new Promise((resolve) => setTimeout(resolve, 2));
+      seen.active -= 1;
+      return respond(url, n);
     });
-    const ops = range(4).map((i) => movieOp(`m${i}`, `/${i}.jpg`));
-    const progress: number[] = [];
+    return { fetch, seen };
+  }
 
-    const downloaded = await new CoverArtDownloader({ fetch, retryDelayMs: 1 })
-      .downloadForOperations(ops, (current) => progress.push(current));
+  const dropped = (): Response => {
+    throw new TypeError("fetch failed");
+  };
 
-    expect(urls).toEqual(["/0.jpg", "/1.jpg", "/2.jpg", "/3.jpg", "/0.jpg", "/1.jpg"]);
-    expect(downloaded).toEqual(range(4).map((i) => path.join(tmpdir, `m${i}`, "poster.jpg")));
-    expect(progress).toEqual([1, 2, 3, 4]);
+  it("downloads TMDB posters a few folders at once", async () => {
+    const { fetch, seen } = trackedFetch(() => image());
+    const ops = range(30).map((i) => movieOp(`m${i}`, `/${i}.jpg`));
+
+    expect(await new CoverArtDownloader({ fetch }).downloadForOperations(ops))
+      .toEqual(range(30).map((i) => path.join(tmpdir, `m${i}`, "poster.jpg")));
+    expect(seen.most).toBe(6);
+  });
+
+  it("asks the Cover Art Archive, and for full-size posters, one at a time", async () => {
+    const albums = trackedFetch(() => image());
+    await new CoverArtDownloader({ fetch: albums.fetch })
+      .downloadForOperations(range(10).map((i) => trackOp(`album-${i}`, 1)));
+    expect(albums.seen).toMatchObject({ most: 1, urls: { length: 10 } });
+
+    const originals = trackedFetch(() => image());
+    await new CoverArtDownloader({ fetch: originals.fetch, size: "original" })
+      .downloadForOperations(range(10).map((i) => movieOp(`m${i}`, `/${i}.jpg`)));
+    expect(originals.seen).toMatchObject({ most: 1, urls: { length: 10 } });
   });
 
   it.each([
-    ["the connection stays down", () => Promise.reject(new TypeError("fetch failed"))],
-    ["the host stays busy", () => image("text/html", "", 503)],
-  ])("gives up after two requests per folder when %s", async (_name, respond) => {
-    const fetch = mockFetch(respond);
-    const ops = range(3).flatMap((a) => range(12).map((t) => trackOp(`album-${a}`, t)));
+    ["the connection is gone", dropped],
+    ["the host is busy", () => image("text/html", "", 429)],
+  ])("falls back to one at a time when %s", async (_name, respond) => {
+    const { fetch, seen } = trackedFetch(respond);
+    const progress: number[] = [];
 
     expect(
-      await new CoverArtDownloader({ fetch, retryDelayMs: 1 }).downloadForOperations(ops),
+      await new CoverArtDownloader({ fetch }).downloadForOperations(
+        range(20).map((i) => movieOp(`m${i}`, `/${i}.jpg`)),
+        (current) => progress.push(current),
+      ),
     ).toEqual([]);
-    expect(fetch).toHaveBeenCalledTimes(6);
+
+    // The six sent together, then the 19 after the first, each on its own.
+    expect(seen.urls).toHaveLength(6 + 19);
+    expect(seen.urls.slice(6)).toEqual(range(19).map((i) => `/${i + 1}.jpg`));
+    expect(progress).toEqual(range(20).map((i) => i + 1));
   });
 
-  it("does not let a second try replace the image of a later file", async () => {
-    let dropped = false;
-    const fetch = mockFetch((url) => {
-      if (url.endsWith("/a.jpg") && !dropped) {
-        dropped = true;
-        throw new TypeError("fetch failed");
-      }
-      return image("image/jpeg", url.slice(url.lastIndexOf("/")));
-    });
-    const ops = ["/a.jpg", "/b.jpg"].map((p, i) => movieOp(`m${i}`, p, "Movies"));
+  it("loses only one poster to a drop that hits all requests in flight", async () => {
+    const { fetch, seen } = trackedFetch((_url, n) => (n <= 6 ? dropped() : image()));
+    const ops = range(20).map((i) => movieOp(`m${i}`, `/${i}.jpg`));
 
-    const poster = path.join(tmpdir, "Movies", "poster.jpg");
-    expect(
-      await new CoverArtDownloader({ fetch, overwrite: true, retryDelayMs: 1 })
-        .downloadForOperations(ops),
-    ).toEqual([poster]);
-    expect(await readFile(poster, "utf8")).toBe("/b.jpg");
+    expect(await new CoverArtDownloader({ fetch }).downloadForOperations(ops))
+      .toEqual(range(19).map((i) => path.join(tmpdir, `m${i + 1}`, "poster.jpg")));
+    expect(seen.urls).toHaveLength(6 + 19);
   });
 
-  it("waits for a host that never answers once per folder", async () => {
-    const fetch = vi.fn<FetchFn>(
-      (_input, init) =>
-        new Promise((_resolve, reject) => {
-          const signal = init!.signal!;
-          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-        }),
-    );
+  it("asks again for the next file of a folder after a failure, as long as it fails", async () => {
+    const { fetch, seen } = trackedFetch((_url, n) => (n <= 3 ? dropped() : image()));
     const ops = range(12).map((t) => trackOp("album", t));
 
-    expect(await new CoverArtDownloader({ fetch, timeoutMs: 10 }).downloadForOperations(ops))
-      .toEqual([]);
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(await new CoverArtDownloader({ fetch }).downloadForOperations(ops)).toHaveLength(9);
+    expect(seen.urls).toHaveLength(4);
   });
 
-  it("downloads a few folders at once, fewer from the Cover Art Archive", async () => {
-    const mostAtOnce = async (ops: RenameOperation[]): Promise<number> => {
-      let active = 0;
-      let most = 0;
-      const fetch = mockFetch(async () => {
-        most = Math.max(most, ++active);
-        await new Promise((resolve) => setTimeout(resolve, 2));
-        active -= 1;
-        return image();
+  it("asks again, alone, for a poster that was arriving when the time ran out", async () => {
+    let calls = 0;
+    const fetch = vi.fn<FetchFn>(async (_input, init) => {
+      if (++calls > 2) return image();
+      const signal = init!.signal!;
+      const body = new ReadableStream({
+        start: (controller) =>
+          signal.addEventListener("abort", () => controller.error(signal.reason), { once: true }),
       });
-      const downloaded = await new CoverArtDownloader({ fetch }).downloadForOperations(ops);
-      expect(downloaded).toEqual(
-        ops.map((o) =>
-          path.join(
-            path.dirname(o.destination),
-            o.mediaFile.matchedMetadata!.kind === "track" ? "cover.jpg" : "poster.jpg",
-          ),
-        ),
-      );
-      return most;
-    };
+      return new Response(body, { headers: { "content-type": "image/jpeg" } });
+    });
+    const ops = range(2).map((i) => movieOp(`m${i}`, `/${i}.jpg`));
 
-    expect(await mostAtOnce(range(30).map((i) => movieOp(`m${i}`, `/${i}.jpg`)))).toBe(6);
-    expect(await mostAtOnce(range(30).map((i) => trackOp(`album-${i}`, 1)))).toBe(3);
+    expect(await new CoverArtDownloader({ fetch, timeoutMs: 20 }).downloadForOperations(ops))
+      .toHaveLength(2);
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 
   it("reports a file only when every file before it is done", async () => {
