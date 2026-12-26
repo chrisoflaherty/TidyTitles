@@ -446,7 +446,8 @@ describe("WatchManager while the folders are still being listed", () => {
     expect(manager.getState()).toMatchObject({ paused: true, existing: 0 });
     await manager.setPaused(false);
     expect(manager.getState()).toMatchObject({ paused: false, existing: 1 });
-    expect(slow.open.size).toBe(1);
+    // One watch for the tree, or on Linux one per folder.
+    expect(slow.open.has(h.media)).toBe(true);
   });
 });
 
