@@ -16,10 +16,14 @@
  *   is not watched again. A rescan notices it went away and came back.
  * - The callback's file name is not guaranteed, and bursts of thousands of
  *   files can overflow the event queue. A rescan never misses a file.
- * - Recursive watching is native on macOS (FSEvents) and Windows; on Linux
- *   (Node 19.1 and later) Node adds one inotify watch per folder, which can
- *   fail with ENOSPC on a large tree. Any failure to watch falls back to
- *   rescanning more often (`pollingRescanMs`), never to not watching.
+ * - Recursive watching is native on macOS (FSEvents) and Windows. On Linux
+ *   Node imitates it in JavaScript: one blocking walk of the whole tree, which
+ *   freezes the app on a slow drive. Node 22 also adds an inotify watch per
+ *   file and lists the folder again, blocking, on every write. So on Linux the
+ *   rescan itself adds a plain watch for each folder just before listing it:
+ *   what is created after the listing causes another rescan.
+ * - Watching can fail (ENOSPC at the inotify limit, for example). That falls
+ *   back to rescanning more often (`pollingRescanMs`), never to not watching.
  *
  * When a file has finished arriving: its size and modification time have
  * not changed for `settleMs`, its name is not a temporary download name and
@@ -80,12 +84,13 @@ export interface WatchFileSystem {
   /**
    * Start watching `dir`; `onChange` is called for any change inside it.
    * May throw when watching is not possible. `onError` reports a watch that
-   * stopped working.
+   * stopped working. `renamed` names an entry that appeared or went away,
+   * where the system says so (Linux: also `dir` itself, by its own name).
    */
   watch(
     dir: string,
     options: { recursive: boolean },
-    onChange: () => void,
+    onChange: (renamed?: string) => void,
     onError: (error: unknown) => void,
   ): WatchHandle;
 }
@@ -124,7 +129,9 @@ export const nodeWatchFileSystem: WatchFileSystem = {
     };
   },
   watch(dir, options, onChange, onError) {
-    const watcher = fsWatch(dir, { recursive: options.recursive, persistent: false }, () => onChange());
+    const watcher = fsWatch(dir, { recursive: options.recursive, persistent: false }, (event, name) =>
+      onChange(event === "rename" && name !== null ? name : undefined),
+    );
     watcher.on("error", onError);
     return { close: () => watcher.close() };
   },
@@ -203,7 +210,12 @@ interface RootState {
   folder: string;
   status: "pending" | "ok" | "missing" | "error";
   errorCode?: string;
-  handle?: WatchHandle;
+  /** By folder: the whole tree under `folder`, or on Linux one watch per scanned folder. */
+  watches: Map<string, WatchHandle>;
+  /** Linux: the folder found at this path by the last scan (`dev:ino`). */
+  inode?: string;
+  /** Linux: rescans to go before watching again, after the system ran out of watches. */
+  unwatchedScans: number;
   polling: boolean;
   pollingReported: boolean;
   scanned: boolean;
@@ -223,6 +235,13 @@ function errorMessage(error: unknown): string {
 }
 
 const GONE = new Set(["ENOENT", "ENOTDIR"]);
+
+/**
+ * Rescans without watching after the system ran out of watches (Linux; ten
+ * minutes by default). Trying each time would keep taking the last ones
+ * from other programs.
+ */
+const UNWATCHED_SCANS = 60;
 
 /**
  * Normalized, absolute, without duplicates; with `recursive`, a folder
@@ -255,6 +274,8 @@ export class FolderWatcher {
   private readonly checkMs: number;
   private readonly eventDelayMs: number;
   private readonly statConcurrency: number;
+  /** Linux: one plain watch per folder instead of Node's imitation of a recursive one. */
+  private readonly watchPerFolder: boolean;
   private readonly roots: RootState[];
   private readonly files = new Map<string, Tracked>();
   /** Identities already handled, under any name. */
@@ -271,6 +292,7 @@ export class FolderWatcher {
     this.fs = options.fs ?? nodeWatchFileSystem;
     this.clock = options.clock ?? systemClock;
     this.platform = options.platform ?? process.platform;
+    this.watchPerFolder = this.platform === "linux" && options.recursive;
     this.rescanMs = options.rescanMs ?? 30_000;
     this.pollingRescanMs = options.pollingRescanMs ?? 10_000;
     this.checkMs = options.checkMs ?? Math.max(100, Math.min(1_000, Math.floor(options.settleMs / 2)));
@@ -279,6 +301,8 @@ export class FolderWatcher {
     this.roots = normalizeWatchFolders(options.folders, options.recursive, this.platform).map((folder) => ({
       folder,
       status: "pending",
+      watches: new Map(),
+      unwatchedScans: 0,
       polling: false,
       pollingReported: false,
       scanned: false,
@@ -340,8 +364,8 @@ export class FolderWatcher {
     if (!this.running) return;
     this.running = false;
     for (const root of this.roots) {
-      root.handle?.close();
-      root.handle = undefined;
+      this.closeWatches(root);
+      root.unwatchedScans = 0;
       if (root.timer !== undefined) this.clock.clearTimeout(root.timer);
       root.timer = undefined;
       root.timerAt = undefined;
@@ -468,29 +492,59 @@ export class FolderWatcher {
   }
 
   private nextRescan(root: RootState): void {
-    this.scheduleScan(root, root.polling || !root.handle ? this.pollingRescanMs : this.rescanMs);
+    this.scheduleScan(root, root.polling || !root.watches.has(root.folder) ? this.pollingRescanMs : this.rescanMs);
   }
 
-  private ensureWatch(root: RootState): void {
-    if (root.handle || !this.running) return;
+  /** Watch `dir`, unless it is watched already. False when nothing can be watched until a later rescan. */
+  private ensureWatch(root: RootState, dir: string): boolean {
+    if (root.watches.has(dir) || !this.running) return true;
     try {
-      root.handle = this.fs.watch(
-        root.folder,
-        { recursive: this.options.recursive },
-        () => this.scheduleScan(root, this.eventDelayMs),
+      const handle = this.fs.watch(
+        dir,
+        { recursive: this.options.recursive && !this.watchPerFolder },
+        (renamed) => {
+          if (this.watchPerFolder && renamed !== undefined) this.closeReplaced(root, dir, renamed);
+          this.scheduleScan(root, this.eventDelayMs);
+        },
         (error) => {
           // The watch stopped (folder deleted, Windows EPERM, inotify limits):
           // rescans continue; the next one tries to watch again.
-          root.handle?.close();
-          root.handle = undefined;
+          this.closeWatches(root);
           if (errorCode(error) !== "EPERM" && !GONE.has(errorCode(error))) this.reportPolling(root, errorMessage(error));
           this.scheduleScan(root, this.eventDelayMs);
         },
       );
+      root.watches.set(dir, handle);
       root.polling = false;
+      return true;
     } catch (error) {
+      const code = errorCode(error);
+      // One folder is gone or unreadable: listing it, which follows, deals with that.
+      if (this.watchPerFolder && (GONE.has(code) || code === "EACCES")) return true;
+      if (code === "ENOSPC" && root.watches.size > 0) root.unwatchedScans = UNWATCHED_SCANS;
+      this.closeWatches(root);
       this.reportPolling(root, errorMessage(error));
+      return false;
     }
+  }
+
+  /**
+   * A watch follows the folder's inode, not its path. When a folder goes away
+   * or is replaced, its watch ends here, and the rescan that follows replaces
+   * or closes those below it.
+   */
+  private closeReplaced(root: RootState, dir: string, name: string): void {
+    this.closeWatch(root, path.join(dir, name));
+    if (name === path.basename(dir)) this.closeWatch(root, dir);
+  }
+
+  private closeWatch(root: RootState, dir: string): void {
+    root.watches.get(dir)?.close();
+    root.watches.delete(dir);
+  }
+
+  private closeWatches(root: RootState, keep?: ReadonlySet<string>): void {
+    for (const dir of root.watches.keys()) if (!keep?.has(dir)) this.closeWatch(root, dir);
   }
 
   private reportPolling(root: RootState, message: string): void {
@@ -534,8 +588,8 @@ export class FolderWatcher {
   }
 
   private rootFailure(root: RootState, code: string, error?: unknown): void {
-    root.handle?.close();
-    root.handle = undefined;
+    this.closeWatches(root);
+    root.unwatchedScans = 0;
     if (GONE.has(code)) {
       if (root.status !== "missing") {
         root.status = "missing";
@@ -559,6 +613,10 @@ export class FolderWatcher {
     }
     if (!this.running) return;
     if (rootStat.kind !== "directory") return this.rootFailure(root, "ENOTDIR");
+    const inode = `${rootStat.dev}:${rootStat.ino}`;
+    // Another folder is at this path now. Mounting a drive there reports nothing.
+    if (this.watchPerFolder && inode !== root.inode) this.closeWatch(root, root.folder);
+    root.inode = inode;
 
     const wasAway = root.status === "missing" || root.status === "error";
     // Files found at the first scan, or when a folder comes back, are existing.
@@ -567,9 +625,20 @@ export class FolderWatcher {
     const seen = new Set<string>();
     const fresh: string[] = [];
     const dirs = [root.folder];
+    const scanned = new Set<string>();
+    /** Watched anew by this scan: a watch below may still follow a folder that was replaced. */
+    const renewed = new Set<string>();
+    let watching = this.watchPerFolder && root.unwatchedScans === 0;
+    if (root.unwatchedScans > 0) root.unwatchedScans -= 1;
     while (dirs.length > 0) {
       const dir = dirs.shift()!;
       let entries: WatchDirEntry[];
+      scanned.add(dir);
+      if (watching) {
+        if (renewed.has(path.dirname(dir))) this.closeWatch(root, dir);
+        if (!root.watches.has(dir)) renewed.add(dir);
+        watching = this.ensureWatch(root, dir);
+      }
       try {
         entries = await this.fs.readdir(dir);
         this.reportedErrors.delete(dir);
@@ -583,6 +652,7 @@ export class FolderWatcher {
         }
         // Keep tracking what was known inside an unreadable subfolder.
         for (const [p, t] of this.files) if (t.root === root.folder && isInsideOrEqual(p, dir, this.platform)) seen.add(p);
+        if (!renewed.has(dir)) for (const d of root.watches.keys()) if (isInsideOrEqual(d, dir, this.platform)) scanned.add(d);
         continue;
       }
       if (!this.running) return;
@@ -623,6 +693,7 @@ export class FolderWatcher {
     if (!this.running) return;
 
     // Forget what is no longer there.
+    this.closeWatches(root, scanned);
     for (const [p, t] of this.files) {
       if (t.root !== root.folder || seen.has(p)) continue;
       if (t.stage === "queued") continue; // the pipeline finds out itself
@@ -636,7 +707,7 @@ export class FolderWatcher {
     if (wasAway) {
       this.emit({ type: "folder_restored", folder: root.folder, existing: this.countStage("existing", root.folder) });
     }
-    this.ensureWatch(root);
+    if (!this.watchPerFolder) this.ensureWatch(root, root.folder);
   }
 
   private isMedia(name: string): boolean {
