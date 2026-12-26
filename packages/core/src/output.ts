@@ -11,12 +11,13 @@
 
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { mkdir, open, unlink } from "node:fs/promises";
+import { mkdir, open, stat, unlink } from "node:fs/promises";
 import path from "node:path";
-import { abortable, Limiter, mapConcurrent } from "./concurrency";
+import { abortable, mapConcurrent } from "./concurrency";
 import type { OutputSettings } from "./config";
 import { ConfigError } from "./errors";
 import type { MatchedMetadata, RenameOperation } from "./models";
+import { askForPlan } from "./planChecks";
 import type { PlannedOperation } from "./renameService";
 import { CROSS_DEVICE_LINK_MESSAGE, crossesVolumesAsync, type TransferMode } from "./transfer";
 
@@ -129,7 +130,8 @@ export async function checkOutputFolder(
   if (!path.isAbsolute(folder)) throw new OutputFolderError("not_absolute", folder, kind);
   let isDir: boolean | undefined;
   try {
-    isDir = statSync(folder).isDirectory();
+    // Planning must not freeze the app while a slow share answers.
+    isDir = (dryRun ? await stat(folder) : statSync(folder)).isDirectory();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT") {
@@ -188,7 +190,6 @@ export async function checkOutputFolders(
  * stops answering, two stay free for everything else.
  */
 const CONCURRENT_VOLUME_CHECKS = 2;
-const volumeChecks = new Limiter(CONCURRENT_VOLUME_CHECKS);
 
 const isCrossDeviceSkip = (op: PlannedOperation): boolean =>
   op.status === "skipped" && op.skipReason === "cross_device_link";
@@ -212,7 +213,7 @@ export async function applyTransferChecks<T extends PlannedOperation>(
   if (mode === "hardlink") {
     const checks = mapConcurrent(operations, CONCURRENT_VOLUME_CHECKS, async (op) =>
       op.status === "pending" || isCrossDeviceSkip(op)
-        ? volumeChecks.run(() => crossesVolumesAsync(op.source, op.destination), signal)
+        ? askForPlan(() => crossesVolumesAsync(op.source, op.destination), signal)
         : false,
     );
     crossing = await abortable(checks, signal);
