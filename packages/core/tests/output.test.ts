@@ -34,6 +34,18 @@ vi.mock("node:fs", async (importOriginal) => {
   };
 });
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async stat(file: PathLike, options?: StatOptions) {
+      const code = folders.errors.get(String(file));
+      if (code) throw Object.assign(new Error(code), { code });
+      return fs.stat(file, options);
+    },
+  };
+});
+
 let dir: string;
 let media: string;
 let config: ConfigService;

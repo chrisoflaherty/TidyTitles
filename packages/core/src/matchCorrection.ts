@@ -26,7 +26,6 @@
  * touches files on disk.
  */
 
-import { existsSync } from "node:fs";
 import path from "node:path";
 import { abortable, mapConcurrent } from "./concurrency";
 import { checkFileName, stemWithout, type FileNameProblem } from "./customName";
@@ -38,6 +37,7 @@ import {
 } from "./models";
 import { combineEpisodes, episodeTarget, lookupEpisode, type EpisodeTarget } from "./episodeLookup";
 import { isMusicFile } from "./musicParser";
+import { nameSeemsTaken, seemsCaseOnlyRename } from "./planChecks";
 import type { TVProvider } from "./providers/base";
 import {
   isNullProvider,
@@ -47,7 +47,6 @@ import {
   type RenameService,
   type SelectableOption,
 } from "./renameService";
-import { isCaseOnlyRename } from "./renamer";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -323,11 +322,11 @@ async function lookupChoice(
 }
 
 /** True when another file already has the name `destination`. */
-function takenOnDisk(file: PlannedMediaFile, destination: string): boolean {
+async function takenOnDisk(file: PlannedMediaFile, destination: string): Promise<boolean> {
   return (
     path.normalize(destination) !== path.normalize(file.path) &&
-    !isCaseOnlyRename(file.path, destination) &&
-    existsSync(destination)
+    !(await seemsCaseOnlyRename(file.path, destination)) &&
+    (await nameSeemsTaken(destination))
   );
 }
 
@@ -571,7 +570,7 @@ export class PlanCorrector {
 
     const destDir = this.destinationDirFor(file);
     const intended = path.join(destDir, editable.folder, check.name + editable.extension);
-    if (takenOnDisk(file, intended)) {
+    if (await takenOnDisk(file, intended)) {
       return { kind: "invalid", problem: "exists", message: nameTakenMessage(intended) };
     }
 
@@ -627,7 +626,7 @@ export class PlanCorrector {
       corrected ? { corrected } : {},
     );
     const operations = new Array<PlannedOperation>(files.length);
-    order.forEach((i, k) => {
+    for (const [k, i] of order.entries()) {
       const op = planned[k]!;
       if (op.mediaFile.correction?.match === "cleared" && op.skipReason === "no_match") {
         op.skipReason = "match_cleared";
@@ -637,7 +636,7 @@ export class PlanCorrector {
       if (
         op.mediaFile.correction?.customName !== undefined &&
         op.status === "pending" &&
-        takenOnDisk(op.mediaFile, op.destination)
+        (await takenOnDisk(op.mediaFile, op.destination))
       ) {
         op.status = "skipped";
         op.skipReason = "would_overwrite";
@@ -645,7 +644,7 @@ export class PlanCorrector {
         op.associatedFiles = [];
       }
       operations[i] = op;
-    });
+    }
     this.ops = this.options.afterPlan ? this.options.afterPlan(operations) : operations;
     return this.ops;
   }
