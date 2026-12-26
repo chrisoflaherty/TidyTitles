@@ -18,7 +18,6 @@
  *   has its target name is not auto-versioned against itself.
  */
 
-import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   generateAssociatedDestination,
@@ -59,11 +58,11 @@ import { createParser, type FilenameParser } from "./parser";
 import { applyCustomName } from "./customName";
 import { AssociatedFileFinder } from "./associatedFileFinder";
 import type { MatchCorrection } from "./matchCorrection";
+import { nameSeemsTaken, seemsCaseOnlyRename } from "./planChecks";
 import type { MovieProvider, MusicProvider, TVProvider } from "./providers/base";
 import {
   BATCH_OVERWRITE_MESSAGE,
   FileRenamer,
-  isCaseOnlyRename,
   type ProgressCallback,
 } from "./renamer";
 import { scanDirectory, type ScanOptions } from "./scan";
@@ -946,20 +945,22 @@ export class RenameService {
    * Returns undefined when the destination duplicates an earlier one and
    * the strategy cannot version it.
    */
-  private resolveDestination(
+  private async resolveDestination(
     source: string,
     desired: string,
     reserved: Set<string>,
-  ): string | undefined {
+    listed: AssociatedFileFinder,
+    signal: AbortSignal | undefined,
+  ): Promise<string | undefined> {
+    const onDisk = async (p: string) => !(await listed.surelyFree(p, source)) && (await nameSeemsTaken(p, signal));
     const taken = (p: string) => reserved.has(path.normalize(p));
     let result = desired;
 
-    // A file that already has its target name (exactly, or differing only in
-    // case on a case-insensitive volume) is not a conflict with itself.
-    const isItself = samePath(source, desired) || isCaseOnlyRename(source, desired);
-
     if (this.conflictStrategy === "auto_version") {
-      if (taken(desired) || (!isItself && existsSync(desired))) {
+      // A file that already has its target name (exactly, or differing only in
+      // case on a case-insensitive volume) is not a conflict with itself.
+      const isItself = samePath(source, desired) || (await seemsCaseOnlyRename(source, desired, signal));
+      if (taken(desired) || (!isItself && (await onDisk(desired)))) {
         const parent = path.dirname(desired);
         const stem = pathStem(desired);
         const suffix = pathSuffix(desired);
@@ -968,7 +969,7 @@ export class RenameService {
             throw new Error(`Could not find available path after 1000 attempts: ${desired}`);
           }
           const candidate = path.join(parent, `${stem} (${version})${suffix}`);
-          if (!taken(candidate) && !existsSync(candidate)) {
+          if (!taken(candidate) && !(await onDisk(candidate))) {
             result = candidate;
             break;
           }
@@ -990,15 +991,18 @@ export class RenameService {
    *
    * @param destinationDir Put renamed files here (one folder, or one per
    *   file); default: next to the original.
+   * @param options.signal Stops planning; the promise then rejects with the
+   *   signal's reason.
    */
   async generatePreview(
     mediaFiles: readonly PlannedMediaFile[],
     destinationDir?: string | DestinationDirResolver,
+    { signal }: { signal?: AbortSignal } = {},
   ): Promise<PlannedOperation[]> {
     const operations: PlannedOperation[] = [];
     const reserved = new Set<string>();
     // Lists each folder once for the whole plan (same results as findAssociatedFiles).
-    const associatedFinder = new AssociatedFileFinder();
+    const associatedFinder = new AssociatedFileFinder(signal);
 
     const skipped = (
       mediaFile: PlannedMediaFile,
@@ -1089,7 +1093,7 @@ export class RenameService {
         (typeof destinationDir === "function" ? destinationDir(mediaFile) : destinationDir) ??
         path.dirname(mediaFile.path);
       const desired = path.join(destDir, newName);
-      const newPath = this.resolveDestination(mediaFile.path, desired, reserved);
+      const newPath = await this.resolveDestination(mediaFile.path, desired, reserved, associatedFinder, signal);
       if (newPath === undefined) {
         operations.push(
           skipped(mediaFile, "duplicate_destination", DUPLICATE_DESTINATION_MESSAGE, desired),
@@ -1115,10 +1119,12 @@ export class RenameService {
               newBaseName,
               originalStem,
             );
-            const assocDest = this.resolveDestination(
+            const assocDest = await this.resolveDestination(
               assoc.path,
               path.join(path.dirname(newPath), path.basename(generated)),
               reserved,
+              associatedFinder,
+              signal,
             );
             if (assocDest === undefined) continue;
             associatedFiles.push({
@@ -1189,6 +1195,6 @@ export class RenameService {
       signal,
     });
     signal?.throwIfAborted();
-    return this.generatePreview(mediaFiles, options.destinationDir);
+    return this.generatePreview(mediaFiles, options.destinationDir, { signal });
   }
 }

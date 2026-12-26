@@ -64,6 +64,7 @@ CLI / Electron main → RenameSession → RenameService → Parser → Providers
 - `episodeOrder.ts`, `languages.ts` - The `[tv] episode_order` and `[metadata] language` values, what each provider can deliver, TVDB language codes
 - `providers/` - `tmdb.ts`, `tvdb.ts`, `musicbrainz.ts` (fetch-based, implement the interfaces in `base.ts`), `cache.ts`, `memo.ts` (season listings, episode groups, and translations once per client, that is per run). Identical requests in flight share one call; TMDB/TVDB retry a 429 a bounded number of times, MusicBrainz never retries
 - `renamer.ts`, `associatedFiles.ts`, `conflictResolution.ts`, `coverArt.ts` - File operations
+- `planChecks.ts` - Disk questions for planning: never blocking, at most two at once. Only for planning; anything that replaces or deletes a file checks the disk itself
 - `transfer.ts` - Move, copy, hard link (safe temp-then-link copy, cross-volume moves), file fingerprints, and undo of one file
 - `output.ts` - Output folders per media kind, `OutputFolderError` checks before anything moves, `applyTransferChecks` (hard links across volumes)
 - `config.ts` - `ConfigService`: zod-validated settings in TOML, plus rename history

@@ -44,6 +44,7 @@ import {
 } from "./metadataWrite";
 import type { MusicParser } from "./musicParser";
 import type { FilenameParser } from "./parser";
+import { askForPlan } from "./planChecks";
 import type { FetchFn, MovieProvider, MusicProvider, TVProvider } from "./providers/base";
 import { APICache } from "./providers/cache";
 import { MusicBrainzClient } from "./providers/musicbrainz";
@@ -974,7 +975,7 @@ export class RenameSession {
   async plan(paths: readonly string[], options: PlanOptions = {}): Promise<PlannedOperation[]> {
     const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
     const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
-    await checkOutputFolders(this.output, operations, { dryRun: true });
+    await askForPlan(() => checkOutputFolders(this.output, operations, { dryRun: true }), options.signal);
     return operations;
   }
 

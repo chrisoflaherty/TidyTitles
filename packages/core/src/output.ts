@@ -11,7 +11,7 @@
 
 import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { mkdir, open, unlink } from "node:fs/promises";
+import { mkdir, open, stat, unlink } from "node:fs/promises";
 import path from "node:path";
 import type { OutputSettings } from "./config";
 import { ConfigError } from "./errors";
@@ -128,7 +128,8 @@ export async function checkOutputFolder(
   if (!path.isAbsolute(folder)) throw new OutputFolderError("not_absolute", folder, kind);
   let isDir: boolean | undefined;
   try {
-    isDir = statSync(folder).isDirectory();
+    // Planning must not freeze the app while a slow share answers.
+    isDir = (dryRun ? await stat(folder) : statSync(folder)).isDirectory();
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== "ENOENT") {
