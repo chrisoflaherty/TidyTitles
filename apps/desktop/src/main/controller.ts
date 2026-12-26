@@ -187,6 +187,8 @@ export class AppController {
   /** Stops the check of the plan for a new transfer mode (while busy "checking"). */
   private transferCheck: AbortController | null = null;
   private readonly pending = new Map<string, PendingSelection>();
+  /** The fetch whose remaining questions the user skipped (`skipRemainingSelections`). Later fetches ask again. */
+  private skipRemainingIn: AbortController | null = null;
   private options: RunOptions = {
     mediaType: "auto",
     provider: "auto",
@@ -551,6 +553,10 @@ export class AppController {
         reject(new FetchCanceledError());
         return;
       }
+      if (this.skipRemainingIn === this.abort) {
+        resolve(undefined);
+        return;
+      }
       const id = randomUUID();
       this.pending.set(id, { resolve, reject, optionCount: options.length });
       this.emitEvent(EVENTS.selectionRequest, {
@@ -571,6 +577,16 @@ export class AppController {
       return;
     }
     request.resolve(index ?? undefined);
+  }
+
+  /**
+   * Skip the open question and every later one of the running fetch, as if
+   * the user had skipped each of them. Unknown ids are ignored.
+   */
+  skipRemainingSelections(id: string): void {
+    if (!this.pending.has(id)) return;
+    this.skipRemainingIn = this.abort;
+    this.answerSelection(id, null);
   }
 
   private withdrawSelections(error: unknown): void {

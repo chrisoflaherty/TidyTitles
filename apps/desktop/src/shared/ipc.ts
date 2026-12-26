@@ -49,6 +49,7 @@ export const IPC = {
   fetch: "fetch:start",
   cancelFetch: "fetch:cancel",
   answerSelection: "selection:answer",
+  skipRemainingSelections: "selection:skip-remaining",
   rename: "rename:start",
   undo: "undo:start",
   getSettings: "settings:get",
@@ -584,6 +585,8 @@ export interface TidyTitlesApi {
   cancelFetch(): Promise<void>;
   /** Answer a selection request: an option index, or null to skip the file. */
   answerSelection(id: string, index: number | null): Promise<void>;
+  /** Skip this selection request and every later one of the running fetch, which goes on. */
+  skipRemainingSelections(id: string): Promise<void>;
   rename(): Promise<RenameOutcome>;
   undo(): Promise<UndoOutcome>;
   getSettings(): Promise<SettingsPayload>;

@@ -36,6 +36,7 @@ const api: TidyTitlesApi = {
   fetch: () => ipcRenderer.invoke(IPC.fetch),
   cancelFetch: () => ipcRenderer.invoke(IPC.cancelFetch),
   answerSelection: (id, index) => ipcRenderer.invoke(IPC.answerSelection, id, index),
+  skipRemainingSelections: (id) => ipcRenderer.invoke(IPC.skipRemainingSelections, id),
   rename: () => ipcRenderer.invoke(IPC.rename),
   undo: () => ipcRenderer.invoke(IPC.undo),
   getSettings: () => ipcRenderer.invoke(IPC.getSettings),

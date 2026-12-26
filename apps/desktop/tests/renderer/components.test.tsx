@@ -153,7 +153,7 @@ describe("SelectionDialog", () => {
 
   it("selects the chosen option, by button or double-click", async () => {
     const onSelect = vi.fn();
-    render(<SelectionDialog request={request} onSelect={onSelect} onSkip={() => {}} onCancelAll={() => {}} />);
+    render(<SelectionDialog request={request} onSelect={onSelect} onSkip={() => {}} onSkipRemaining={() => {}} onCancelAll={() => {}} />);
     const options = screen.getAllByTestId("selection-option");
     expect(options).toHaveLength(2);
     await userEvent.click(within(options[1]!).getByRole("radio"));
@@ -166,13 +166,32 @@ describe("SelectionDialog", () => {
   it("skips on Escape and on Skip, and cancels everything on Cancel All", async () => {
     const onSkip = vi.fn();
     const onCancelAll = vi.fn();
-    render(<SelectionDialog request={request} onSelect={() => {}} onSkip={onSkip} onCancelAll={onCancelAll} />);
+    render(<SelectionDialog request={request} onSelect={() => {}} onSkip={onSkip} onSkipRemaining={() => {}} onCancelAll={onCancelAll} />);
     fireEvent(screen.getByTestId("selection-dialog"), new Event("cancel", { cancelable: true }));
     expect(onSkip).toHaveBeenCalledTimes(1);
     await userEvent.click(screen.getByTestId("selection-skip"));
     expect(onSkip).toHaveBeenCalledTimes(2);
     await userEvent.click(screen.getByTestId("selection-cancel-all"));
     expect(onCancelAll).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips all remaining questions only on its own button, which Tab reaches after the usual ones", async () => {
+    const onSelect = vi.fn();
+    const onSkipRemaining = vi.fn();
+    render(<SelectionDialog request={request} onSelect={onSelect} onSkip={() => {}} onSkipRemaining={onSkipRemaining} onCancelAll={() => {}} />);
+    const reached: (string | undefined)[] = [];
+    for (let i = 0; i < 4; i++) {
+      await userEvent.tab();
+      reached.push((document.activeElement as HTMLElement).dataset.testid);
+    }
+    expect(reached).toEqual(["selection-cancel-all", "selection-skip", "selection-select", "selection-skip-remaining"]);
+
+    await userEvent.click(screen.getAllByRole("radio")[0]!);
+    await userEvent.keyboard("{Enter}");
+    expect(onSelect).toHaveBeenCalledWith(0);
+    expect(onSkipRemaining).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "Skip All Remaining" }));
+    expect(onSkipRemaining).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -270,6 +289,18 @@ describe("App", () => {
     );
     await userEvent.click(await screen.findByTestId("selection-select"));
     expect(api.answerSelection).toHaveBeenCalledWith("sel-9", 0);
+    expect(screen.queryByTestId("selection-dialog")).toBeNull();
+  });
+
+  it("tells main to skip all remaining questions, without canceling the fetch", async () => {
+    const { api, emit } = createFakeApi(appState({ files, busy: "fetching" }));
+    render(<App />);
+    await screen.findAllByTestId("file-row");
+    act(() => emit(EVENTS.selectionRequest, { id: "sel-3", filename: "x", kind: "movie", options: [matrix] }));
+    await userEvent.click(await screen.findByTestId("selection-skip-remaining"));
+    expect(api.skipRemainingSelections).toHaveBeenCalledWith("sel-3");
+    expect(api.answerSelection).not.toHaveBeenCalled();
+    expect(api.cancelFetch).not.toHaveBeenCalled();
     expect(screen.queryByTestId("selection-dialog")).toBeNull();
   });
 

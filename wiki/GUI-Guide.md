@@ -101,6 +101,7 @@ Each match shows its title and year, and details such as the release date, netwo
 - **Select** (or Enter, or double-click a match) uses the selected match.
 - **Skip This File** (or Esc) leaves the file unchanged; it is marked **No match**.
 - **Cancel All** stops the whole fetch. If files were added to a list that was already fetched, by you or from a watch folder, the others keep their new names; the added ones are tried again at the next fetch.
+- **Skip All Remaining** skips this file and every later question of this fetch. The lookup goes on: files with a clear match still get new names, and the status bar shows how many files were skipped.
 
 You are asked each question once per fetch. When later files produce the same list of matches (every episode of one show, or two copies of a movie), your answer, or your skip, is applied to them too. For music, once you pick a track, other files in the same folder take the match on the same album without asking. Click **Fetch Metadata** again to be asked afresh (right after you add files, it looks up only what is new; click it once more to look up the whole list).
 
