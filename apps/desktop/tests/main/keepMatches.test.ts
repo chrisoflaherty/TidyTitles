@@ -406,9 +406,18 @@ describe("files added by the user", () => {
     await controller.clearMatch(idOf(controller, "Ambig 1.mkv"));
     expect(opOf(controller, "Ambig 1.mkv").skipReason).toBe("match_cleared");
 
-    await add(controller, "Alpha 3.mkv");
+    await add(controller, "Alpha 3.mkv", "Zulu 4.mkv");
     controller.removeFiles([idOf(controller, "Movie 2.mkv")]);
     expect(controller.getState()).toMatchObject({ plan: "none", operations: null });
+  });
+
+  it("renames with a transfer mode chosen before the new files were removed", async () => {
+    const { controller } = await fetched();
+    await add(controller, "Alpha 3.mkv");
+    controller.setOptions({ transferMode: "copy" });
+    controller.removeFiles([idOf(controller, "Alpha 3.mkv")]);
+    expect(await controller.rename()).toMatchObject({ kind: "done", transferMode: "copy", summary: { completed: 2 } });
+    expect(existsSync(path.join(media, "Movie 2.mkv"))).toBe(true);
   });
 
   it("does not bring back a plan in another order than the list", async () => {
