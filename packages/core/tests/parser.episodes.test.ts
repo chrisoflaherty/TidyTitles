@@ -149,6 +149,38 @@ describe("movies stay movies", () => {
   });
 });
 
+describe("long chains of episodes", () => {
+  /** "<head><separator>02<separator>03…" up to `count` episodes. */
+  const chain = (head: string, separator: string, count: number) =>
+    `${head}${Array.from({ length: count - 1 }, (_, i) => separator + String(i + 2).padStart(2, "0")).join("")}.mkv`;
+  const upTo = (count: number) => Array.from({ length: count }, (_, i) => i + 1);
+
+  // An ambiguous marker pattern doubles the work with every episode. At 30
+  // episodes that is several seconds, against well under a millisecond
+  // without the ambiguity, so the bound holds on a slow machine. It also runs
+  // before the full-length name, which such a pattern would never finish.
+  it.each([
+    ["S01E01-E02", "Show.S01E01", "-E", 61],
+    ["1x01-1x02", "ShowAB.1x01", "-1x", 49],
+  ])("reads a 255-character %s name without backtracking", (_form, head, separator, count) => {
+    const started = performance.now();
+    expect(parse(chain(head, separator, 30)).episodes).toEqual(upTo(30));
+    expect(performance.now() - started).toBeLessThan(1500);
+
+    const longest = chain(head, separator, count);
+    expect(longest).toHaveLength(255);
+    const info = parse(longest);
+    expect(info.season).toBe(1);
+    expect(info.episodes).toEqual(upTo(count));
+  });
+
+  it("still splits a release group off a chain", () => {
+    const info = parse(chain("Show.S01E01", "-E", 12).replace(".mkv", "-GRP.mkv"));
+    expect(info.episodes).toEqual(upTo(12));
+    expect(info.episodeTitle).toBe("GRP");
+  });
+});
+
 describe("episodeTarget", () => {
   it("picks numbered, multi-episode, date, and absolute lookups", () => {
     expect(episodeTarget(parse("Show.S01E05.mkv"))).toEqual({ kind: "numbered", season: 1, episodes: [5] });
