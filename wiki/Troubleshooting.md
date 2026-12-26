@@ -428,7 +428,7 @@ Automatic mode renames only files whose lookup found exactly one match and whose
 
 ### "Lookup failed ... trying again at ..."
 
-The metadata service could not be reached, rate-limited the lookups, or rejected the API key. TidyTitles tries again on its own, waiting longer each time (up to 30 minutes), and does not ask the service in between. **Retry Lookups Now** in Watch Activity tries at once. If the key is wrong, fix it in Settings; the next try uses it.
+The metadata service could not be reached, rate-limited the lookups, or rejected the API key. TidyTitles tries again on its own, waiting longer each time (up to 30 minutes), and does not ask the service in between. When your computer comes back online while the window is open, it tries at once. **Retry Lookups Now** in Watch Activity tries at once. If the key is wrong, fix it in Settings; the next try uses it.
 
 ### "Watch folder missing"
 

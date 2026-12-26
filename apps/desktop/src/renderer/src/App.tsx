@@ -233,6 +233,17 @@ export function App() {
   useEffect(() => {
     if (loaded && watchWaiting > 0 && canDrop()) void api.takeWatchArrivals(true);
   }, [api, loaded, watchWaiting, appBusy, coverArtDownloading, ui.modal, ui.selection]);
+  // Lookups that failed offline wait up to 30 minutes: try them as soon as
+  // the network is back. Take them here too: right after a failure, the
+  // number of waiting files can look unchanged to the effect above.
+  useEffect(() => {
+    const retry = async () => {
+      await api.retryWatchNow();
+      if (canDrop()) await api.takeWatchArrivals(true);
+    };
+    window.addEventListener("online", retry);
+    return () => window.removeEventListener("online", retry);
+  }, [api]);
   const openWatchActivity = useCallback(() => {
     const { modal, selection } = uiRef.current;
     if (!modal && !selection) dispatch({ type: "openModal", modal: { kind: "watchActivity" } });
