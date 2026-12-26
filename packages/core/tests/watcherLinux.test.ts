@@ -185,6 +185,20 @@ describe("folders that come, go, and change", () => {
     watcher.stop();
   });
 
+  it("watches a drive that was mounted over the watched folder, from the next timed rescan on", async () => {
+    fs.mkdir(at("Show"));
+    const watcher = create({ rescanMs: 30_000 });
+    await watcher.start();
+    fs.silent = true; // mounting reports nothing
+    fs.moveDir(ROOT, path.resolve("/watch/mountpoint"));
+    fs.mkdir(at("Show"));
+    fs.silent = false;
+    await clock.advance(30_000);
+    await expectNoticed();
+    await expectNoticed("Show");
+    watcher.stop();
+  });
+
   it("does not watch folders that are not scanned", async () => {
     fs.mkdir(at("Movies", "Out"));
     fs.mkdir(at(".hidden"));
