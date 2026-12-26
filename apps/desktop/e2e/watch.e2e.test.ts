@@ -106,6 +106,34 @@ describe("watch folders: review mode", () => {
     await dialog.getByRole("button", { name: "Done" }).click();
     await rowFor("Already.There.2001.mkv").waitFor({ timeout: 15_000 });
   }, 30_000);
+
+  it("keeps a typed name and an answered question when the next file arrives", async () => {
+    await page.getByTestId("clear").click();
+    await page.evaluate(() => {
+      const w = window as unknown as { questions: number };
+      w.questions = 0;
+      window.tidytitles.onSelectionRequest(() => (w.questions += 1));
+    });
+    await writeFile(path.join(inbox, "The.Matrix.1999.mkv"), "MATRIX-1999");
+    const selection = page.getByTestId("selection-dialog");
+    await selection.waitFor({ timeout: 20_000 });
+    await selection.getByTestId("selection-option").nth(1).click();
+    await selection.getByTestId("selection-select").click();
+    await rowFor("The.Matrix.1999.mkv").filter({ hasText: "The Matrix Revisited (2001).mkv" }).waitFor();
+
+    await rowFor("The.Matrix.1999.mkv").click();
+    await page.keyboard.press("F2");
+    const dialog = page.getByTestId("name-dialog");
+    await dialog.getByTestId("name-input").fill("My Own Name");
+    await dialog.getByTestId("name-save").click();
+    await dialog.waitFor({ state: "detached" });
+
+    await writeFile(path.join(inbox, "Breaking.Bad.S01E01.1080p.mkv"), "PILOT-HD");
+    await rowFor("Breaking.Bad.S01E01.1080p.mkv").filter({ hasText: "Pilot" }).waitFor({ timeout: 20_000 });
+    await expect(rowFor("The.Matrix.1999.mkv").textContent()).resolves.toContain("My Own Name.mkv");
+    expect(await page.evaluate(() => (window as unknown as { questions: number }).questions)).toBe(1);
+    expect(await names()).toContain("The.Matrix.1999.mkv");
+  }, 60_000);
 });
 
 describe("watch folders: automatic mode", () => {

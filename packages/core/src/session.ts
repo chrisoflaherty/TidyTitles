@@ -58,6 +58,7 @@ import {
   NullMusicProvider,
   NullTVProvider,
   RenameService,
+  wantsRetry,
   type DestinationDirResolver,
   type PlannedMediaFile,
   type PlannedOperation,
@@ -862,6 +863,13 @@ async function tagSource(file: string): Promise<string | undefined> {
   }
 }
 
+/** False when the tags of a planned music file may have changed since they were read. */
+async function tagsCurrent(file: PlannedMediaFile): Promise<boolean> {
+  if (!isMusicFile(file.path)) return true;
+  // A file already gone when it was looked up, and still gone, is unchanged.
+  return tagSources.has(file) && (await tagSource(file.path)) === tagSources.get(file);
+}
+
 /** Everything a front end needs for one rename run, built from settings. */
 export class RenameSession {
   readonly settings: Settings;
@@ -992,16 +1000,60 @@ export class RenameSession {
    *   used (missing, a file, not writable).
    */
   async plan(paths: readonly string[], options: PlanOptions = {}): Promise<PlannedOperation[]> {
+    const operations = await this.lookUp(paths, options);
+    await checkOutputFolders(this.output, operations, { dryRun: true });
+    return operations;
+  }
+
+  private async lookUp(
+    paths: readonly string[],
+    options: PlanOptions,
+    answered?: readonly PlannedMediaFile[],
+  ): Promise<PlannedOperation[]> {
     const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
     // Before the tags are read, so a later change is always noticed.
     const sources = await abortable(
       mapConcurrent(paths, IDENTITY_CONCURRENCY, async (file) => (isMusicFile(file) ? tagSource(file) : undefined)),
       options.signal,
     );
-    const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
+    const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning, answered }));
     operations.forEach((op, i) => tagSources.set(op.mediaFile, sources[i]));
-    await checkOutputFolders(this.output, operations, { dryRun: true });
     return operations;
+  }
+
+  /**
+   * Add files to a plan: one operation per path, in order, looking up only
+   * the files `previous` does not have, those without a result (`wantsRetry`),
+   * and music files whose tags changed. The rest keep their matches, skipped questions,
+   * and corrections, and questions already answered are not asked again.
+   * Pass the result to `replan`, which plans all files together. As there,
+   * both sessions must look files up the same way.
+   *
+   * After an abort, the files that needed a lookup are returned as failed
+   * ones (`lookupError`), so the plan of the others is not lost.
+   */
+  async addFiles(
+    previous: readonly PlannedOperation[],
+    paths: readonly string[],
+    options: Omit<PlanOptions, "destinationDir"> = {},
+  ): Promise<PlannedOperation[]> {
+    const current = await abortable(
+      mapConcurrent(previous, IDENTITY_CONCURRENCY, (op) => tagsCurrent(op.mediaFile)),
+      options.signal,
+    );
+    const byPath = new Map(
+      previous.filter((op, i) => !wantsRetry(op.mediaFile) && current[i]).map((op) => [op.mediaFile.path, op] as const),
+    );
+    const missing = paths.filter((file) => !byPath.has(file));
+    let added: PlannedOperation[];
+    try {
+      added = await this.lookUp(missing, options, previous.map((op) => op.mediaFile));
+    } catch (error) {
+      if (!options.signal?.aborted) throw error;
+      added = await this.service.generatePreview(missing.map((file) => this.service.canceledFile(file)));
+    }
+    for (const op of added) byPath.set(op.mediaFile.path, op);
+    return paths.map((file) => byPath.get(file)!);
   }
 
   /**
@@ -1011,16 +1063,12 @@ export class RenameSession {
    * so the result is what `plan` would give with the same answers. The two
    * sessions must look files up the same way (keys, provider, language, ...).
    *
-   * Undefined when a music file is gone or changed since its tags were read:
+   * Undefined when a music file went away or changed since its tags were read:
    * its match may no longer be right, so `plan` has to run again.
    * @throws OutputFolderError as `plan` does.
    */
   async replan(previous: readonly PlannedOperation[]): Promise<PlannedOperation[] | undefined> {
-    const same = await mapConcurrent(previous, IDENTITY_CONCURRENCY, async ({ mediaFile }) => {
-      if (!isMusicFile(mediaFile.path)) return true;
-      const now = await tagSource(mediaFile.path);
-      return now !== undefined && now === tagSources.get(mediaFile);
-    });
+    const same = await mapConcurrent(previous, IDENTITY_CONCURRENCY, (op) => tagsCurrent(op.mediaFile));
     if (same.includes(false)) return undefined;
     const operations = await this.corrector(previous).replan();
     await checkOutputFolders(this.output, operations, { dryRun: true });
