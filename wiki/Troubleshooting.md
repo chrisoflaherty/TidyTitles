@@ -182,7 +182,7 @@ To fix it without renaming the file by hand, search with other words: in the app
 
 ### The wrong movie or show was picked
 
-Use **Change Match…** on the row (app) and pick the right result. For a TV show, leave **Also use this show for the other files named "…"** checked to fix every episode at once. In the CLI, choose **Search with different words...** in the match prompt.
+Use **Change Match…** on the row (app) and pick the right result. For a TV show, leave **Also use this show for the other files named "…"** checked to fix every episode at once. For music, check **Also use this album for the other tracks in this folder**. In the CLI, choose **Search with different words...** in the match prompt.
 
 ### "Searching for movies needs a TMDB API key" in Change Match
 

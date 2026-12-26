@@ -539,18 +539,19 @@ function albumGroupKey(parsed: ParsedMusicInfo): string {
 }
 
 /**
- * True when the album's track list confirms the tags: a track with the same
- * normalized title (exactly, not by containment) whose artist matches as in
- * `verifyTrackMatch`. Stricter than the per-track search on purpose; a
- * track this does not confirm falls back to that search.
+ * The tracks of an album's track list that the tags name: the same
+ * normalized title (exactly, not by containment) and an artist that matches
+ * as in `verifyTrackMatch`. Stricter than the per-track search on purpose.
  */
-function confirmedOnAlbum(parsed: ParsedMusicInfo, tracks: readonly Track[]): boolean {
+export function tracksNamedByTags(parsed: ParsedMusicInfo, tracks: readonly Track[]): Track[] {
   const title = normalizeForMatch(parsed.title ?? "");
-  if (title === "") return false;
-  return verifyTrackMatch(
-    parsed,
-    tracks.filter((track) => normalizeForMatch(track.title) === title),
-  );
+  if (title === "") return [];
+  return tracks.filter((track) => normalizeForMatch(track.title) === title && verifyTrackMatch(parsed, [track]));
+}
+
+/** False when a file's own tags name a different album than the one chosen for its folder. */
+export function tagsAllowAlbum(parsedAlbum: string | undefined, albumTitle: string): boolean {
+  return !parsedAlbum || normalizeForMatch(parsedAlbum) === normalizeForMatch(albumTitle);
 }
 
 /**
@@ -602,7 +603,7 @@ class SelectionMemory {
     if (!track.album) return;
     this.albumByDir.set(path.normalize(dir), {
       key: SelectionMemory.albumKey(track.album),
-      title: normalizeForMatch(track.album.title),
+      title: track.album.title,
     });
   }
 
@@ -613,7 +614,7 @@ class SelectionMemory {
   findOnChosenAlbum(dir: string, tracks: readonly Track[], parsedAlbum: string | undefined): number {
     const chosen = this.albumByDir.get(path.normalize(dir));
     if (!chosen) return -1;
-    if (parsedAlbum && normalizeForMatch(parsedAlbum) !== chosen.title) return -1;
+    if (!tagsAllowAlbum(parsedAlbum, chosen.title)) return -1;
     return tracks.findIndex(
       (track) => track.album !== undefined && SelectionMemory.albumKey(track.album) === chosen.key,
     );
@@ -1083,7 +1084,7 @@ export class RenameService {
         out.unchecked = true;
         return "unverified";
       }
-      if (album.kind === "tracks" && confirmedOnAlbum(parsed, album.tracks)) return "verified";
+      if (album.kind === "tracks" && tracksNamedByTags(parsed, album.tracks).length > 0) return "verified";
     }
 
     try {

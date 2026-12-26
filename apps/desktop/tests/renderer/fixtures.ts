@@ -183,6 +183,7 @@ export function createFakeApi(state: AppState = appState(), updates: UpdateState
     getMatchContext: vi.fn<TidyTitlesApi["getMatchContext"]>(async () => ({ kind: "unavailable" })),
     searchMatches: vi.fn<TidyTitlesApi["searchMatches"]>(async () => ({ kind: "unavailable" })),
     chooseMatch: vi.fn<TidyTitlesApi["chooseMatch"]>(async () => ({ kind: "unavailable" })),
+    cancelMatch: vi.fn<TidyTitlesApi["cancelMatch"]>(async () => {}),
     clearMatch: vi.fn<TidyTitlesApi["clearMatch"]>(async () => ({ kind: "applied" })),
     getEditableName: vi.fn<TidyTitlesApi["getEditableName"]>(async () => ({ kind: "unavailable" })),
     setFileName: vi.fn<TidyTitlesApi["setFileName"]>(async () => ({ kind: "applied" })),

@@ -210,6 +210,8 @@ export class AppController {
    * "none", it holds matches that wait for a usable output folder.
    */
   private corrector: PlanCorrector | null = null;
+  /** Stops the album lookup of a running `chooseMatch`. */
+  private matchAbort: AbortController | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
   private lastSearch: { id: string; fileId: number; query: MatchQuery; options: SelectableOption[] } | null = null;
   /** A new search or a dropped plan invalidates every older in-flight search. */
@@ -1038,7 +1040,16 @@ export class AppController {
       if (!result.providerAvailable) return { kind: "noProvider", mediaType: query.mediaType };
       const id = randomUUID();
       this.lastSearch = { id, fileId, query: result.query, options: result.options };
-      return { kind: "results", searchId: id, query: result.query, options: result.options };
+      const albumCounts = result.options.flatMap((option) =>
+        option.kind === "track" ? [target.corrector.albumFiles(target.index, option).length] : [],
+      );
+      return {
+        kind: "results",
+        searchId: id,
+        query: result.query,
+        options: result.options,
+        ...(query.mediaType === "music" ? { albumCounts } : {}),
+      };
     } catch (error) {
       if (version !== this.searchVersion) return { kind: "unavailable" };
       return { kind: "error", error: describeLookupError(error) };
@@ -1060,16 +1071,24 @@ export class AppController {
             ...(options.episode !== undefined ? { episode: options.episode } : {}),
           }
         : search.query;
+    const abort = option.kind === "track" ? new AbortController() : null;
+    this.matchAbort = abort;
     try {
       const result = await this.correct(target.corrector, () =>
-        target.corrector.chooseMatch(target.index, query, option, { applyToSimilar: options.applyToSimilar }),
+        target.corrector.chooseMatch(target.index, query, option, {
+          applyToSimilar: options.applyToSimilar,
+          signal: abort?.signal,
+        }),
       );
       switch (result.kind) {
         case "applied": {
-          const title = option.kind === "track" ? `${option.artist.name} – ${option.title}` : option.title;
+          const track = option.kind === "track";
+          const several = track && result.changed.length + result.unmatched.length > 1;
+          const title = several ? option.album!.title : track ? `${option.artist.name} – ${option.title}` : option.title;
+          const missing = track ? "not found on it, left unchanged" : "had no such episode";
           this.setStatus(
-            result.changed.length > 1
-              ? `Matched ${plural(result.changed.length, "file")} to ${title}${result.unmatched.length ? `; ${plural(result.unmatched.length, "file")} had no such episode` : ""}`
+            result.changed.length > 1 || several
+              ? `Matched ${plural(result.changed.length, "file")} to ${title}${result.unmatched.length ? `; ${plural(result.unmatched.length, "file")} ${missing}` : ""}`
               : `Matched ${target.name} to ${title}`,
             result.unmatched.length ? "warning" : "success",
           );
@@ -1082,8 +1101,13 @@ export class AppController {
           return { kind: "needsEpisode" };
       }
     } catch (error) {
+      if (abort?.signal.aborted) return { kind: "unavailable" };
       return { kind: "error", error: describeLookupError(error) };
     }
+  }
+
+  cancelMatch(): void {
+    this.matchAbort?.abort();
   }
 
   async clearMatch(fileId: number): Promise<CorrectionOutcome> {
