@@ -200,6 +200,8 @@ Undo removes a copy only when both it and the original match their recorded fing
 
 Undo also puts back the tags a rename wrote into music files, and removes the NFO files it created if they are unchanged (a `tvshow.nfo` only when no episode is left in its folder). **Undo Complete** then shows **Tags put back** and **NFO files removed**, and lists files left as they were: tags of a file changed after the rename, an NFO file you edited, or a `tvshow.nfo` other episodes still use.
 
+If the list still shows that rename, the new names come back after Undo, with your matches, answers, and typed names, so you can fix one name and rename again. They are planned again from the files on disk. To start over instead, click **Fetch Metadata**. You always need to fetch again when a file could not be put back, when a lookup had failed, when music files were moved (their tags are read again), or when you changed the list, **Type**, **Provider**, or a setting that affects lookups after the rename.
+
 ### Rename History
 
 **History** (toolbar), or **Rename** → **Rename History…**, lists every rename in the history, newest first: when it happened (for example "Saturday, November 7 at 7:00 PM"), how many files, whether they were renamed, copied, or linked, and the first new name. **Undo…** next to an entry asks for confirmation and then undoes that entry, even if it isn't the newest. Later renames stay as they are. A file that a later rename moved away shows as not found. A file that is no longer the one this rename produced (replaced by another file, or a copy that was changed since) is left in place and listed under **Left in place** with the reason.
