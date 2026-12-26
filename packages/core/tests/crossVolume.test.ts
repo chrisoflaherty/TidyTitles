@@ -19,8 +19,12 @@ const faults: { current: Fault[] } = { current: [] };
 /** A volume without hard links: every link fails, and every copy of a file's contents is counted. */
 const linkless = vi.hoisted(() => ({
   on: false,
+  /** What the volume says when asked for a link. */
+  code: "ENOTSUP",
   copies: 0,
-  /** Runs once, right after the next exclusive create (the claim on the new name). */
+  /** Inode reported for a path or, without one, for an open file (default: the real one). */
+  ino: undefined as ((real: bigint, p?: string) => bigint) | undefined,
+  /** Runs once, right after the next exclusively created file (the claim on the new name) is closed. */
   afterClaim: undefined as ((claimed: string) => Promise<void>) | undefined,
 }));
 
@@ -37,6 +41,11 @@ vi.mock("node:fs", async (importOriginal) => {
     createReadStream: (...args: Parameters<typeof actual.createReadStream>) => {
       linkless.copies += 1;
       return actual.createReadStream(...args);
+    },
+    lstatSync: (p: string, options?: { bigint: true }) => {
+      const s = actual.lstatSync(p, options);
+      if (linkless.ino && typeof s?.ino === "bigint") s.ino = linkless.ino(s.ino, p);
+      return s;
     },
     renameSync: (from: string, to: string) => {
       const i = faults.current.findIndex((f) => f.op === "renameSync");
@@ -69,15 +78,28 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       const f = take("link");
       await f?.before?.();
       if (f) throw errno(f.code);
-      if (linkless.on) throw errno("ENOTSUP");
+      if (linkless.on) throw errno(linkless.code);
       return actual.link(from, to);
     },
     open: async (p: string, flags?: string, mode?: number) => {
       const handle = await actual.open(p, flags, mode);
+      const fstat = handle.stat.bind(handle);
+      if (linkless.ino) {
+        handle.stat = (async (options: { bigint: true }) => {
+          const s = await fstat(options);
+          s.ino = linkless.ino!(s.ino);
+          return s;
+        }) as typeof handle.stat;
+      }
       const hook = flags === "wx" ? linkless.afterClaim : undefined;
       if (hook) {
         linkless.afterClaim = undefined;
-        await hook(p);
+        // Once closed: Windows does not let anyone replace an open file.
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          await hook(p);
+        };
       }
       return handle;
     },
@@ -111,7 +133,7 @@ let media: string;
 
 beforeEach(async () => {
   faults.current = [];
-  Object.assign(linkless, { on: false, copies: 0, afterClaim: undefined });
+  Object.assign(linkless, { on: false, code: "ENOTSUP", copies: 0, ino: undefined, afterClaim: undefined });
   dir = await mkdtemp(path.join(os.tmpdir(), "tidytitles-xvol-"));
   media = path.join(dir, "media");
   await mkdir(media);
@@ -264,6 +286,43 @@ describe("volumes without hard links", () => {
     await expect(moveFile(src, dest)).rejects.toThrow(/already exists/);
     expect(await readFile(src, "utf8")).toBe("DATA");
     expect(await readFile(dest, "utf8")).toBe("");
+  });
+
+  it("recognizes the answer Windows gives on FAT and exFAT (EISDIR)", async () => {
+    linkless.code = "EISDIR";
+    const src = await touch(media, "a.mkv", "DATA");
+    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
+    expect(result!.status).toBe("completed");
+    expect(await names(media)).toEqual(["b.mkv"]);
+    expect(linkless.copies).toBe(0);
+    const linked = op(path.join(media, "b.mkv"), path.join(media, "c.mkv"));
+    await new FileRenamer({ transferMode: "hardlink" }).execute([linked]);
+    expect(linked).toMatchObject({ status: "skipped", errorMessage: expect.stringMatching(/support hard links/) });
+  });
+
+  it("works on a volume that reports inode 0 for every file, and still refuses a changed claim", async () => {
+    linkless.ino = () => 0n;
+    const src = await touch(media, "a.mkv", "DATA");
+    const renamer = new FileRenamer();
+    const [result] = await renamer.execute([op(src, path.join(media, "b.mkv"))]);
+    expect(result!.status).toBe("completed");
+    await renamer.undo([result!]);
+    expect(await names(media)).toEqual(["a.mkv"]);
+    linkless.afterClaim = async (claimed) => void (await touch(media, path.basename(claimed), "THEIRS"));
+    const [refused] = await renamer.execute([op(src, path.join(media, "b.mkv"))]);
+    expect(refused!.status).toBe("failed");
+    expect(await readFile(src, "utf8")).toBe("DATA");
+    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("THEIRS");
+  });
+
+  it("leaves the original alone when it cannot recognize its own claim", async () => {
+    let n = 1n;
+    linkless.ino = (real, p) => (p?.endsWith("b.mkv") ? n++ : real); // never the same number twice
+    const src = await touch(media, "a.mkv", "DATA");
+    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
+    expect(result!.status).toBe("failed");
+    expect(await readFile(src, "utf8")).toBe("DATA");
+    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("");
   });
 
   it("gives a name to one of 20 files that want it and keeps the other 19", async () => {
