@@ -3,12 +3,14 @@
 import { DEFAULT_EPISODE_ORDER, type EpisodeOrder } from "../episodeOrder";
 import {
   AuthenticationError,
+  ConnectionError,
   EpisodeOrderUnavailableError,
   ProviderError,
   RateLimitError,
 } from "../errors";
 import { DEFAULT_METADATA_LANGUAGE, tvdbLanguageCode } from "../languages";
 import { createEpisode, createTVShow, type Episode, type TVShow } from "../models";
+import { ConnectionBreaker, type ConnectionBreakerOptions } from "./breaker";
 import type { FetchFn, TVProvider } from "./base";
 import { RunMemo } from "./memo";
 import {
@@ -49,6 +51,8 @@ export interface TVDBClientOptions {
   fetch?: FetchFn;
   /** Per-request timeout in milliseconds (default 30,000). */
   timeoutMs?: number;
+  /** When to stop waiting for a server that cannot be reached (see `ConnectionBreaker`). */
+  breaker?: ConnectionBreakerOptions;
   /** Retries for HTTP 429 (default: 2 retries, honoring `Retry-After` up to 10 s). */
   rateLimitRetry?: RateLimitRetryOptions;
   /**
@@ -100,7 +104,7 @@ export class TVDBClient implements TVProvider {
     this.apiKey = options.apiKey;
     this.pin = options.pin;
     this.cache = options.cache;
-    this.fetchFn = options.fetch ?? globalThis.fetch;
+    this.fetchFn = new ConnectionBreaker(options.breaker).wrap(options.fetch ?? globalThis.fetch);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.rateLimitRetry = options.rateLimitRetry ?? {};
     const language = tvdbLanguageCode(options.language ?? DEFAULT_METADATA_LANGUAGE);
@@ -245,7 +249,7 @@ export class TVDBClient implements TVProvider {
     });
   }
 
-  /** Get TV show details by ID, or `undefined` if the request fails. */
+  /** Get TV show details by ID, or `undefined` if the server refuses the request. */
   async getShow(showId: number): Promise<TVShow | undefined> {
     const item = await this.seriesRecord(showId);
     if (!item) return undefined;
@@ -426,10 +430,10 @@ export class TVDBClient implements TVProvider {
     return all;
   }
 
-  /** The `/series/{id}` record, once per run. Only request failures count as a miss. */
+  /** The `/series/{id}` record, once per run. Only a request the server refuses counts as a miss. */
   private async seriesRecord(showId: number): Promise<JsonObject | undefined> {
     const data = await this.memo.run(`series:${showId}`, () => this.request(`/series/${showId}`)).catch((error) => {
-      if (error instanceof ProviderError) return undefined;
+      if (error instanceof ProviderError && !(error instanceof ConnectionError)) return undefined;
       throw error;
     });
     if (!data) return undefined;
@@ -560,9 +564,17 @@ function isEpisodeId(id: unknown): id is number | string {
   return typeof id === "string" && /^[1-9]\d*$/.test(id);
 }
 
-/** Preserve optional lookups' fallback behavior after the memo has evicted a failed request. */
+/**
+ * Preserve optional lookups' fallback behavior after the memo has evicted a
+ * failed request. A lost connection stays an error: it says nothing about the show.
+ */
 function optionalLookupFailure(error: unknown): undefined {
-  if (error instanceof AuthenticationError || error instanceof RateLimitError || !(error instanceof ProviderError)) {
+  if (
+    error instanceof AuthenticationError ||
+    error instanceof RateLimitError ||
+    error instanceof ConnectionError ||
+    !(error instanceof ProviderError)
+  ) {
     throw error;
   }
   return undefined;

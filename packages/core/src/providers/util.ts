@@ -4,7 +4,7 @@
  * relied on (`int()`, `date.fromisoformat()`).
  */
 
-import { ProviderError } from "../errors";
+import { ConnectionError, ProviderError } from "../errors";
 import type { FetchFn } from "./base";
 
 /** Default per-request timeout, matching the Python httpx clients (30 s). */
@@ -56,7 +56,7 @@ function transportFailure(error: unknown, timeoutMs?: number): string {
 
 /**
  * Send a request with a timeout. Network failures and timeouts are rethrown
- * as `ProviderError` (with the original error as `cause`).
+ * as `ConnectionError` (with the original error as `cause`).
  */
 export async function sendRequest(
   fetchFn: FetchFn,
@@ -69,7 +69,7 @@ export async function sendRequest(
     return await fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   } catch (error) {
     const reason = transportFailure(error, timeoutMs);
-    throw new ProviderError(`${label} request failed: ${reason}`, {
+    throw new ConnectionError(`${label} request failed: ${reason}`, {
       cause: error,
     });
   }
@@ -155,7 +155,7 @@ export async function sendWithRateLimitRetry(
   }
 }
 
-/** Parse a response body as JSON, rethrowing parse failures as `ProviderError`. */
+/** Parse a response body as JSON, rethrowing parse failures as `ProviderError` and a lost connection as `ConnectionError`. */
 export async function readJson(response: Response, label: string): Promise<unknown> {
   try {
     return await response.json();
@@ -164,7 +164,7 @@ export async function readJson(response: Response, label: string): Promise<unkno
       throw new ProviderError(`${label} returned invalid JSON`, { cause: error });
     }
     const reason = transportFailure(error);
-    throw new ProviderError(`${label} response body read failed: ${reason}`, { cause: error });
+    throw new ConnectionError(`${label} response body read failed: ${reason}`, { cause: error });
   }
 }
 
