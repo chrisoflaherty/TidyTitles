@@ -91,7 +91,7 @@ describe("corrections with output folders", () => {
     const source = await touch(media, "The.Matrix.1999.mkv");
     const s = session();
     s.transferMode = "hardlink";
-    vi.spyOn(transfer, "crossesVolumes").mockImplementation((_, destination) => path.dirname(destination) === shows);
+    vi.spyOn(transfer, "crossesVolumesAsync").mockImplementation(async (_, destination) => path.dirname(destination) === shows);
     const corrector = s.corrector(await s.plan([source]));
     expect(corrector.operations[0]!.status).toBe("pending");
 

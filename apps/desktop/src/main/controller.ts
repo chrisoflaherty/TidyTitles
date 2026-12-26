@@ -164,6 +164,8 @@ export class AppController {
   private session: RenameSession | null = null;
   private busy: BusyKind | null = null;
   private abort: AbortController | null = null;
+  /** Stops the check of the plan for a new transfer mode (while busy "checking"). */
+  private transferCheck: AbortController | null = null;
   private readonly pending = new Map<string, PendingSelection>();
   private options: RunOptions = {
     mediaType: "auto",
@@ -269,6 +271,7 @@ export class AppController {
 
   /** Drop the current plan (the list or the settings changed). */
   private resetPlan(): void {
+    this.transferCheck?.abort();
     this.operations = null;
     this.plan = "none";
     this.session = null;
@@ -362,25 +365,58 @@ export class AppController {
     this.emitState();
   }
 
-  setOptions(options: Partial<RunOptions>): void {
-    if (this.busy) return;
+  /**
+   * Change toolbar options. Also taken while a new transfer mode is checked,
+   * so choosing another mode replaces a check that a slow share holds up.
+   */
+  async setOptions(options: Partial<RunOptions>): Promise<void> {
+    if (this.busy && this.busy !== "checking") return;
     const next = { ...this.options, ...options };
     const changedLookup =
       next.mediaType !== this.options.mediaType || next.provider !== this.options.provider;
     const changedTransfer = next.transferMode !== this.options.transferMode;
     this.options = next;
     this.coerceProvider();
-    // A new transfer mode needs no new lookup: only hard links that cannot
-    // work are marked (or unmarked) in the plan.
-    if (changedTransfer && this.plan === "planned" && this.session && this.operations) {
-      this.session.transferMode = next.transferMode;
-      applyTransferChecks(this.operations, next.transferMode);
-    }
     if (changedLookup && this.plan === "planned") {
       this.resetPlan();
       this.setStatus("Options changed. Fetch metadata again to update the new names.");
     }
+    if (changedTransfer && this.plan === "planned" && this.session && this.operations) {
+      await this.changeTransferMode(this.session, this.operations, next.transferMode);
+    } else {
+      this.emitState();
+    }
+  }
+
+  /**
+   * A new transfer mode needs no new lookup: only hard links that cannot
+   * work are marked (or unmarked) in the plan. Nothing can be renamed
+   * meanwhile, and the session gets the mode together with the marks, so a
+   * plan is never carried out in a mode it was not checked for.
+   */
+  private async changeTransferMode(
+    session: RenameSession,
+    operations: PlannedOperation[],
+    mode: RunOptions["transferMode"],
+  ): Promise<void> {
+    this.transferCheck?.abort();
+    const check = new AbortController();
+    this.transferCheck = check;
+    this.busy = "checking";
     this.emitState();
+    try {
+      await applyTransferChecks(operations, mode, { signal: check.signal });
+      if (!check.signal.aborted) session.transferMode = mode;
+    } catch (error) {
+      if (!check.signal.aborted) throw error;
+    } finally {
+      // A newer check that replaced this one is still busy.
+      if (this.transferCheck === check) {
+        this.transferCheck = null;
+        this.busy = null;
+        this.emitState();
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
