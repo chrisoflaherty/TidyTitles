@@ -1069,11 +1069,15 @@ export class ConfigService {
     return (await this.readRawHistory(this.restoredFile)).filter((id): id is string => typeof id === "string");
   }
 
-  async rememberRestored(identity: string): Promise<void> {
+  /**
+   * Add identities to the restored files, newest last. Keeps the 4,096 most
+   * recent, plus `room` for an undo that must not push out its own files.
+   */
+  async rememberRestored(identities: readonly string[], room = 0): Promise<void> {
     await withHistoryLock(this.historyFile, async () => {
-      const recent = await this.restoredIdentities();
-      recent.push(identity);
-      await this.writeRawHistory(recent.slice(-4096), this.restoredFile);
+      const added = new Set(identities);
+      const recent = (await this.restoredIdentities()).filter((id) => !added.has(id));
+      await this.writeRawHistory([...recent, ...added].slice(-(4096 + room)), this.restoredFile);
     });
   }
 

@@ -603,6 +603,20 @@ describe("history", () => {
     expect(await s.loadHistory()).toHaveLength(2);
   });
 
+  it("keeps the 4,096 most recent restored files, plus room for a larger undo", async () => {
+    const s = service();
+    const ids = (from: number, to: number) => Array.from({ length: to - from }, (_, i) => `id-${from + i}`);
+    await s.rememberRestored(ids(0, 4_096));
+    await s.rememberRestored(["id-0", "new"]); // seen again: moved to the end, not repeated
+    expect(await s.restoredIdentities()).toEqual([...ids(2, 4_096), "id-0", "new"]);
+    await s.rememberRestored(["newer"]);
+    expect(await s.restoredIdentities()).toEqual([...ids(3, 4_096), "id-0", "new", "newer"]);
+
+    // An undo of 5,000 files keeps all of them, and none of the earlier ones make way.
+    await s.rememberRestored(ids(10_000, 15_000), 5_000);
+    expect(await s.restoredIdentities()).toEqual([...ids(3, 4_096), "id-0", "new", "newer", ...ids(10_000, 15_000)]);
+  });
+
   it("respects an active legacy lock even if the OS can rename over it", async () => {
     const s = service();
     await mkdir(configDir);
