@@ -2,7 +2,8 @@
  * Stops a provider client from waiting out a dead connection file by file.
  *
  * Only transport failures count (timeout, DNS, refused, reset, no network).
- * Any HTTP response, a 429 or 500 included, proves the server is reachable.
+ * Any HTTP response, a 429 or 500 included, proves the server is reachable,
+ * even when its body is slow or never completes.
  *
  * Until an outage has lasted `openAfterMs`, nothing changes: every request
  * is sent and fails or succeeds on its own, so a shorter drop costs exactly
@@ -46,6 +47,7 @@ export class ConnectionBreaker {
     return (input, init) => this.run(() => fetchFn(input, init));
   }
 
+  /** While closed this only sends the request and notes how it ended; the response is passed on untouched. */
   private async run(send: () => Promise<Response>): Promise<Response> {
     const startedAt = Date.now();
     const probe = this.open;
@@ -56,9 +58,10 @@ export class ConnectionBreaker {
       this.probing = true;
     }
     try {
-      const { response, bodyError } = await withBody(await send());
-      if (bodyError === undefined) this.succeeded();
-      else if (!isCancellation(bodyError)) this.failed(startedAt, bodyError);
+      const response = await send();
+      this.open = false;
+      this.downSince = undefined;
+      this.lastSuccessAt = Date.now();
       return response;
     } catch (error) {
       if (!isCancellation(error)) this.failed(startedAt, error);
@@ -66,12 +69,6 @@ export class ConnectionBreaker {
     } finally {
       if (probe) this.probing = false;
     }
-  }
-
-  private succeeded(): void {
-    this.open = false;
-    this.downSince = undefined;
-    this.lastSuccessAt = Date.now();
   }
 
   private failed(startedAt: number, error: unknown): void {
@@ -94,22 +91,4 @@ export class ConnectionBreaker {
 /** An aborted request says nothing about the connection (a timeout is a `TimeoutError`). */
 function isCancellation(error: unknown): boolean {
   return error instanceof Error && error.name === "AbortError";
-}
-
-/**
- * The response with its body already read, so a connection that dies after
- * the headers is noticed here. The caller then meets the same error when it
- * reads the body. An error response is passed on unread: its status is the
- * answer.
- */
-async function withBody(response: Response): Promise<{ response: Response; bodyError?: unknown }> {
-  if (!response.ok || response.body === null) return { response };
-  const { status, statusText, headers } = response;
-  const init = { status, statusText, headers };
-  try {
-    return { response: new Response(await response.arrayBuffer(), init) };
-  } catch (error) {
-    const broken = new ReadableStream({ start: (controller) => controller.error(error) });
-    return { response: new Response(broken, init), bodyError: error };
-  }
 }

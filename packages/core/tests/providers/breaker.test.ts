@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ConnectionBreaker } from "../../src/providers/breaker";
+import { createDefaultSettings, type Settings } from "../../src/config";
+import { ConnectionBreaker, DEFAULT_OPEN_AFTER_MS } from "../../src/providers/breaker";
 import type { FetchFn } from "../../src/providers/base";
 import { MusicBrainzClient } from "../../src/providers/musicbrainz";
 import { TMDBClient } from "../../src/providers/tmdb";
 import { TVDBClient } from "../../src/providers/tvdb";
 import { RenameService, type PlannedMediaFile } from "../../src/renameService";
+import { RenameSession } from "../../src/session";
 import { mockFetch, type MockReply } from "./mock-fetch";
 
 const refused = (): TypeError => new TypeError("fetch failed");
@@ -41,7 +43,7 @@ describe("ConnectionBreaker", () => {
   beforeEach(() => {
     sent = 0;
     reply = () => Promise.reject(refused());
-    const guarded = new ConnectionBreaker().wrap(() => {
+    const guarded = new ConnectionBreaker({ openAfterMs: 90_000 }).wrap(() => {
       sent++;
       return reply();
     });
@@ -131,18 +133,24 @@ describe("ConnectionBreaker", () => {
     expect(sent).toBe(14);
   });
 
-  it("counts a connection that dies after the headers", async () => {
-    reply = () =>
-      Promise.resolve(new Response(new ReadableStream({ start: (c) => c.error(new TypeError("terminated")) })));
-    for (let i = 0; i <= 90; i++) {
-      await expect((await call()).json()).rejects.toThrow("terminated");
+  it("passes the response on untouched, and a server that sent headers is reachable", async () => {
+    const stalled = new Response(new ReadableStream({ start: (c) => c.error(new TypeError("terminated")) }));
+    reply = () => Promise.resolve(stalled);
+    for (let i = 0; i <= 200; i++) {
+      expect(await call()).toBe(stalled);
       await vi.advanceTimersByTimeAsync(1000);
     }
-    const before = sent;
-    await expect(call()).rejects.toThrow("terminated");
-    expect(sent).toBe(before);
+    expect(sent).toBe(201);
   });
 });
+
+function createDefaultSettingsWithKeys(): Settings {
+  const settings = createDefaultSettings();
+  settings.api.tmdbApiKey = "k";
+  settings.api.tvdbApiKey = "k";
+  settings.tvProvider = "tvdb";
+  return settings;
+}
 
 describe("a batch against an unreachable server", () => {
   const movieFiles = (n: number): PlannedMediaFile[] =>
@@ -151,7 +159,7 @@ describe("a batch against an unreachable server", () => {
       parsedInfo: { title: `Movie ${i}`, year: 2001, mediaType: "movie" as const, rawFilename: `Movie ${i} (2001).mkv` },
     }));
 
-  it("reports 500 movies in 2 minutes and 24 requests, all as provider errors", async () => {
+  it("reports 500 movies one timeout after the limit, all as provider errors", async () => {
     fakeTimeouts();
     const mock = vi.fn(hang);
     const service = new RenameService({ movieProvider: new TMDBClient({ apiKey: "k", fetch: mock }) });
@@ -159,8 +167,8 @@ describe("a batch against an unreachable server", () => {
     const done = service.fetchMetadata(movieFiles(500)).then((files) => ({ files, ms: Date.now() - started }));
     await vi.advanceTimersByTimeAsync(20 * 60_000);
     const { files, ms } = await done;
-    expect(ms).toBe(120_000);
-    expect(mock).toHaveBeenCalledTimes(24);
+    expect(ms).toBe(DEFAULT_OPEN_AFTER_MS + 30_000);
+    expect(mock).toHaveBeenCalledTimes(6 * (DEFAULT_OPEN_AFTER_MS / 30_000 + 1));
     for (const file of files) {
       expect(file.lookupError).toEqual({
         kind: "provider",
@@ -172,12 +180,28 @@ describe("a batch against an unreachable server", () => {
 
   it("starts fresh with a new client", async () => {
     fakeTimeouts();
-    const old = new TMDBClient({ apiKey: "k", fetch: hang });
+    const old = new TMDBClient({ apiKey: "k", fetch: hang, breaker: { openAfterMs: 90_000 } });
     const run = new RenameService({ movieProvider: old }).fetchMetadata(movieFiles(100));
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     await run;
     const { fetch } = mockFetch([{ path: "/3/search/movie", reply: { json: { results: [] } } }]);
     await expect(new TMDBClient({ apiKey: "k", fetch }).searchMovie("x")).resolves.toEqual([]);
+  });
+
+  it("does not let one provider's outage touch another", async () => {
+    fakeTimeouts();
+    const { fetch } = mockFetch([
+      { method: "POST", path: "/v4/login", reply: { json: { data: { token: "t" } } } },
+      { path: "/v4/search", reply: { json: { data: [] } } },
+    ]);
+    const { providers } = new RenameSession(createDefaultSettingsWithKeys(), {
+      cache: false,
+      fetch: (input, init) => (String(input).includes("themoviedb") ? hang(input, init) : fetch(input, init)),
+    });
+    const run = new RenameService({ movieProvider: providers.movieProvider }).fetchMetadata(movieFiles(100));
+    await vi.advanceTimersByTimeAsync(20 * 60_000);
+    expect((await run).every((f) => f.lookupError?.kind === "provider")).toBe(true);
+    await expect(providers.tvProvider.searchShow("x")).resolves.toEqual([]);
   });
 
   it("lets a slow but working server answer", async () => {
@@ -196,6 +220,7 @@ describe("a batch against an unreachable server", () => {
   it("keeps MusicBrainz requests a second apart, and does not space the ones it never sends", async () => {
     const starts: number[] = [];
     const client = new MusicBrainzClient({
+      breaker: { openAfterMs: 90_000 },
       fetch: async () => {
         starts.push(Date.now());
         throw refused();
