@@ -1,0 +1,30 @@
+name: Measure
+on:
+  push:
+    branches: ["10wh-measure/linux-watch-all"]
+permissions:
+  contents: read
+concurrency:
+  group: measure-linux-watch
+  cancel-in-progress: false
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        what: [app, cli, check, suites]
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TIDYTITLES_DISABLE_UPDATES: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts --no-audit --no-fund > /dev/null && node node_modules/electron/install.js
+      - run: bash bench-tmp/setup.sh
+      - run: bash bench-tmp/${{ matrix.what }}-job.sh
