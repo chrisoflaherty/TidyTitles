@@ -4,6 +4,7 @@
  * relied on (`int()`, `date.fromisoformat()`).
  */
 
+import { reportRequestTrouble } from "../concurrency";
 import { ProviderError } from "../errors";
 import type { FetchFn } from "./base";
 import { shareCall, type SharedCall } from "./memo";
@@ -67,8 +68,11 @@ export async function sendRequest(
   timeoutMs: number,
 ): Promise<Response> {
   try {
-    return await fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetchFn(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status === 429 || response.status >= 500) reportRequestTrouble();
+    return response;
   } catch (error) {
+    reportRequestTrouble();
     const reason = transportFailure(error, timeoutMs);
     throw new ProviderError(`${label} request failed: ${reason}`, {
       cause: error,

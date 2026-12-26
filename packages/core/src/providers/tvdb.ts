@@ -80,7 +80,8 @@ export class TVDBClient implements TVProvider {
   static readonly BASE_URL = "https://api4.thetvdb.com/v4";
   static readonly PROVIDER_NAME = "tvdb";
 
-  readonly gatesRequests = true;
+  /** TVDB documents no limit; this is what one request at a time reaches on a fast connection. */
+  readonly extraRequestsPerSecond = 20;
 
   private readonly apiKey: string;
   private readonly pin?: string;

@@ -9,19 +9,8 @@ import type { Album, Episode, Movie, Track, TVShow } from "../models";
  */
 export type FetchFn = typeof globalThis.fetch;
 
-/** What every provider may say about its requests. */
-export interface RequestingProvider {
-  /**
-   * Optional: true when the provider sends every request through
-   * `throughRequestGate`, so the rename service limits the requests
-   * themselves. Without it a whole lookup counts as one request, even while
-   * it only waits for a request it shares with other lookups.
-   */
-  readonly gatesRequests?: boolean;
-}
-
 /** Movie metadata provider. */
-export interface MovieProvider extends RequestingProvider {
+export interface MovieProvider {
   /** Search for movies by title and optional year. */
   searchMovie(title: string, year?: number): Promise<Movie[]>;
   /** Get movie details by ID. */
@@ -29,7 +18,14 @@ export interface MovieProvider extends RequestingProvider {
 }
 
 /** TV show metadata provider. */
-export interface TVProvider extends RequestingProvider {
+export interface TVProvider {
+  /**
+   * Optional: set when the provider sends every request through
+   * `throughRequestGate`. Files waiting for a request they share then leave
+   * their slots to the requests of later files, while no more than this many
+   * requests start per second. Without it, each lookup holds a slot.
+   */
+  readonly extraRequestsPerSecond?: number;
   /** Search for TV shows by title and optional year. */
   searchShow(title: string, year?: number): Promise<TVShow[]>;
   /** Get TV show details by ID. */
@@ -53,7 +49,7 @@ export interface TVProvider extends RequestingProvider {
 }
 
 /** Music metadata provider. */
-export interface MusicProvider extends RequestingProvider {
+export interface MusicProvider {
   /** Search for recordings (tracks) by title and optional artist/album. */
   searchRecording(
     title: string,

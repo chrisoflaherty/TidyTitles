@@ -74,7 +74,8 @@ export class TMDBClient implements MovieProvider, TVProvider {
   static readonly BASE_URL = "https://api.themoviedb.org/3";
   static readonly PROVIDER_NAME = "tmdb";
 
-  readonly gatesRequests = true;
+  /** TMDB documents a limit "somewhere in the 40 requests per second range". */
+  readonly extraRequestsPerSecond = 30;
 
   private readonly apiKey: string;
   private readonly cache?: ResponseCache;

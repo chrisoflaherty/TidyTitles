@@ -36,23 +36,41 @@ function validateLimit(limit: number): void {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError(`Invalid limit: ${limit}`);
 }
 
+/** Extra tasks are counted over this long. */
+const RATE_WINDOW_MS = 1000;
+
+/** How long nothing may run before a job that is not one of the oldest starts anyway. */
+const STALLED_MS = 50;
+
 /**
  * Runs at most `limit` tasks at once; waiting tasks start in the order they
- * asked, or by the turn they were given (`takeTurn`).
+ * asked.
+ *
+ * A `job` is a lookup of several tasks (requests). The oldest `limit` jobs
+ * send theirs as soon as there is room. When they leave room, because they
+ * wait for a request they share, later jobs may use it for extra starts. Those
+ * are spread evenly and only fill up to `extraPerSecond` starts per second in
+ * all. After `stopExtra` there are none: a job waits until it is one of the
+ * oldest, as if each job held a slot from start to end, and an extra task that
+ * failed by then is run once more in its turn. A single task (`run`) never
+ * starts early.
  */
 export class Limiter {
   private active = 0;
   private turns = 0;
+  /** Turns of unfinished jobs and single tasks, oldest first. */
+  private readonly unfinished: number[] = [];
   /** Waiting tasks, by turn. */
-  private readonly waiting: Array<{ turn: number; grant: () => void }> = [];
+  private readonly waiting: Array<{ turn: number; early: boolean; grant: (extra: boolean) => void }> = [];
+  /** When the latest tasks started (at most `extraPerSecond`), oldest first. */
+  private readonly starts: number[] = [];
+  private timer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(readonly limit: number) {
+  constructor(
+    readonly limit: number,
+    private extraPerSecond = 0,
+  ) {
     validateLimit(limit);
-  }
-
-  /** A place in line for several `run` calls, so the later ones do not go to the back. */
-  takeTurn(): number {
-    return this.turns++;
   }
 
   /**
@@ -60,67 +78,135 @@ export class Limiter {
    * started when the signal aborts never starts (the call rejects with the
    * signal's reason); a task that has started runs to completion.
    */
-  async run<T>(task: () => Promise<T>, signal?: AbortSignal, turn = this.takeTurn()): Promise<T> {
+  run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.job((start) => start(task), signal, false);
+  }
+
+  /** Run `job`, which passes each of its tasks to the function it is given. */
+  async job<T>(job: (start: RequestGate) => Promise<T>, signal?: AbortSignal, early = true): Promise<T> {
     signal?.throwIfAborted();
-    if (this.active < this.limit) {
-      this.active += 1;
-    } else {
-      await this.waitForSlot(signal, turn);
-    }
+    const turn = this.turns++;
+    this.unfinished.push(turn);
     try {
-      signal?.throwIfAborted();
-      return await task();
+      return await job((task) => this.runTask(task, signal, turn, early));
     } finally {
-      this.release();
+      this.unfinished.splice(this.unfinished.indexOf(turn), 1);
+      this.startWaiting();
     }
   }
 
-  /** Wait in line for a slot; leaving the line on abort. */
-  private waitForSlot(signal: AbortSignal | undefined, turn: number): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+  /** From now on only the oldest jobs start tasks. */
+  stopExtra(): void {
+    this.extraPerSecond = 0;
+  }
+
+  private async runTask<T>(
+    task: () => Promise<T>,
+    signal: AbortSignal | undefined,
+    turn: number,
+    early: boolean,
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    const extra = await this.waitForSlot(signal, turn, early);
+    try {
+      signal?.throwIfAborted();
+      return await task();
+    } catch (error) {
+      // Extra tasks stopped because of trouble; this one ran into it only because it was early.
+      if (!extra || this.extraPerSecond > 0 || signal?.aborted) throw error;
+    } finally {
+      this.active -= 1;
+      this.startWaiting();
+    }
+    return this.runTask(task, signal, turn, false);
+  }
+
+  /** Wait in line for a slot (true for an extra start); leaving the line on abort. */
+  private waitForSlot(signal: AbortSignal | undefined, turn: number, early: boolean): Promise<boolean> {
+    return new Promise<boolean>((resolve, reject) => {
       const onAbort = (): void => {
         const index = this.waiting.indexOf(waiter);
         if (index >= 0) this.waiting.splice(index, 1);
+        this.startWaiting();
         reject(signal!.reason);
       };
-      const grant = (): void => {
+      const grant = (extra: boolean): void => {
         signal?.removeEventListener("abort", onAbort);
-        resolve();
+        resolve(extra);
       };
-      const waiter = { turn, grant };
+      const waiter = { turn, early, grant };
       let place = this.waiting.length;
       while (place > 0 && this.waiting[place - 1]!.turn > turn) place -= 1;
       this.waiting.splice(place, 0, waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
+      this.startWaiting();
     });
   }
 
-  private release(): void {
-    const next = this.waiting.shift();
-    // The slot passes directly to the next waiter, so `active` stays the same.
-    if (next) next.grant();
-    else this.active -= 1;
+  /** Start waiting tasks: those of the oldest jobs, then extra ones, in line. */
+  private startWaiting(): void {
+    clearTimeout(this.timer);
+    while (this.waiting.length > 0 && this.active < this.limit) {
+      if (this.waiting[0]!.turn <= (this.unfinished[this.limit - 1] ?? Infinity)) {
+        this.start(0, false);
+        continue;
+      }
+      const next = this.extraPerSecond > 0 ? this.waiting.findIndex((waiter) => waiter.early) : -1;
+      if (next < 0) {
+        // The oldest jobs may all be waiting for a later one: do not wait forever.
+        if (this.active === 0) this.timer = setTimeout(() => this.start(0, false), STALLED_MS);
+        return;
+      }
+      const delay = this.extraDelay();
+      if (delay > 0) {
+        this.timer = setTimeout(() => this.startWaiting(), Math.ceil(delay));
+        return;
+      }
+      this.start(next, true);
+    }
+  }
+
+  private start(place: number, extra: boolean): void {
+    this.active += 1;
+    this.starts.push(performance.now());
+    while (this.starts.length > this.extraPerSecond) this.starts.shift();
+    this.waiting.splice(place, 1)[0]!.grant(extra);
+  }
+
+  /** Milliseconds until the rate allows an extra task. */
+  private extraDelay(): number {
+    const { starts, extraPerSecond } = this;
+    if (starts.length === 0) return 0;
+    const spaced = starts.at(-1)! + RATE_WINDOW_MS / extraPerSecond;
+    const next = starts.length < extraPerSecond ? spaced : Math.max(spaced, starts[0]! + RATE_WINDOW_MS);
+    return next - performance.now();
   }
 }
 
 /** Sends one request when there is room for it. */
 export type RequestGate = <T>(send: () => Promise<T>) => Promise<T>;
 
-const requestGate = new AsyncLocalStorage<RequestGate>();
+const requestGate = new AsyncLocalStorage<{ send: RequestGate; onTrouble: () => void }>();
 
 /**
  * Run a lookup whose provider sends its requests `throughRequestGate`. The
  * gate follows the lookup through its awaits, so providers do not pass it
  * along; calls outside a lookup (a search from a prompt) have none.
+ * `onTrouble` is called when a request fails or the server is overloaded.
  */
-export function withRequestGate<T>(gate: RequestGate, lookup: () => Promise<T>): Promise<T> {
-  return requestGate.run(gate, lookup);
+export function withRequestGate<T>(send: RequestGate, onTrouble: () => void, lookup: () => Promise<T>): Promise<T> {
+  return requestGate.run({ send, onTrouble }, lookup);
 }
 
 /** Send a request through the current lookup's gate, or at once without one. */
 export function throughRequestGate<T>(send: () => Promise<T>): Promise<T> {
   const gate = requestGate.getStore();
-  return gate ? gate(send) : send();
+  return gate ? gate.send(send) : send();
+}
+
+/** Tell the current lookup's gate, if any, that the server or the connection is in trouble. */
+export function reportRequestTrouble(): void {
+  requestGate.getStore()?.onTrouble();
 }
 
 /**

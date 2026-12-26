@@ -70,9 +70,11 @@ function heldServer() {
   };
 }
 
+/** Without the rate for extra requests (tests/concurrency.test.ts covers it), so nothing depends on time. */
+const unpaced = { extraRequestsPerSecond: Infinity };
 const CLIENTS = {
-  TMDB: (fetch: FetchFn) => new TMDBClient({ apiKey: "k", fetch }),
-  TVDB: (fetch: FetchFn) => new TVDBClient({ apiKey: "k", fetch }),
+  TMDB: (fetch: FetchFn) => Object.assign(new TMDBClient({ apiKey: "k", fetch }), unpaced),
+  TVDB: (fetch: FetchFn) => Object.assign(new TVDBClient({ apiKey: "k", fetch }), unpaced),
 };
 
 const showFiles = (shows: number[]) =>
@@ -175,35 +177,68 @@ describe("request limit across providers", () => {
   it("does not make a search from a prompt wait behind the run's requests", async () => {
     const server = heldServer();
     const tmdb = CLIENTS.TMDB(server.fetch);
-    let searched = false;
-    const { done } = await start(
-      ["Film A (2001).mkv", "Film B (2001).mkv", "Film C (2001).mkv"].map((f) => path.join("/m", f)),
-      {
-        movieProvider: {
-          gatesRequests: true,
-          searchMovie: async (title, year) => {
-            const found = await tmdb.searchMovie(title, year);
-            return [...found, ...found.map((m) => ({ ...m, id: 2 }))];
-          },
-          getMovie: async () => undefined,
-        },
-        fetchConcurrency: 1,
-        selectionCallback: async () => {
-          if (!searched) {
-            searched = true;
-            const search = tmdb.searchMovie("Other words");
-            await tick();
-            // Sent although the only slot is taken.
-            expect(server.paths().some((p) => p.includes("Other+words"))).toBe(true);
-            for (const release of server.open.splice(0)) release();
-            await search;
-          }
-          return 0;
-        },
+    const several = Object.assign(CLIENTS.TMDB(server.fetch), {
+      searchShow: async (title: string) => {
+        const found = await tmdb.searchShow(title);
+        return [...found, ...found.map((show) => ({ ...show, id: show.id + 100 }))];
       },
-    );
+    });
+    let searched = false;
+    const { done } = await start(showFiles([1, 2, 3]), {
+      tvProvider: several,
+      fetchConcurrency: 1,
+      selectionCallback: async () => {
+        if (!searched) {
+          searched = true;
+          const search = tmdb.searchShow("Other words 9");
+          await tick();
+          // Sent although the only slot is taken.
+          expect(server.paths().some((p) => p.includes("Other+words"))).toBe(true);
+          for (const release of server.open.splice(0)) release();
+          await search;
+        }
+        return 0;
+      },
+    });
     await server.answerAll(done);
     await done;
     expect(searched).toBe(true);
+  });
+
+  it.each<[string, MockReply, number]>([
+    ["a 429", { status: 429, headers: { "Retry-After": "0" } }, 0],
+    ["a server error", { status: 503 }, 4],
+    ["a dropped connection", new TypeError("fetch failed"), 4],
+  ])("goes back to one lookup per slot after %s", async (_name, trouble, lost) => {
+    let troubled = false;
+    let open = 0;
+    let maxOpen = 0;
+    const { fetch } = mockFetch([
+      {
+        path: /.*/,
+        reply: async (request) => {
+          // Only requests sent after the trouble count; earlier ones finish first.
+          const after = troubled;
+          if (after) maxOpen = Math.max(maxOpen, ++open);
+          await tick();
+          await tick();
+          if (after) open -= 1;
+          if (!troubled && request.url.pathname.includes("/season/")) {
+            troubled = true;
+            return trouble;
+          }
+          return reply(request);
+        },
+      },
+    ]);
+    const { parsed, done } = await start(
+      Array.from({ length: 9 }, (_, i) => showFiles([i + 1])).flat(),
+      { tvProvider: CLIENTS.TMDB(fetch), fetchConcurrency: 4 },
+    );
+    await done;
+    // The 4 oldest files want one or two different requests at a time (and a 429 is tried again).
+    expect(maxOpen).toBeLessThanOrEqual(3);
+    // Only the callers that share the failure lose their match; a 429 is retried.
+    expect(parsed.filter((f) => !f.matchedMetadata).length).toBe(lost);
   });
 });
