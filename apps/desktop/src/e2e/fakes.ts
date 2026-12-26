@@ -44,6 +44,7 @@ export const MOVIES: Record<string, Movie[]> = {
   inception: [
     createMovie({ id: 27205, title: "Inception", originalTitle: "Inception", year: 2010, releaseDate: "2010-07-15", posterPath: "/inception.jpg" }),
   ],
+  "held film": [createMovie({ id: 900, title: "Held Film", originalTitle: "Held Film", year: 2015, releaseDate: "2015-02-03" })],
   // Other words for "Change Match" searches.
   "matrix reloaded": [
     createMovie({ id: 604, title: "The Matrix Reloaded", originalTitle: "The Matrix Reloaded", year: 2003, releaseDate: "2003-05-15" }),
@@ -100,8 +101,16 @@ export const MUSIC_TAGS: Record<string, Partial<ParsedMusicInfo>> = {
   "daft punk - one more time.flac": { title: "One More Time", artist: "Daft Punk" },
 };
 
+declare global {
+  /** Answers the searches for "Held Film", which hang until a test calls these. */
+  var __tidytitlesHeldSearches: (() => void)[] | undefined;
+}
+
 export class FakeMovieProvider implements MovieProvider {
   async searchMovie(title: string): Promise<Movie[]> {
+    if (key(title) === "held film") {
+      await new Promise<void>((resolve) => (globalThis.__tidytitlesHeldSearches ??= []).push(resolve));
+    }
     return MOVIES[key(title)] ?? [];
   }
   async getMovie(): Promise<undefined> {

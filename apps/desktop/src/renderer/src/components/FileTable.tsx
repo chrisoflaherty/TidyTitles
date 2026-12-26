@@ -30,10 +30,10 @@ import {
   type ReactNode,
 } from "react";
 import type { AssociatedFileType, PlannedOperation } from "@tidytitles/core";
-import type { AppState, FileEntry } from "../../../shared/ipc";
+import type { AppState, EarlyName, FileEntry } from "../../../shared/ipc";
 import { destinationView, outputFolderFor } from "../destination";
 import { baseName } from "../format";
-import { operationStatus, type StatusView } from "../status";
+import { EARLY_STATUS, operationStatus, type StatusView } from "../status";
 import { Icon, type IconName } from "./Icon";
 import { MiddleEllipsis } from "./MiddleEllipsis";
 import { canCorrect, hasCustomName, rowActions, type RowAction } from "../corrections";
@@ -79,9 +79,21 @@ function DestinationName({ source, destination, outputFolder }: { source: string
   );
 }
 
+const UNCHANGED = <span className="muted" title="The name stays the same">Unchanged</span>;
+
+/** A name found while the fetch still runs: the final cell's layout, in a quieter color. */
+function earlyNameCell(file: FileEntry, early: EarlyName, output: AppState["output"] | undefined) {
+  if (early.destination === file.path) return UNCHANGED;
+  return (
+    <span className="muted" data-testid="early-name">
+      <DestinationName source={file.path} destination={early.destination} outputFolder={output?.[early.kind].trim() || undefined} />
+    </span>
+  );
+}
+
 function newNameCell(op: PlannedOperation | undefined, plan: AppState["plan"], output: AppState["output"] | undefined) {
   if (!op || plan === "none") return <span className="muted">—</span>;
-  if (op.destination === op.source) return <span className="muted" title="The name stays the same">Unchanged</span>;
+  if (op.destination === op.source) return UNCHANGED;
   const name = <DestinationName source={op.source} destination={op.destination} outputFolder={outputFolderFor(op, output)} />;
   if (!hasCustomName(op)) return name;
   return (
@@ -113,6 +125,8 @@ interface RowHandlers {
 interface FileRowProps {
   file: FileEntry;
   op: PlannedOperation | undefined;
+  /** The name found so far, while there is no plan (display only). */
+  early?: EarlyName;
   plan: AppState["plan"];
   /** The output folders, to label destinations in them. */
   output?: AppState["output"];
@@ -128,8 +142,9 @@ interface FileRowProps {
 }
 
 /** A file's row and its associated-file rows. Re-renders only when its own props change. */
-const FileRow = memo(function FileRow({ file, op, plan, output, transfer, selected, tabStop, rowIndex, handlers, actionable }: FileRowProps) {
-  const status = operationStatus(op, plan);
+const FileRow = memo(function FileRow({ file, op, early, plan, output, transfer, selected, tabStop, rowIndex, handlers, actionable }: FileRowProps) {
+  const status = early ? EARLY_STATUS : operationStatus(op, plan);
+  const destination = early?.destination ?? (op && plan !== "none" ? op.destination : undefined);
   const original = op ? baseName(op.source) : file.name;
   const originalPath = op ? op.source : file.path;
   const id = file.id;
@@ -160,9 +175,9 @@ const FileRow = memo(function FileRow({ file, op, plan, output, transfer, select
           <MiddleEllipsis text={original} title={originalPath} />
         </td>
         <td className="cell-arrow" aria-hidden="true">
-          {op && plan !== "none" && op.destination !== op.source ? "→" : ""}
+          {destination !== undefined && destination !== originalPath ? "→" : ""}
         </td>
-        <td>{newNameCell(op, plan, output)}</td>
+        <td>{early ? earlyNameCell(file, early, output) : newNameCell(op, plan, output)}</td>
         <td>
           <StatusBadge status={status} />
         </td>
@@ -246,6 +261,8 @@ const heightKey = (item: Item) => `${item.file.id}:${item.rows}`;
 
 export interface FileTableProps {
   app: AppState;
+  /** Names found so far by the running fetch, by file id. */
+  earlyNames?: ReadonlyMap<number, EarlyName> | null;
   selectedFileId: number | null;
   onSelect: (id: number | null) => void;
   onRemove: (ids: number[]) => void;
@@ -253,7 +270,7 @@ export interface FileTableProps {
   onAction?: (id: number, action: RowAction) => void;
 }
 
-export const FileTable = memo(function FileTable({ app, selectedFileId, onSelect, onRemove, onAction }: FileTableProps) {
+export const FileTable = memo(function FileTable({ app, earlyNames, selectedFileId, onSelect, onRemove, onAction }: FileTableProps) {
   const { files, operations, plan, busy } = app;
   const scrollRef = useRef<HTMLDivElement>(null);
   const headRef = useRef<HTMLTableSectionElement>(null);
@@ -498,6 +515,7 @@ export const FileTable = memo(function FileTable({ app, selectedFileId, onSelect
         key={`f${item.file.id}`}
         file={item.file}
         op={item.op}
+        early={plan === "none" ? earlyNames?.get(item.file.id) : undefined}
         plan={plan}
         output={app.output}
         transfer={app.options.transferMode}

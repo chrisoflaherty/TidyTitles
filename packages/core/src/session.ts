@@ -58,6 +58,8 @@ import {
   RenameService,
   type CheckTagsOptions,
   type DestinationDirResolver,
+  type FileFoundCallback,
+  type PlannedMediaFile,
   type PlannedOperation,
   type ProcessProgressCallback,
   type SelectionCallback,
@@ -843,6 +845,8 @@ export interface PlanOptions {
   signal?: AbortSignal;
   /** Plan without waiting for the check of complete music tags; finish it with `checkTags`. */
   deferTagChecks?: boolean;
+  /** See `FileFoundCallback`; name the files with `previewDestinations`. */
+  onFileFound?: FileFoundCallback;
 }
 
 /** Everything a front end needs for one rename run, built from settings. */
@@ -992,6 +996,11 @@ export class RenameSession {
   /** Finish the tag checks of a plan made with `deferTagChecks` (see `RenameService.checkTags`). */
   checkTags(operations: readonly PlannedOperation[], options: CheckTagsOptions = {}): Promise<void> {
     return this.service.checkTags(operations.map((op) => op.mediaFile), options);
+  }
+
+  /** Where files found by a running `plan` would go (see `RenameService.previewDestinations`). */
+  previewDestinations(mediaFiles: readonly PlannedMediaFile[]): Promise<(string | undefined)[]> {
+    return this.service.previewDestinations(mediaFiles, this.planningOptions().destinationDir);
   }
 
   /**

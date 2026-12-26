@@ -80,6 +80,7 @@ CLI / Electron main → RenameSession → RenameService → Parser → Providers
 
 **`apps/desktop` (`@tidytitles/desktop`)**: Electron app built with electron-vite.
 - `src/main/` - `controller.ts` owns the session, planned operations, and cancellation (no Electron imports, unit-testable); `updater.ts` is the update state machine (no Electron imports; tested with a fake engine) and `updaterEngine.ts` wraps electron-updater; `preferences.ts` stores desktop-only settings (auto-update toggle) in `userData`; `taskFeedback.ts` decides the Dock/taskbar progress, the finish notification, and the attention request (no Electron imports); `openPaths.ts` parses and validates paths opened from the Dock, Finder, the command line, or a second instance; `watchManager.ts` runs the watch folders while the app is open (no Electron imports); `app.ts` owns the window, menu, IPC, and security setup
+- `src/main/earlyNames.ts` - Names shown while a fetch runs: core's `onFileFound` per finished lookup, batched to one `earlyNames` event of at most 250 names per 100 ms. Display only (never in the plan, dropped when the fetch ends, tied to `AppState.fetchId`); the plan always comes from the whole list at the end
 - `src/preload/` - Typed API exposed as `window.tidytitles` through `contextBridge`
 - `src/renderer/` - React 19 with a single reducer and plain CSS (`styles.css`)
 - `src/shared/ipc.ts` - IPC channel names and payload types

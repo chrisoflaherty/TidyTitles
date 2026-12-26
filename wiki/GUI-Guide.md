@@ -86,6 +86,8 @@ Changing Type or Provider after fetching clears the new names; fetch again to se
 
 Click **Fetch Metadata** (Cmd+R / Ctrl+R). For each file, TidyTitles reads the name (and the tags, for music), searches the right service, and works out the new name. The status bar shows progress, for example "Fetching 7 of 8: The Matrix".
 
+New names appear in gray as they are found, marked **Found**, while the other files are still looked up. They are a first look: a name can still change when all files are done (for example, when two files would get the same name), and **Rename** and the row actions wait until then. Files without a name so far keep "Not fetched".
+
 To stop, click **Stop** in the toolbar or the status bar, choose **Rename** → **Stop Fetching** (Cmd+. / Ctrl+.), or press Esc. Nothing is renamed by fetching, so stopping is always safe; the list goes back to "Not fetched".
 
 ### Choosing the right match
@@ -132,6 +134,7 @@ Rows are tinted: green for a confident match, amber for music whose tags could n
 | **Template error** | The naming template could not be applied (for example `{episode\|pad:x}`). |
 | **Duplicate name** | Another file in the list would get the same name (and the conflict setting is not **Add a number**). |
 | **Left alone** | You cleared the file's match with **Clear Match**. |
+| **Found** | Only while fetching: this file has a name, and others are still being looked up. |
 | **Not fetched** | Fetch Metadata has not run since the file was added or the options changed. |
 
 A name marked **Edited** next to it is one you typed (see below).

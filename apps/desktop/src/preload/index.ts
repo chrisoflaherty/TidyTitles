@@ -59,6 +59,7 @@ const api: TidyTitlesApi = {
   onUpdateState: (listener) => subscribe(EVENTS.updateState, listener),
   onState: (listener) => subscribe(EVENTS.state, listener),
   onProgress: (listener) => subscribe(EVENTS.progress, listener),
+  onEarlyNames: (listener) => subscribe(EVENTS.earlyNames, listener),
   onSelectionRequest: (listener) => subscribe(EVENTS.selectionRequest, listener),
   onSelectionClosed: (listener) => subscribe(EVENTS.selectionClosed, listener),
   onMenuCommand: (listener) => subscribe(EVENTS.menuCommand, listener),

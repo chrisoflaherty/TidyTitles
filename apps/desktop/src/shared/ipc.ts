@@ -82,6 +82,7 @@ export const IPC = {
 export const EVENTS = {
   state: "event:state",
   progress: "event:progress",
+  earlyNames: "event:early-names",
   selectionRequest: "event:selection-request",
   selectionClosed: "event:selection-closed",
   menuCommand: "event:menu-command",
@@ -163,6 +164,8 @@ export interface AppState {
   operations: PlannedOperation[] | null;
   plan: PlanState;
   busy: BusyKind | null;
+  /** Counts the fetches, so early names are only shown for the one running. */
+  fetchId: number;
   options: RunOptions;
   providerChoices: ProviderChoice[];
   apiKeys: ApiKeyStatus;
@@ -202,6 +205,25 @@ export interface SelectionRequest {
   options: SelectableOption[];
 }
 
+/**
+ * The name one file would get, shown while other files are still looked up.
+ * Not part of the plan: nothing can be renamed or corrected from it, and
+ * the plan can still decide otherwise (duplicates, conflicts).
+ */
+export interface EarlyName {
+  /** The file's id. */
+  id: number;
+  destination: string;
+  /** Which output folder applies. */
+  kind: keyof OutputFolders;
+}
+
+export interface EarlyNamesEvent {
+  /** `AppState.fetchId` of the fetch that found them. */
+  fetchId: number;
+  names: EarlyName[];
+}
+
 export type MenuCommand =
   | "addFiles"
   | "addFolder"
@@ -217,6 +239,8 @@ export type MenuCommand =
 export interface EventPayloads {
   [EVENTS.state]: AppState;
   [EVENTS.progress]: ProgressEvent | null;
+  /** Names found so far by the running fetch (display only; see `EarlyName`). */
+  [EVENTS.earlyNames]: EarlyNamesEvent;
   [EVENTS.selectionRequest]: SelectionRequest;
   /** The request was withdrawn (the fetch ended or was canceled). */
   [EVENTS.selectionClosed]: { id: string };
@@ -582,6 +606,7 @@ export interface TidyTitlesApi {
   onUpdateState(listener: (state: UpdateState) => void): Unsubscribe;
   onState(listener: (state: AppState) => void): Unsubscribe;
   onProgress(listener: (progress: ProgressEvent | null) => void): Unsubscribe;
+  onEarlyNames(listener: (event: EarlyNamesEvent) => void): Unsubscribe;
   onSelectionRequest(listener: (request: SelectionRequest) => void): Unsubscribe;
   onSelectionClosed(listener: (event: { id: string }) => void): Unsubscribe;
   onMenuCommand(listener: (command: MenuCommand) => void): Unsubscribe;
