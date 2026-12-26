@@ -163,6 +163,7 @@ export function createFakeApi(state: AppState = appState(), updates: UpdateState
     fetch: vi.fn<TidyTitlesApi["fetch"]>(async () => ({ kind: "canceled" })),
     cancelFetch: vi.fn<TidyTitlesApi["cancelFetch"]>(async () => undefined),
     answerSelection: vi.fn<TidyTitlesApi["answerSelection"]>(async () => undefined),
+    skipRemainingSelections: vi.fn<TidyTitlesApi["skipRemainingSelections"]>(async () => undefined),
     rename: vi.fn<TidyTitlesApi["rename"]>(async () => ({ kind: "nothing" })),
     undo: vi.fn<TidyTitlesApi["undo"]>(async () => ({ kind: "busy" })),
     getSettings: vi.fn<TidyTitlesApi["getSettings"]>(async () => settingsPayload()),

@@ -111,8 +111,12 @@ export function parseAccept(value: unknown): boolean {
   return bool(value, "accept");
 }
 
+export function parseSelectionId(id: unknown): string {
+  return str(id, "id", 64);
+}
+
 export function parseSelectionAnswer(id: unknown, index: unknown): { id: string; index: number | null } {
-  const parsedId = str(id, "id", 64);
+  const parsedId = parseSelectionId(id);
   if (index === null) return { id: parsedId, index: null };
   if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
     throw new IpcValidationError("index must be a non-negative integer or null");

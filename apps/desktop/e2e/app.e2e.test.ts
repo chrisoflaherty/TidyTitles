@@ -100,6 +100,19 @@ describe("TidyTitles desktop app", () => {
     await expect(statusOf("Inception").textContent()).resolves.toBe("Not fetched");
   });
 
+  it("finishes the fetch after skipping all remaining questions", async () => {
+    await page.getByTestId("fetch").click();
+    const box = async (testId: string) => (await page.getByTestId(testId).boundingBox())!;
+    const skipRemaining = await box("selection-skip-remaining");
+    // The next question can be shorter or taller: repeated clicks on Skip or Select must not end up on this button.
+    expect(skipRemaining.x + skipRemaining.width).toBeLessThan((await box("selection-skip")).x);
+    await page.getByTestId("selection-skip-remaining").click();
+    await page.getByTestId("status-message").filter({ hasText: "ready to rename" }).waitFor();
+    await expect(page.getByTestId("selection-dialog").count()).resolves.toBe(0);
+    await expect(statusOf("The.Matrix").textContent()).resolves.toBe("No match");
+    await expect(statusOf("Inception").textContent()).resolves.toBe("Auto-matched");
+  });
+
   it("fetches metadata, asking which match to use", async () => {
     await page.getByTestId("cover-art").check();
     await page.getByTestId("fetch").click();

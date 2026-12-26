@@ -181,8 +181,65 @@ describe("AppController: fetch", () => {
     expect(h.controller.getState().operations![0]!.skipReason).toBe("no_match");
   });
 
+  /** Fetches, answering the first questions with `answers` and the next one with `last`. */
+  async function fetchAnswering(answers: (number | null)[], last: (id: string) => void) {
+    const asked = h.events.length;
+    const fetching = h.controller.fetch();
+    let seen = 0;
+    const questions = () => h.events.slice(asked).filter((e) => e.channel === EVENTS.selectionRequest);
+    const timer = setInterval(() => {
+      const question = questions()[seen]?.payload as { id: string } | undefined;
+      if (!question) return;
+      const answer = answers[seen++];
+      if (answer === undefined) last(question.id);
+      else h.controller.answerSelection(question.id, answer);
+    }, 1);
+    const outcome = await fetching.finally(() => clearInterval(timer));
+    const { operations, status } = structuredClone(h.controller.getState());
+    return { outcome, questions: questions().length, operations, status };
+  }
+
+  it("skips all remaining questions of one fetch, with the plan of skipping each one", async () => {
+    h = await createHarness(KEYS_TOML);
+    for (const name of ["Inception.2010.mkv", "Matrix.Reloaded.2003.mkv", "Office.S01E01.mkv", "Office.S01E02.mkv", "The.Matrix.1999.mkv", "Zed - Digital Love.mp3"]) await h.touch(name);
+    await h.controller.addPaths([h.media]);
+
+    const skipEach = (id: string) => h.controller.answerSelection(id, null);
+    const skipRemaining = (id: string) => h.controller.skipRemainingSelections(id);
+    const each = await fetchAnswering([], skipEach);
+    expect(each.questions).toBeGreaterThan(1);
+    const all = await fetchAnswering([], skipRemaining);
+    expect(all.questions).toBe(1);
+    expect(all.outcome).toEqual(each.outcome);
+    expect(all.operations).toEqual(each.operations);
+    expect(all.status).toEqual(each.status);
+
+    // Nothing is remembered: the next fetch asks again, and answers given before the choice stay.
+    const eachAfterOne = await fetchAnswering([0], skipEach);
+    expect(eachAfterOne.questions).toBe(each.questions);
+    const allAfterOne = await fetchAnswering([0], skipRemaining);
+    expect(allAfterOne.questions).toBe(2);
+    expect(allAfterOne.operations).toEqual(eachAfterOne.operations);
+    expect(allAfterOne.operations).not.toEqual(all.operations);
+  });
+
+  it("can still be canceled after the remaining questions were skipped", async () => {
+    h = await createHarness(KEYS_TOML);
+    await h.touch("The.Matrix.1999.mkv");
+    await h.touch("Office.S01E01.mkv");
+    await h.controller.addPaths([h.media]);
+    const { outcome } = await fetchAnswering([], (id) => {
+      h.controller.skipRemainingSelections(id);
+      h.controller.cancelFetch();
+    });
+    expect(outcome.kind).toBe("canceled");
+    // The canceled fetch leaves nothing behind either.
+    expect((await fetchAnswering([], (id) => h.controller.answerSelection(id, null))).questions).toBe(2);
+  });
+
   it("ignores answers to unknown or stale ids", async () => {
     h = await createHarness(KEYS_TOML);
+    expect(() => h.controller.skipRemainingSelections("nope")).not.toThrow();
     expect(() => h.controller.answerSelection("nope", 0)).not.toThrow();
   });
 

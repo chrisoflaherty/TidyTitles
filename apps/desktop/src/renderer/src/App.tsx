@@ -351,6 +351,11 @@ export function App() {
             dispatch({ type: "selectionDone", id });
             void api.answerSelection(id, null);
           }}
+          onSkipRemaining={() => {
+            const id = ui.selection!.id;
+            dispatch({ type: "selectionDone", id });
+            void api.skipRemainingSelections(id);
+          }}
           onCancelAll={() => {
             dispatch({ type: "selectionDone", id: ui.selection!.id });
             cancelFetch();
