@@ -1,13 +1,14 @@
 import { existsSync } from "node:fs";
 import { mkdir, readFile, readdir, rm, stat } from "node:fs/promises";
 import path from "node:path";
-import { AuthenticationError, ProviderError } from "@tidytitles/core";
+import { AuthenticationError, createArtist, createParsedMusicInfo, createTrack, ProviderError } from "@tidytitles/core";
 import { beforeEach, describe, expect, it } from "vitest";
 import { CancelledError } from "../src/errors";
 import { runCli } from "../src/program";
 import {
   BB_FILE,
   FakeMovieProvider,
+  FakeMusicProvider,
   FakePrompter,
   FakeTVProvider,
   MATRIX_FILE,
@@ -50,6 +51,32 @@ async function history(): Promise<unknown[]> {
 }
 
 describe("rename", () => {
+  it("asks MusicBrainz about complete tags only for --json, which reports the answer", async () => {
+    await touch(sb.media, "song.mp3");
+    const tags = { title: "Song", artist: "Band", album: "Album", year: 2001, trackNumber: 4 };
+    const musicParser = {
+      canRead: () => true,
+      parse: async (file: string) => createParsedMusicInfo({ rawFilename: path.basename(file), source: "tags", ...tags }),
+    };
+    let searches = 0;
+    const musicProvider = new FakeMusicProvider({
+      Song: () => {
+        searches += 1;
+        return [createTrack({ id: "rec", title: "Song", artist: createArtist({ id: "a", name: "Band" }) })];
+      },
+    });
+    const session = { musicParser, providers: { musicProvider } };
+
+    const text = await rename([sb.media, "-t", "music", "-n"], { session });
+    expect(text.stdout).toContain("04 - Song.mp3");
+    expect(searches).toBe(0);
+
+    const json = await rename([sb.media, "-t", "music", "-n", "--json"], { session });
+    const report = JSON.parse(json.stdout) as { operations: { match: { verificationStatus: string } }[] };
+    expect(report.operations[0]!.match.verificationStatus).toBe("verified");
+    expect(searches).toBe(1);
+  });
+
   it("--dry-run shows the preview and renames nothing", async () => {
     const file = await touch(sb.media, MATRIX_FILE);
     await touch(sb.media, MATRIX_FILE.replace(/\.mkv$/, ".en.srt"));

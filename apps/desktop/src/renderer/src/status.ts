@@ -7,7 +7,7 @@
  * - amber: music tags that MusicBrainz could not confirm (unverified)
  * - red: skipped (no match, lookup failed, ...) or failed
  * - no tint: metadata taken from a MusicBrainz search (the Python GUI left
- *   these uncolored), or not fetched yet
+ *   these uncolored), music tags still being checked, or not fetched yet
  */
 
 import type { PlannedOperation, ProviderChoice, MediaTypeChoice, ApiKeyStatus } from "@tidytitles/core";
@@ -38,6 +38,8 @@ function matchStatus(op: PlannedOperation): StatusView {
       return { label: "Selected", tone: "success", icon: "user-check", rowTone: "success", detail: "You chose this match from several results." };
     case "verified":
       return { label: "Verified", tone: "success", icon: "check", rowTone: "success", detail: "The file's tags were confirmed on MusicBrainz." };
+    case "checking":
+      return { label: "Checking…", tone: "neutral", icon: "dot", detail: "Using the file's own tags. MusicBrainz is still being asked to confirm them; the new name will not change." };
     case "unverified":
       return { label: "Unverified", tone: "warning", icon: "alert", rowTone: "warning", detail: "Using the file's own tags; MusicBrainz could not confirm them." };
     case "from_provider":
