@@ -95,6 +95,8 @@ export class TVDBClient implements TVProvider {
   readonly episodeOrder: EpisodeOrder;
   /** Air date lookups per show in this run (see `getEpisodeByAirDate`). */
   private readonly dateLookups = new Map<number, number>();
+  /** Episodes by air date, for each listing the memo holds (see `episodesByAirDate`). */
+  private readonly airDateIndexes = new WeakMap<JsonObject[], Map<string, JsonObject>>();
 
   constructor(options: TVDBClientOptions) {
     this.apiKey = options.apiKey;
@@ -329,9 +331,28 @@ export class TVDBClient implements TVProvider {
     const listing = await this.listEpisodes(showId, type, filter);
     if (listing === undefined) return undefined;
     // The filter is applied here too, in case the server ignores it.
-    const sameDay = listing.filter((ep) => parseIsoDate(ep.aired) === airDate);
-    const raw = sameDay.find((ep) => ep.seasonNumber !== 0) ?? sameDay[0];
+    const raw = this.episodesByAirDate(listing).get(airDate);
     return raw ? this.toEpisode(show, type, raw) : undefined;
+  }
+
+  /**
+   * The episode of each air date in a listing: the first regular one, else
+   * the first special. Built once per listing: a daily show has thousands of
+   * episodes, and every date-named file asks for one.
+   */
+  private episodesByAirDate(listing: JsonObject[]): Map<string, JsonObject> {
+    let index = this.airDateIndexes.get(listing);
+    if (!index) {
+      index = new Map();
+      for (const ep of listing) {
+        const date = parseIsoDate(ep.aired);
+        if (date === undefined) continue;
+        const found = index.get(date);
+        if (!found || (found.seasonNumber === 0 && ep.seasonNumber !== 0)) index.set(date, ep);
+      }
+      this.airDateIndexes.set(listing, index);
+    }
+    return index;
   }
 
   /** The episode with an absolute number, numbered in the configured order. */
