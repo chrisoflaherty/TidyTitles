@@ -281,6 +281,8 @@ export async function renameCommand(
   let operations = await raceAbort(
     session.plan(files, {
       signal,
+      // Only the JSON report says whether MusicBrainz confirmed a file's tags.
+      deferTagChecks: !json,
       progressCallback: (current, total, message) => progress.update(message, current, total),
     }),
     signal,

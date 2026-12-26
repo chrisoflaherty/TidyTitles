@@ -29,6 +29,8 @@ export type VerificationStatus =
   | "verified"
   /** Music: tags exist but were not found in MusicBrainz. */
   | "unverified"
+  /** Music: tags not checked against MusicBrainz yet (`FetchOptions.deferTagChecks`). */
+  | "checking"
   /** Music: metadata came directly from a provider search. */
   | "from_provider"
   /** Movie/TV: the system automatically found a match. */

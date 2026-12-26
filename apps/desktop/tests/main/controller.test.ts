@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigService } from "@tidytitles/core";
 import { previewTemplates } from "../../src/main/templatePreview";
 import { createConfigService } from "../../src/main/configDir";
@@ -133,6 +133,10 @@ describe("AppController: fetch", () => {
     expect(byName["Broken.Show.S02E03.mkv"]!.skipReason).toBe("lookup_failed");
     expect(byName["Broken.Show.S02E03.mkv"]!.lookupError?.kind).toBe("provider");
     expect(byName["Unknown.Film.2021.mkv"]!.skipReason).toBe("no_match");
+    // Complete music tags are checked in the background.
+    await vi.waitFor(() =>
+      expect(state.operations!.some((op) => op.mediaFile.matchedMetadata?.verificationStatus === "checking")).toBe(false),
+    );
     expect(byName["Queen - Bohemian Rhapsody.mp3"]!.mediaFile.matchedMetadata?.verificationStatus).toBe("verified");
     expect(byName["03 - Basement Tapes - Demo.mp3"]!.mediaFile.matchedMetadata?.verificationStatus).toBe("unverified");
     expect(byName["Daft Punk - One More Time.flac"]!.mediaFile.matchedMetadata?.verificationStatus).toBe("from_provider");

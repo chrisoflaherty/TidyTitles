@@ -421,6 +421,33 @@ describe("MusicBrainz rate limiting", () => {
     expect(mock).toHaveBeenCalledTimes(2);
   });
 
+  it("keeps the limit across clients that share a fetch, without one waiting for the other's answer", async () => {
+    const starts: number[] = [];
+    const { fetch } = mockFetch([
+      {
+        path: "/ws/2/recording",
+        reply: async () => {
+          starts.push(Date.now());
+          // The first request is slow; the other client only waits for its turn.
+          if (starts.length === 1) await new Promise((resolve) => setTimeout(resolve, 2_500));
+          return { json: { recordings: [] } };
+        },
+      },
+    ]);
+    const background = new MusicBrainzClient({ fetch });
+    const other = new MusicBrainzClient({ fetch });
+    const all = Promise.all([
+      ...["a", "b", "c"].map((title) => background.searchRecording(title)),
+      ...["d", "e", "f"].map((title) => other.searchRecording(title)),
+    ]);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await all;
+    expect(starts).toHaveLength(6);
+    const gaps = starts.slice(1).map((at, i) => at - starts[i]!);
+    expect(Math.min(...gaps)).toBeGreaterThanOrEqual(1_000);
+    expect(gaps[0]).toBe(1_000);
+  });
+
   it("spaces out concurrent requests", async () => {
     const { fetch, mock } = recordingSearch();
     const client = new MusicBrainzClient({ fetch });
