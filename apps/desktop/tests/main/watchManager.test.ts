@@ -178,6 +178,26 @@ describe("WatchManager", () => {
     expect(manager.getState().waiting).toBe(0);
   });
 
+  it.each(["review", "automatic"] as const)("keeps answers and typed names when the next file arrives in %s mode", async (mode) => {
+    const { manager, clock } = await setup({ mode });
+    await h.touch("The.Matrix.mkv");
+    await clock.run(6_000);
+    const question = h.next(EVENTS.selectionRequest);
+    const taking = manager.take(true);
+    h.controller.answerSelection((await question).id, 1);
+    await taking;
+    await h.controller.setFileName(h.controller.getState().files[0]!.id, "Mine");
+
+    // No match: automatic mode leaves it for review too.
+    await h.touch("Unknown.Film.mkv");
+    await clock.run(6_000);
+    expect(await manager.take(true)).toMatchObject({ kind: "done", review: 1 });
+    const { files, operations } = h.controller.getState();
+    expect(files.map((f) => f.name)).toEqual(["The.Matrix.mkv", "Unknown.Film.mkv"]);
+    expect(operations!.map((op) => path.basename(op.destination))).toEqual(["Mine.mkv", "Unknown.Film.mkv"]);
+    expect(h.events.filter((e) => e.channel === EVENTS.selectionRequest)).toHaveLength(1);
+  });
+
   it.each(["review", "automatic"] as const)("reports files excluded by the media filter in %s mode", async (mode) => {
     const { manager, clock, finished } = await setup({ mode });
     h.controller.setOptions({ mediaType: "music" });

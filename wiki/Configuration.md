@@ -355,7 +355,7 @@ A watch folder is a folder, such as a downloads folder, where TidyTitles notices
 - no companion that marks it as unfinished sits next to it: `Movie.mkv.part` (Firefox writes an empty `Movie.mkv` first), `Movie.mkv.aria2`, `.crdownload`, `.!qB`, `.!ut`, or `.filepart`;
 - on macOS, Finder is not still copying it (Finder gives a file it is copying the creation date January 24, 1984).
 
-**Review mode** (the default): new files are looked up and wait for you. In the desktop app they are added to the file list and fetched, exactly as if you had added them and clicked **Fetch Metadata**, including the question when a search finds several matches; you rename them as usual. The CLI reports them and renames nothing.
+**Review mode** (the default): new files are looked up and wait for you. In the desktop app they are added to the file list and fetched, including the question when a search finds several matches; you rename them as usual. Files already fetched keep their matches and the names you typed; only files without a result (no match, or a failed lookup) and music files whose tags changed are looked up again. The CLI reports them and renames nothing.
 
 **Automatic mode**: a file is renamed without asking only when all of these hold; otherwise it waits for review and nothing about it changes on disk:
 

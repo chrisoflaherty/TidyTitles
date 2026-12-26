@@ -263,6 +263,12 @@ export interface FetchOptions {
   deferTagChecks?: boolean;
   /** See `FileFoundCallback`. */
   onFileFound?: FileFoundCallback;
+  /**
+   * Files looked up before: a question answered (or skipped) for one of them
+   * is not asked again. A file whose match was corrected since does not
+   * count, as the correction says the answer was wrong.
+   */
+  answered?: readonly PlannedMediaFile[];
 }
 
 export interface CheckTagsOptions {
@@ -291,6 +297,8 @@ export interface ProcessOptions {
   deferTagChecks?: boolean;
   /** See `FileFoundCallback`. */
   onFileFound?: FileFoundCallback;
+  /** See `FetchOptions.answered`. */
+  answered?: readonly PlannedMediaFile[];
 }
 
 // ---------------------------------------------------------------------------
@@ -425,6 +433,27 @@ interface LookupOutcome {
   matchedMetadata?: PlannedMediaFile["matchedMetadata"];
   lookupError?: LookupErrorInfo;
   selectionSkipped?: true;
+  question?: AnsweredQuestion;
+  /** MusicBrainz could not be asked, so the tags were used unchecked. */
+  unchecked?: true;
+}
+
+/** The question a file raised, and its answer. */
+interface AnsweredQuestion {
+  options: string;
+  answer: number | undefined;
+  /** The recording chosen, for the album it is on. */
+  track?: Track;
+}
+
+/** Kept beside the files, so plans sent to a window or saved do not carry it. */
+const questions = new WeakMap<PlannedMediaFile, AnsweredQuestion>();
+const unchecked = new WeakSet<PlannedMediaFile>();
+
+/** True when looking the file up again may help: nothing was found or a provider failed, and the user did not decide on it. */
+export function wantsRetry(file: PlannedMediaFile): boolean {
+  if (file.correction || file.selectionSkipped) return false;
+  return !file.matchedMetadata || unchecked.has(file);
 }
 
 /** Replace what an earlier lookup or correction left on the file with this outcome. */
@@ -515,7 +544,17 @@ class SelectionMemory {
   private readonly answers = new Map<string, number | undefined>();
   private readonly albumByDir = new Map<string, { key: string; title: string }>();
 
-  private static optionsKey(options: readonly SelectableOption[]): string {
+  /** Starts with the answers given for `files` (see `FetchOptions.answered`). */
+  constructor(files: readonly PlannedMediaFile[] = []) {
+    for (const file of files) {
+      const question = questions.get(file);
+      if (!question || file.correction?.match) continue;
+      this.answers.set(question.options, question.answer);
+      if (question.track) this.rememberAlbum(path.dirname(file.path), question.track);
+    }
+  }
+
+  static optionsKey(options: readonly SelectableOption[]): string {
     return options.map((option) => `${option.kind}:${option.id}`).join("|");
   }
 
@@ -662,7 +701,7 @@ export class RenameService {
     mediaFiles: T[],
     options: FetchOptions = {},
   ): Promise<T[]> {
-    const { forceType, progressCallback, signal, deferTagChecks, onFileFound } = options;
+    const { forceType, progressCallback, signal, answered, deferTagChecks, onFileFound } = options;
     signal?.throwIfAborted();
 
     // Aborted by the caller's signal, or by a selection callback error.
@@ -670,7 +709,7 @@ export class RenameService {
     const onAbort = (): void => stop.abort(signal!.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    const run = this.createFetchRun(mediaFiles, stop.signal, { progressCallback, deferTagChecks });
+    const run = this.createFetchRun(mediaFiles, stop.signal, { progressCallback, answered, deferTagChecks });
     const outcomes = new Array<LookupOutcome>(mediaFiles.length);
 
     const lookup = async (mediaFile: T, index: number): Promise<void> => {
@@ -712,7 +751,14 @@ export class RenameService {
       signal?.removeEventListener("abort", onAbort);
     }
 
-    for (const [i, mediaFile] of mediaFiles.entries()) applyOutcome(mediaFile, outcomes[i]!);
+    for (const [i, mediaFile] of mediaFiles.entries()) {
+      const out = outcomes[i]!;
+      applyOutcome(mediaFile, out);
+      questions.delete(mediaFile);
+      if (out.question) questions.set(mediaFile, out.question);
+      if (out.unchecked) unchecked.add(mediaFile);
+      else unchecked.delete(mediaFile);
+    }
     return mediaFiles;
   }
 
@@ -721,9 +767,10 @@ export class RenameService {
     signal: AbortSignal,
     {
       progressCallback,
+      answered,
       deferTagChecks = false,
       concurrency = this.fetchConcurrency,
-    }: Pick<FetchOptions, "progressCallback" | "deferTagChecks"> & { concurrency?: number } = {},
+    }: Pick<FetchOptions, "progressCallback" | "answered" | "deferTagChecks"> & { concurrency?: number } = {},
   ): FetchRun {
     const limiter = new Limiter(concurrency);
 
@@ -751,7 +798,7 @@ export class RenameService {
     const net: FetchRun["net"] = (task) => limiter.run(task, signal);
     const firsts = new Map<string, Promise<unknown>>();
     return {
-      memory: new SelectionMemory(),
+      memory: new SelectionMemory(answered),
       signal,
       progress: new OrderedProgress(mediaFiles.length, progressCallback),
       net,
@@ -800,10 +847,12 @@ export class RenameService {
     await abortable(
       Promise.all(
         files.map(async (file) => {
-          const verificationStatus = await this.verifyTags(file.parsedMusicInfo!, run);
+          const out: LookupOutcome = {};
+          const verificationStatus = await this.verifyTags(file.parsedMusicInfo!, out, run);
           signal.throwIfAborted();
           if (file.matchedMetadata?.verificationStatus !== "checking") return;
           file.matchedMetadata = { ...file.matchedMetadata, verificationStatus };
+          if (out.unchecked) unchecked.add(file);
           onChecked?.(file);
         }),
       ),
@@ -821,10 +870,14 @@ export class RenameService {
   private async select(
     options: SelectableOption[],
     mediaFile: PlannedMediaFile,
+    out: LookupOutcome,
     run: FetchRun,
-  ): Promise<SelectionResult> {
+  ): Promise<number | undefined> {
     const earlier = run.memory.recall(options);
-    if (earlier) return earlier.answer;
+    if (earlier) {
+      out.question = { options: SelectionMemory.optionsKey(options), answer: earlier.answer };
+      return earlier.answer;
+    }
 
     let answer: SelectionResult;
     run.progress.hold();
@@ -835,8 +888,10 @@ export class RenameService {
     } finally {
       run.progress.release();
     }
-    run.memory.remember(options, isValidIndex(answer, options.length) ? answer : undefined);
-    return answer;
+    const chosen = isValidIndex(answer, options.length) ? answer : undefined;
+    run.memory.remember(options, chosen);
+    out.question = { options: SelectionMemory.optionsKey(options), answer: chosen };
+    return chosen;
   }
 
   private async fetchMovieMetadata(
@@ -854,7 +909,7 @@ export class RenameService {
       return;
     }
 
-    const choice = await run.decide(index, () => this.select(movies, mediaFile, run));
+    const choice = await run.decide(index, () => this.select(movies, mediaFile, out, run));
     if (isValidIndex(choice, movies.length)) {
       out.matchedMetadata = { ...movies[choice]!, verificationStatus: "manual_selection" };
     } else {
@@ -886,7 +941,7 @@ export class RenameService {
       selected = shows[0];
       run.pass(index);
     } else {
-      const choice = await run.decide(index, () => this.select(shows, mediaFile, run));
+      const choice = await run.decide(index, () => this.select(shows, mediaFile, out, run));
       if (isValidIndex(choice, shows.length)) {
         selected = shows[choice];
         userSelected = true;
@@ -936,13 +991,14 @@ export class RenameService {
       return;
     }
 
-    const status = run.deferTagChecks ? "checking" : await this.verifyTags(parsed, run);
+    const status = run.deferTagChecks ? "checking" : await this.verifyTags(parsed, out, run);
     out.matchedMetadata = trackFromParsedInfo(parsed, status);
   }
 
   /** "verified" when MusicBrainz confirms complete tags, else "unverified". */
   private async verifyTags(
     parsed: ParsedMusicInfo,
+    out: LookupOutcome,
     run: FetchRun,
   ): Promise<"verified" | "unverified"> {
     const provider = this.musicProvider;
@@ -951,7 +1007,10 @@ export class RenameService {
     const key = albumGroupKey(parsed);
     if ((run.albumSizes.get(key) ?? 0) >= 2) {
       const album = await this.checkAlbum(key, parsed, run);
-      if (album.kind === "failed") return "unverified";
+      if (album.kind === "failed") {
+        out.unchecked = true;
+        return "unverified";
+      }
       if (album.kind === "tracks" && confirmedOnAlbum(parsed, album.tracks)) return "verified";
     }
 
@@ -963,6 +1022,7 @@ export class RenameService {
     } catch (error) {
       if (run.signal.aborted) throw error;
       // Network or API problem: keep the tags, unverified.
+      out.unchecked = true;
       return "unverified";
     }
   }
@@ -1015,6 +1075,7 @@ export class RenameService {
       tracks = await run.net(() => provider.searchRecording(title, parsed.artist, parsed.album));
     } catch (error) {
       if (run.signal.aborted) throw error;
+      out.unchecked = true;
       out.matchedMetadata = trackFromParsedInfo(parsed, "unverified");
       return;
     }
@@ -1039,10 +1100,11 @@ export class RenameService {
         return;
       }
 
-      const choice = await this.select(tracks, mediaFile, run);
+      const choice = await this.select(tracks, mediaFile, out, run);
       if (isValidIndex(choice, tracks.length)) {
         out.matchedMetadata = { ...tracks[choice]!, verificationStatus: "from_provider" };
         run.memory.rememberAlbum(dir, tracks[choice]!);
+        out.question!.track = tracks[choice]!;
       } else {
         out.selectionSkipped = true;
       }
@@ -1301,12 +1363,22 @@ export class RenameService {
     return operations;
   }
 
+  /** A file whose lookup was canceled: like a failed one, it is looked up again next time. */
+  canceledFile(filePath: string): PlannedMediaFile {
+    const parsedInfo = this.parser.parse(path.basename(filePath));
+    return {
+      path: filePath,
+      parsedInfo: isMusicFile(filePath) ? { ...parsedInfo, mediaType: "music" } : parsedInfo,
+      lookupError: { kind: "other", name: "Canceled", message: "The lookup was canceled." },
+    };
+  }
+
   /** Parse, fetch metadata, and plan operations in one call. */
   async processFiles(
     paths: readonly string[],
     options: ProcessOptions = {},
   ): Promise<PlannedOperation[]> {
-    const { progressCallback, signal } = options;
+    const { progressCallback, signal, answered } = options;
     const phase =
       (p: ProcessPhase): ProgressCallback =>
       (current, total, message) =>
@@ -1320,6 +1392,7 @@ export class RenameService {
       signal,
       deferTagChecks: options.deferTagChecks,
       onFileFound: options.onFileFound,
+      answered,
     });
     signal?.throwIfAborted();
     return this.generatePreview(mediaFiles, options.destinationDir);
