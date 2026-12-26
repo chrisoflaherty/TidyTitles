@@ -27,7 +27,7 @@ import {
   type MessageBoxOptions,
   type OpenDialogOptions,
 } from "electron";
-import { MUSIC_EXTENSIONS, VIDEO_EXTENSIONS } from "@tidytitles/core";
+import { allowSlowConnections, MUSIC_EXTENSIONS, VIDEO_EXTENSIONS } from "@tidytitles/core";
 import {
   EVENTS,
   IPC,
@@ -122,6 +122,7 @@ const APP_ID = "com.filerenamer.tidytitles";
 
 export function startApp(options: StartOptions = {}): void {
   app.setName(APP_NAME);
+  allowSlowConnections();
   // Windows attributes notifications to the shortcut with the same
   // AppUserModelID. A development Electron has no such shortcut.
   if (process.platform === "win32") app.setAppUserModelId(app.isPackaged ? APP_ID : process.execPath);
