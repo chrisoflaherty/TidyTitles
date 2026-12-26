@@ -4,11 +4,9 @@
  *
  * How changes are found: every folder is **rescanned** (a directory listing,
  * no file contents) on a timer, and that rescan is the source of truth.
- * `fs.watch` (recursive where the platform supports it) only makes a rescan
- * happen sooner: the folders its events name are listed again shortly after
- * (a targeted scan), and the timer's full rescan keeps its schedule however
- * many events arrive. The reasons, from the Node documentation and from what
- * watch folders meet in practice:
+ * `fs.watch` (recursive where the platform supports it) only makes the next
+ * rescan happen sooner. The reasons, from the Node documentation and from
+ * what watch folders meet in practice:
  *
  * - On network file systems (SMB, NFS) and in VMs and containers, `fs.watch`
  *   is "unreliable, and in some cases impossible"; changes made by another
@@ -80,15 +78,14 @@ export interface WatchFileSystem {
   readdir(dir: string): Promise<WatchDirEntry[]>;
   stat(p: string): Promise<WatchStat>;
   /**
-   * Start watching `dir`; `onChange` is called for any change inside it,
-   * with the changed path relative to `dir` when the platform gives one.
+   * Start watching `dir`; `onChange` is called for any change inside it.
    * May throw when watching is not possible. `onError` reports a watch that
    * stopped working.
    */
   watch(
     dir: string,
     options: { recursive: boolean },
-    onChange: (name?: string) => void,
+    onChange: () => void,
     onError: (error: unknown) => void,
   ): WatchHandle;
 }
@@ -127,9 +124,7 @@ export const nodeWatchFileSystem: WatchFileSystem = {
     };
   },
   watch(dir, options, onChange, onError) {
-    const watcher = fsWatch(dir, { recursive: options.recursive, persistent: false }, (_event, name) =>
-      onChange(name ?? undefined),
-    );
+    const watcher = fsWatch(dir, { recursive: options.recursive, persistent: false }, () => onChange());
     watcher.on("error", onError);
     return { close: () => watcher.close() };
   },
@@ -161,13 +156,13 @@ export interface FolderWatcherOptions {
   settleMs: number;
   /** Folders never scanned (output folders inside a watched folder). */
   excludedFolders?: readonly string[];
-  /** Full rescan interval while file-system events work, whatever they report. Default 30 s. */
+  /** Full rescan interval while file-system events work. Default 30 s. */
   rescanMs?: number;
   /** Full rescan interval when they do not. Default 10 s. */
   pollingRescanMs?: number;
   /** How often arriving files are checked. Default 1 s (at most settleMs / 2). */
   checkMs?: number;
-  /** Delay between a file-system event and the scan it causes. Default 500 ms. */
+  /** Delay between a file-system event and the rescan it causes, longer after a slow scan. Default 500 ms. */
   eventDelayMs?: number;
   /** Files examined at once. Default 32. */
   statConcurrency?: number;
@@ -214,21 +209,9 @@ interface RootState {
   scanned: boolean;
   scanning: boolean;
   rescanAgain: boolean;
-  /**
-   * Paths (relative, from file-system events) changed since the last scan
-   * began; undefined when anything may have changed, so the next scan is full.
-   */
-  touched?: Set<string>;
-  /** Every folder the scans found (the root included) and the subfolders found in it. */
-  known: Map<string, string[]>;
-  /** `known` by folded name, built when needed (see `findKnown`). */
-  knownFolded?: Map<string, string[]>;
-  /** Device and inode of the root at the last scan. */
-  identity?: string;
-  /** The last scan listed only what events named, and completed. */
-  targeted: boolean;
-  /** When the last scan that was not targeted ended. */
-  fullAt: number;
+  /** When the last complete scan ended, and how long it took. */
+  scannedAt: number;
+  scanMs: number;
   timer?: unknown;
   timerAt?: number;
 }
@@ -244,8 +227,14 @@ function errorMessage(error: unknown): string {
 
 const GONE = new Set(["ENOENT", "ENOTDIR"]);
 
-/** More changed paths than this between two scans: a full scan is as good. */
-const MAX_TOUCHED = 1_000;
+/**
+ * While events keep coming, scans are at least this many times the last
+ * scan's duration apart (so at most about 5% of the time goes to scanning),
+ * but never more than `MAX_SCAN_GAP_MS`. Folders scanned in 25 ms or less
+ * are not affected: `eventDelayMs` is longer than that.
+ */
+const SCAN_GAP_FACTOR = 20;
+const MAX_SCAN_GAP_MS = 5_000;
 
 /**
  * Normalized, absolute, without duplicates; with `recursive`, a folder
@@ -307,9 +296,8 @@ export class FolderWatcher {
       scanned: false,
       scanning: false,
       rescanAgain: false,
-      known: new Map([[folder, []]]),
-      targeted: false,
-      fullAt: 0,
+      scannedAt: 0,
+      scanMs: 0,
     }));
     this.excluded = this.normalizeExcluded(options.excludedFolders ?? []);
   }
@@ -334,7 +322,6 @@ export class FolderWatcher {
   /** Change the excluded folders (settings changed). */
   setExcludedFolders(folders: readonly string[]): void {
     this.excluded = this.normalizeExcluded(folders);
-    for (const root of this.roots) root.touched = undefined;
   }
 
   private isExcluded(dir: string): boolean {
@@ -356,7 +343,7 @@ export class FolderWatcher {
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    await this.rescanNow();
+    await Promise.all(this.roots.map((root) => this.scan(root)));
     if (!this.running) return;
     this.emit({ type: "started", folders: this.folderInfo() });
     this.scheduleCheck();
@@ -467,7 +454,6 @@ export class FolderWatcher {
 
   /** Rescan every folder now (also used by tests). */
   async rescanNow(): Promise<void> {
-    for (const root of this.roots) root.touched = undefined;
     await Promise.all(this.roots.map((root) => this.scan(root)));
   }
 
@@ -496,20 +482,19 @@ export class FolderWatcher {
   }
 
   private nextRescan(root: RootState): void {
-    // Counted from the last full scan: a stream of events never postpones the next one.
-    this.scheduleScan(root, Math.max(0, root.fullAt + this.fullRescanMs(root) - this.clock.now()));
+    this.scheduleScan(root, root.polling || !root.handle ? this.pollingRescanMs : this.rescanMs);
   }
 
-  private fullRescanMs(root: RootState): number {
-    return root.polling || !root.handle ? this.pollingRescanMs : this.rescanMs;
-  }
-
-  private onFsEvent(root: RootState, name: string | undefined): void {
-    // Some platforms report a change of the watched folder itself under its own name.
-    if (!name || name === path.basename(root.folder)) root.touched = undefined;
-    else root.touched?.add(name);
-    if (root.touched && root.touched.size > MAX_TOUCHED) root.touched = undefined;
-    this.scheduleScan(root, this.eventDelayMs);
+  /** Rescan because of a file-system event: soon, but not over and over in a folder that is slow to scan. */
+  private scheduleEventScan(root: RootState): void {
+    if (root.scanning) {
+      root.rescanAgain = true; // scheduled when this scan ends and its duration is known
+      return;
+    }
+    const gap = Math.min(MAX_SCAN_GAP_MS, root.scanMs * SCAN_GAP_FACTOR);
+    // At most the whole gap, also when the clock was set back.
+    const wait = Math.min(gap, root.scannedAt + gap - this.clock.now());
+    this.scheduleScan(root, Math.max(this.eventDelayMs, wait));
   }
 
   private ensureWatch(root: RootState): void {
@@ -518,7 +503,7 @@ export class FolderWatcher {
       root.handle = this.fs.watch(
         root.folder,
         { recursive: this.options.recursive },
-        (name) => this.onFsEvent(root, name),
+        () => this.scheduleEventScan(root),
         (error) => {
           // The watch stopped (folder deleted, Windows EPERM, inotify limits):
           // rescans continue; the next one tries to watch again.
@@ -548,93 +533,22 @@ export class FolderWatcher {
       return;
     }
     root.scanning = true;
-    root.targeted = false;
     try {
       await this.scanRoot(root);
     } catch (error) {
       // Never let an unexpected error end the watch: report it and try again later.
-      root.touched = undefined;
       this.emit({ type: "folder_error", folder: root.folder, code: errorCode(error), message: errorMessage(error) });
     } finally {
       root.scanning = false;
-      if (!root.targeted) root.fullAt = this.clock.now();
     }
     if (!this.running) return;
     if (root.rescanAgain) {
       root.rescanAgain = false;
-      this.scheduleScan(root, this.eventDelayMs);
+      this.scheduleEventScan(root);
     } else {
       this.nextRescan(root);
     }
     this.scheduleCheck();
-  }
-
-  /**
-   * The folders to list again for `touched`, each with whether everything
-   * inside it is listed too; undefined when only a full scan will do.
-   */
-  private targetsOf(root: RootState, touched: ReadonlySet<string>): Map<string, boolean> | undefined {
-    const targets = new Map<string, boolean>();
-    for (const name of touched) {
-      const full = path.join(root.folder, name);
-      // A known folder that is named itself may have been replaced by another one.
-      for (const dir of this.findKnown(root, full)) targets.set(dir, true);
-      // The folder it is in, or the nearest known one above that (new folders are found from there).
-      let parent = full;
-      let found: string[] = [];
-      while (found.length === 0) {
-        const up = path.dirname(parent);
-        if (up === parent) return undefined; // not inside the root
-        parent = up;
-        found = this.findKnown(root, parent);
-      }
-      for (const dir of found) if (!targets.has(dir)) targets.set(dir, false);
-    }
-    // Listed already as part of a folder above.
-    for (const dir of [...targets.keys()]) {
-      if (dir === root.folder) continue;
-      for (let up = path.dirname(dir); root.known.has(up); up = path.dirname(up)) {
-        if (targets.get(up)) targets.delete(dir);
-        if (up === root.folder) break;
-      }
-    }
-    return targets;
-  }
-
-  /**
-   * Known folders `p` may mean: where names ignore case (and, on macOS, come
-   * back with another Unicode normalization), an event can spell one differently.
-   */
-  private findKnown(root: RootState, p: string): string[] {
-    if (root.known.has(p)) return [p];
-    if (this.platform !== "darwin" && this.platform !== "win32") return [];
-    const fold = (s: string) => s.normalize("NFC").toLowerCase();
-    if (!root.knownFolded) {
-      root.knownFolded = new Map();
-      for (const dir of root.known.keys()) {
-        const key = fold(dir);
-        root.knownFolded.set(key, [...(root.knownFolded.get(key) ?? []), dir]);
-      }
-    }
-    return root.knownFolded.get(fold(p)) ?? [];
-  }
-
-  /** Remember which subfolders a listing of `dir` found; what was known inside the others is forgotten. */
-  private updateKnown(root: RootState, dir: string, subfolders: string[]): void {
-    const before = root.known.get(dir) ?? [];
-    root.known.set(dir, subfolders);
-    const now = new Set(subfolders);
-    const gone = before.filter((d) => !now.has(d));
-    for (const d of gone) {
-      gone.push(...(root.known.get(d) ?? []));
-      root.known.delete(d);
-      root.knownFolded = undefined;
-    }
-    for (const d of subfolders) {
-      if (root.known.has(d)) continue;
-      root.known.set(d, []);
-      root.knownFolded = undefined;
-    }
   }
 
   private async refreshKnown(): Promise<void> {
@@ -660,7 +574,6 @@ export class FolderWatcher {
     }
   }
 
-  /** Scan a root: wholly, or only where file-system events reported changes. */
   private async scanRoot(root: RootState): Promise<void> {
     await this.refreshKnown();
     let rootStat: WatchStat;
@@ -677,24 +590,12 @@ export class FolderWatcher {
     // Files found at the first scan, or when a folder comes back, are existing.
     const baseline = !root.scanned || wasAway;
 
-    const identity = `${rootStat.dev}:${rootStat.ino}`;
-    const replaced = identity !== root.identity;
-    root.identity = identity;
-    // Only what events named, unless a full rescan is due or anything else may have changed.
-    const touched = root.touched;
-    root.touched = new Set();
-    const fullDue = !root.handle || this.clock.now() >= root.fullAt + this.fullRescanMs(root);
-    const targets = touched?.size && !baseline && !replaced && !fullDue ? this.targetsOf(root, touched) : undefined;
-
     const seen = new Set<string>();
-    const listed = new Set<string>();
     const fresh: string[] = [];
-    // Parents first: a folder that is gone is then skipped, and what was in it forgotten.
-    const dirs = targets ? [...targets.keys()].sort((a, b) => a.length - b.length) : [root.folder];
+    const dirs = [root.folder];
+    const startedAt = this.clock.now();
     while (dirs.length > 0) {
       const dir = dirs.shift()!;
-      if (!root.known.has(dir)) continue; // a target that its parent's listing no longer had
-      listed.add(dir);
       let entries: WatchDirEntry[];
       try {
         entries = await this.fs.readdir(dir);
@@ -713,11 +614,10 @@ export class FolderWatcher {
       }
       if (!this.running) return;
 
-      const subfolders: string[] = [];
       for (const entry of entries) {
         const full = path.join(dir, entry.name);
         if (entry.kind === "directory") {
-          if (this.options.recursive && !isSkippedFolderName(entry.name) && !this.isExcluded(full)) subfolders.push(full);
+          if (this.options.recursive && !isSkippedFolderName(entry.name) && !this.isExcluded(full)) dirs.push(full);
           continue;
         }
         if (entry.kind !== "file") continue;
@@ -743,24 +643,18 @@ export class FolderWatcher {
         }
         fresh.push(full);
       }
-      for (const sub of subfolders) {
-        // A targeted scan enters a subfolder that is new, or inside a folder that was itself named.
-        if (targets && !targets.get(dir) && root.known.has(sub)) continue;
-        targets?.set(sub, true);
-        dirs.push(sub);
-      }
-      this.updateKnown(root, dir, subfolders);
     }
     if (!this.running) return;
     // New files are examined together, a few at a time (thousands may arrive at once).
     await this.mapLimited(fresh, (full) => this.noticeNewFile(full, root.folder));
     if (!this.running) return;
 
+    root.scannedAt = this.clock.now();
+    root.scanMs = root.scannedAt - startedAt;
+
     // Forget what is no longer there.
     for (const [p, t] of this.files) {
       if (t.root !== root.folder || seen.has(p)) continue;
-      const dir = path.dirname(p);
-      if (targets && root.known.has(dir) && !listed.has(dir)) continue; // not looked at by this scan
       if (t.stage === "queued") continue; // the pipeline finds out itself
       this.files.delete(p);
       if (t.stage === "arriving") this.emit({ type: "gone", path: p });
@@ -773,7 +667,6 @@ export class FolderWatcher {
       this.emit({ type: "folder_restored", folder: root.folder, existing: this.countStage("existing", root.folder) });
     }
     this.ensureWatch(root);
-    root.targeted = targets !== undefined;
   }
 
   private isMedia(name: string): boolean {

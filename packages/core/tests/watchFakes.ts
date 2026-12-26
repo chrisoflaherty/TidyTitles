@@ -82,18 +82,13 @@ function coded(code: string, p: string): NodeJS.ErrnoException {
 export class MemoryFs implements WatchFileSystem {
   readonly files = new Map<string, MemFile>();
   readonly dirs = new Set<string>();
-  /** Symbolic links (listed as neither file nor folder). */
-  readonly links = new Set<string>();
   /** Paths whose readdir/stat fail with this code. */
   readonly errors = new Map<string, string>();
-  readonly watchers: Array<{ dir: string; onChange: (name?: string) => void; onError: (e: unknown) => void; closed: boolean }> = [];
+  readonly watchers: Array<{ dir: string; onChange: () => void; onError: (e: unknown) => void; closed: boolean }> = [];
   /** When set, `watch` throws this code (e.g. ENOSPC for the inotify limit). */
   watchThrows: string | undefined;
   /** Counts of calls, to check that a big folder is not examined over and over. */
   statCalls = 0;
-  /** Every folder listed, in order. */
-  readonly listed: string[] = [];
-  private dirInos = new Map<string, number>();
   private nextIno = 100;
   private clock: { now(): number };
 
@@ -109,7 +104,6 @@ export class MemoryFs implements WatchFileSystem {
     let d = this.norm(dir);
     while (!this.dirs.has(d)) {
       this.dirs.add(d);
-      this.dirInos.set(d, this.nextIno++);
       const parent = path.dirname(d);
       if (parent === d) break;
       d = parent;
@@ -171,7 +165,6 @@ export class MemoryFs implements WatchFileSystem {
       if (!inside(p)) continue;
       this.dirs.delete(p);
       this.dirs.add(b + p.slice(a.length));
-      this.dirInos.set(b + p.slice(a.length), this.dirInos.get(p)!);
     }
     for (const [p, f] of [...this.files]) {
       if (!inside(p)) continue;
@@ -180,15 +173,11 @@ export class MemoryFs implements WatchFileSystem {
     }
   }
 
-  /**
-   * Simulate a file-system event for watchers of `p` or a folder above it.
-   * It names `p`, except when `p` is the watched folder or `named` is false.
-   */
-  fire(p: string, named = true): void {
+  /** Simulate a file-system event for watchers of `dir` (or a folder above it). */
+  fire(p: string): void {
     const full = this.norm(p);
     for (const w of this.watchers) {
-      if (w.closed || (full !== w.dir && !full.startsWith(w.dir + path.sep))) continue;
-      w.onChange((named && path.relative(w.dir, full)) || undefined);
+      if (!w.closed && (full === w.dir || full.startsWith(w.dir + path.sep))) w.onChange();
     }
   }
 
@@ -198,14 +187,12 @@ export class MemoryFs implements WatchFileSystem {
 
   async readdir(dir: string): Promise<WatchDirEntry[]> {
     const d = this.norm(dir);
-    this.listed.push(d);
     const code = this.errors.get(d);
     if (code) throw coded(code, d);
     if (!this.dirs.has(d)) throw enoent(d);
     const out: WatchDirEntry[] = [];
     for (const sub of this.dirs) if (path.dirname(sub) === d && sub !== d) out.push({ name: path.basename(sub), kind: "directory" });
     for (const file of this.files.keys()) if (path.dirname(file) === d) out.push({ name: path.basename(file), kind: "file" });
-    for (const link of this.links) if (path.dirname(link) === d) out.push({ name: path.basename(link), kind: "other" });
     return out;
   }
 
@@ -214,7 +201,7 @@ export class MemoryFs implements WatchFileSystem {
     const full = this.norm(p);
     const code = this.errors.get(full);
     if (code) throw coded(code, full);
-    if (this.dirs.has(full)) return { kind: "directory", dev: "1", ino: String(this.dirInos.get(full)), size: "0", mtimeNs: "0" };
+    if (this.dirs.has(full)) return { kind: "directory", dev: "1", ino: "1", size: "0", mtimeNs: "0" };
     const f = this.files.get(full);
     if (!f) throw enoent(full);
     return {
@@ -227,12 +214,7 @@ export class MemoryFs implements WatchFileSystem {
     };
   }
 
-  watch(
-    dir: string,
-    _options: { recursive: boolean },
-    onChange: (name?: string) => void,
-    onError: (e: unknown) => void,
-  ): WatchHandle {
+  watch(dir: string, _options: { recursive: boolean }, onChange: () => void, onError: (e: unknown) => void): WatchHandle {
     if (this.watchThrows) throw coded(this.watchThrows, dir);
     const w = { dir: this.norm(dir), onChange, onError, closed: false };
     this.watchers.push(w);
