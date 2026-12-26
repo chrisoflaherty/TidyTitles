@@ -214,6 +214,8 @@ interface RootState {
   errorCode?: string;
   /** By folder: the whole tree under `folder`, or on Linux one watch per scanned folder. */
   watches: Map<string, WatchHandle>;
+  /** Linux: the folder found at this path by the last scan (`dev:ino`). */
+  inode?: string;
   /** Linux: rescans to go before watching again, after the system ran out of watches. */
   unwatchedScans: number;
   polling: boolean;
@@ -649,6 +651,10 @@ export class FolderWatcher {
     }
     if (!this.running) return;
     if (rootStat.kind !== "directory") return this.rootFailure(root, "ENOTDIR");
+    const inode = `${rootStat.dev}:${rootStat.ino}`;
+    // Another folder is at this path now. Mounting a drive there reports nothing.
+    if (this.watchPerFolder && inode !== root.inode) this.closeWatch(root, root.folder);
+    root.inode = inode;
 
     const wasAway = root.status === "missing" || root.status === "error";
     // Files found at the first scan, or when a folder comes back, are existing.
