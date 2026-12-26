@@ -303,6 +303,11 @@ export class InotifyFs extends MemoryFs {
     this.notify(path.dirname(b), path.basename(b));
   }
 
+  override async stat(p: string): Promise<WatchStat> {
+    const s = await super.stat(p);
+    return s.kind === "directory" ? { ...s, ino: String(this.inode(this.norm(p))) } : s;
+  }
+
   override async readdir(dir: string): Promise<WatchDirEntry[]> {
     this.duringReaddir?.(this.norm(dir), "before");
     const entries = await super.readdir(dir);
