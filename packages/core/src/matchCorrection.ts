@@ -4,7 +4,8 @@
  * - search again with other words (and, for a video file, as another kind:
  *   movie or TV episode, with corrected season and episode numbers);
  * - give a file any result of that search, and optionally give a chosen TV
- *   show to the other files whose parsed show title is the same;
+ *   show to the other files whose parsed show title is the same, or the
+ *   album of a chosen track to the other tracks in its folder;
  * - clear a file's match, so it is left alone;
  * - type a file's new name.
  *
@@ -34,6 +35,8 @@ import {
   type Episode,
   type MatchedMetadata,
   type MediaType,
+  type ParsedMusicInfo,
+  type Track,
 } from "./models";
 import { combineEpisodes, episodeTarget, lookupEpisode, type EpisodeTarget } from "./episodeLookup";
 import { isMusicFile } from "./musicParser";
@@ -42,6 +45,8 @@ import type { TVProvider } from "./providers/base";
 import {
   canLeavePlan,
   isNullProvider,
+  tagsAllowAlbum,
+  tracksNamedByTags,
   type PlannedMediaFile,
   type DestinationDirResolver,
   type PlannedOperation,
@@ -104,7 +109,7 @@ export type ChooseMatchResult =
       operations: PlannedOperation[];
       /** Indexes of the files that got the match (the file first). */
       changed: number[];
-      /** Similar files (`applyToSimilar`) whose episode could not be found; left as they were. */
+      /** Other files (`applyToSimilar`) whose episode or track could not be found; left as they were. */
       unmatched: number[];
     }
   /** The show has no episode with the query's numbers. Nothing changed. */
@@ -148,7 +153,9 @@ export interface PlanCorrectorOptions {
 export interface ChooseMatchOptions {
   /**
    * For a TV show: also give the show to the files `similarFiles` returns,
-   * each with its own season and episode. Default false.
+   * each with its own season and episode. For a track: also give its album
+   * to the files `albumFiles` returns, each with its own track of it.
+   * Default false.
    */
   applyToSimilar?: boolean;
   signal?: AbortSignal;
@@ -335,6 +342,20 @@ function nameTakenMessage(destination: string): string {
   return `A file named “${path.basename(destination)}” already exists. Choose another name.`;
 }
 
+/**
+ * The track of a release that the tags name. When several different ones
+ * have that title and artist, the tags' track (and disc) number decides;
+ * undefined when it does not.
+ */
+function trackOnRelease(tags: ParsedMusicInfo, release: readonly Track[]): Track | undefined {
+  const named = tracksNamedByTags(tags, release);
+  const numbered = named.filter(
+    (track) => track.trackNumber === tags.trackNumber && (tags.discNumber == null || track.discNumber === tags.discNumber),
+  );
+  if (numbered.length === 1) return numbered[0];
+  return new Set(named.map((track) => track.id)).size > 1 ? undefined : named[0];
+}
+
 interface Snapshot {
   file: PlannedMediaFile;
   matchedMetadata: PlannedMediaFile["matchedMetadata"];
@@ -421,6 +442,28 @@ export class PlanCorrector {
     return similar;
   }
 
+  /**
+   * The other music files that can take the album of `track`, chosen for the
+   * file at `index`: in the same folder, with tags that name no other album
+   * (the rule for reusing an album during a lookup), and not corrected or
+   * named by the user. Empty when the album's tracks cannot be looked up.
+   */
+  albumFiles(index: number, track: Track): number[] {
+    const { album } = track;
+    if (!album?.id || !this.service.musicProvider?.getReleaseTracks) return [];
+    const dir = path.dirname(this.file(index).path);
+    return this.ops.flatMap(({ mediaFile: other }, j) =>
+      j !== index &&
+      !other.correction &&
+      other.parsedMusicInfo &&
+      isMusicFile(other.path) &&
+      path.dirname(other.path) === dir &&
+      tagsAllowAlbum(other.parsedMusicInfo.album, album.title)
+        ? [j]
+        : [],
+    );
+  }
+
   private nextSequence(): number {
     let max = 0;
     for (const op of this.ops) max = Math.max(max, op.mediaFile.correction?.sequence ?? 0);
@@ -433,7 +476,8 @@ export class PlanCorrector {
    * query's season and episode numbers, or without them what the file names
    * (several episodes, an air date, an absolute number). The match is marked
    * "manual_selection", and a name typed earlier is dropped (it was for the
-   * old match). Provider errors are thrown, with nothing changed.
+   * old match). Provider errors are thrown, with nothing changed. Giving an
+   * album to other tracks takes one release lookup.
    */
   async chooseMatch(
     index: number,
@@ -488,6 +532,32 @@ export class PlanCorrector {
       }
     } else {
       updates.push({ index, metadata: { ...option, verificationStatus: "manual_selection" }, query: q });
+
+      const others = applyToSimilar && option.kind === "track" ? this.albumFiles(index, option) : [];
+      if (option.kind === "track" && others.length > 0) {
+        const release = await abortable(this.service.musicProvider!.getReleaseTracks!(option.album!.id), signal);
+        for (const j of others) {
+          const other = this.file(j);
+          const track = trackOnRelease(other.parsedMusicInfo!, release);
+          if (!track) {
+            unmatched.push(j);
+            continue;
+          }
+          // Only what a search result has, so the file gets the name that
+          // choosing this album for it alone would give.
+          const { discNumber: _disc, trackNumber, ...found } = track;
+          updates.push({
+            index: j,
+            metadata: {
+              ...found,
+              ...(option.trackNumber !== undefined && trackNumber !== undefined ? { trackNumber } : {}),
+              album: option.album,
+              verificationStatus: "manual_selection",
+            },
+            query: normalizeMatchQuery(this.query(j)),
+          });
+        }
+      }
     }
     signal?.throwIfAborted();
 

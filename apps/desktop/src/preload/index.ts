@@ -53,6 +53,7 @@ const api: TidyTitlesApi = {
   getMatchContext: (fileId) => ipcRenderer.invoke(IPC.getMatchContext, fileId),
   searchMatches: (fileId, query) => ipcRenderer.invoke(IPC.searchMatches, fileId, query),
   chooseMatch: (searchId, index, options) => ipcRenderer.invoke(IPC.chooseMatch, searchId, index, options),
+  cancelMatch: () => ipcRenderer.invoke(IPC.cancelMatch),
   clearMatch: (fileId) => ipcRenderer.invoke(IPC.clearMatch, fileId),
   getEditableName: (fileId) => ipcRenderer.invoke(IPC.getEditableName, fileId),
   setFileName: (fileId, name) => ipcRenderer.invoke(IPC.setFileName, fileId, name),

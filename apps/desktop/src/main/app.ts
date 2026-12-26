@@ -392,6 +392,7 @@ function startMain(
     const choice = parseMatchChoice(searchId, index, options);
     return controller.chooseMatch(choice.searchId, choice.index, choice.options);
   });
+  handle(IPC.cancelMatch, () => controller.cancelMatch());
   handle(IPC.clearMatch, (fileId) => controller.clearMatch(parseFileId(fileId)));
   handle(IPC.getEditableName, (fileId) => controller.getEditableName(parseFileId(fileId)));
   handle(IPC.setFileName, (fileId, name) => controller.setFileName(parseFileId(fileId), parseNewName(name)));

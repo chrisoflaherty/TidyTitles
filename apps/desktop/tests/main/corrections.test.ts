@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { Track } from "@tidytitles/core";
 import { AppController } from "../../src/main/controller";
 import { FakeMovieProvider, FakeTVProvider, createFakeSessionOverrides } from "../../src/e2e/fakes";
 import { EVENTS, type AppState, type MatchSearchOutcome } from "../../src/shared/ipc";
@@ -129,6 +130,58 @@ describe("AppController: changing a match", () => {
       "The.Office.S01E04.mkv",
     ]);
     expect(h.controller.getState().status.tone).toBe("warning");
+  });
+
+  describe("the album of a chosen track", () => {
+    const TRACKS = ["Aerodynamic.flac", "Crescendolls.flac", "Face to Face.flac", "Rollin and Scratchin.flac"];
+    const albumOf = (name: string) => (opOf(name).mediaFile.matchedMetadata as Track | undefined)?.album?.title;
+
+    /** Every track is matched to the wrong album ("Alive 2007"), and the first is searched again. */
+    async function wrongAlbum() {
+      h = await createHarness(KEYS_TOML);
+      for (const name of TRACKS) await h.touch(name);
+      await h.controller.addPaths([h.media]);
+      const question = h.next(EVENTS.selectionRequest);
+      const fetched = h.controller.fetch();
+      h.controller.answerSelection((await question).id, 0);
+      expect((await fetched).kind).toBe("done");
+      expect(TRACKS.map(albumOf)).toEqual(TRACKS.map(() => "Alive 2007"));
+      const query = { mediaType: "music", title: "Aerodynamic", artist: "Daft Punk" } as const;
+      return results(await h.controller.searchMatches(idOf("Aerodynamic.flac"), query));
+    }
+
+    it("goes to the other tracks of the folder when asked, and says how many are not on it", async () => {
+      const found = await wrongAlbum();
+      expect(found.albumCounts).toEqual([3, 3, 3]);
+      expect(await h.controller.chooseMatch(found.searchId, 1, { applyToSimilar: true })).toEqual({
+        kind: "applied",
+        changed: 3,
+        unmatched: 1,
+      });
+      expect(TRACKS.map(albumOf)).toEqual(["Discovery", "Discovery", "Discovery", "Alive 2007"]);
+      expect(h.controller.getState().status).toEqual({
+        text: "Matched 3 files to Discovery; 1 file not found on it, left unchanged",
+        tone: "warning",
+      });
+    });
+
+    it("stays on the one file otherwise", async () => {
+      const found = await wrongAlbum();
+      await h.controller.chooseMatch(found.searchId, 1, { applyToSimilar: false });
+      expect(TRACKS.map(albumOf)).toEqual(["Discovery", "Alive 2007", "Alive 2007", "Alive 2007"]);
+    });
+
+    it("is busy while the album is looked up, and changes nothing when canceled", async () => {
+      const found = await wrongAlbum();
+      const running = h.controller.chooseMatch(found.searchId, 2, { applyToSimilar: true });
+      expect(h.controller.getState().busy).toBe("correcting");
+      // A second correction waits its turn.
+      expect(await h.controller.chooseMatch(found.searchId, 1, { applyToSimilar: true })).toEqual({ kind: "unavailable" });
+      h.controller.cancelMatch();
+      expect(await running).toEqual({ kind: "unavailable" });
+      expect(h.controller.getState().busy).toBeNull();
+      expect(TRACKS.map(albumOf)).toEqual(TRACKS.map(() => "Alive 2007"));
+    });
   });
 
   it("uses season and episode numbers corrected after the search", async () => {
