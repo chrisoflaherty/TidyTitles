@@ -180,8 +180,7 @@ export class AppController {
   private status: StatusMessage = { text: "Ready", tone: "info" };
   /**
    * Corrects the current plan (set by a successful fetch). While `plan` is
-   * "none", it holds matches that wait for a usable output folder, or for
-   * the lookup of files added for review.
+   * "none", it holds matches that wait for a usable output folder.
    */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
@@ -304,16 +303,15 @@ export class AppController {
    * Add files and folders. Folders are scanned (recursively when the option
    * is on) for the selected media type's extensions. `filterExplicitFiles`
    * also applies the extension filter to files named directly (drag and
-   * drop does this, as in the Python GUI). `keepMatches` holds the matches
-   * of the current plan for `fetch({ keepMatches: true })`.
+   * drop does this, as in the Python GUI). A plan that was not renamed yet
+   * stays, "incomplete" until the next fetch looks up the new files.
    */
   async addPaths(
     paths: readonly string[],
     {
       filterExplicitFiles = true,
-      keepMatches = false,
       onAdded,
-    }: { filterExplicitFiles?: boolean; keepMatches?: boolean; onAdded?: (file: string) => void } = {},
+    }: { filterExplicitFiles?: boolean; onAdded?: (file: string) => void } = {},
   ): Promise<AddResult> {
     if (this.busy) return { added: 0, total: this.files.length };
     this.busy = "adding";
@@ -336,14 +334,20 @@ export class AppController {
       }
       this.sortFiles();
       if (added > 0) {
-        const { session, corrector } = this;
-        const keep = keepMatches && this.heldOperations !== null;
+        const { session, corrector, plan } = this;
+        const held = this.heldOperations;
         this.resetPlan();
-        if (keep) {
+        if (held) {
           this.session = session;
           this.corrector = corrector;
+          if (plan !== "none") {
+            this.operations = held;
+            this.plan = "incomplete";
+          }
         }
-        this.setStatus(`Added ${plural(added, "file")} (${plural(this.files.length, "file")} in the list)`);
+        this.setStatus(
+          `Added ${plural(added, "file")} (${plural(this.files.length, "file")} in the list)${this.plan === "incomplete" ? ". Fetch metadata to look up what is new." : ""}`,
+        );
       } else if (found.length > 0) {
         this.setStatus("Those files are already in the list");
       } else {
@@ -379,7 +383,15 @@ export class AppController {
     this.files = this.files.filter((f) => !remove.has(f.id));
     const removed = before - this.files.length;
     if (removed === 0) return;
-    this.resetPlan();
+    // Taking back files added since the fetch leaves the plan as it was.
+    const { operations } = this;
+    const paths = new Set(this.files.map((f) => f.path));
+    if (this.plan !== "incomplete" || !operations?.every((op) => paths.has(op.source))) this.resetPlan();
+    else if (operations.length === this.files.length) {
+      // After a rename, the list can have been planned in another order.
+      if (operations.every((op, i) => op.source === this.files[i]!.path)) this.plan = "planned";
+      else this.resetPlan();
+    }
     this.setStatus(`Removed ${plural(removed, "file")} from the list`);
     this.emitState();
   }
@@ -402,7 +414,7 @@ export class AppController {
     this.coerceProvider();
     // A new transfer mode needs no new lookup: only hard links that cannot
     // work are marked (or unmarked) in the plan.
-    if (changedTransfer && this.plan === "planned" && this.session && this.operations) {
+    if (changedTransfer && (this.plan === "planned" || this.plan === "incomplete") && this.session && this.operations) {
       this.session.transferMode = next.transferMode;
       applyTransferChecks(this.operations, next.transferMode);
     }
@@ -477,8 +489,9 @@ export class AppController {
   }
 
   /**
-   * Look up the whole list. With `keepMatches` (files from a watch folder
-   * were added), only files without a finished lookup are looked up; matches,
+   * Look up the whole list. When files were added to a plan, when the lookup
+   * of such files was canceled, or with `keepMatches` (files from a watch
+   * folder), only files without a finished lookup are looked up; matches,
    * answers, and corrections stay as long as the settings do.
    */
   async fetch({ keepMatches = false } = {}): Promise<FetchOutcome> {
@@ -486,7 +499,8 @@ export class AppController {
     if (this.files.length === 0) return { kind: "empty" };
 
     this.busy = "fetching";
-    if (!keepMatches || !this.heldOperations) this.resetPlan();
+    const unfinished = this.plan === "incomplete" || this.operations?.some((op) => op.lookupError?.name === "Canceled");
+    if (!(keepMatches || unfinished) || !this.heldOperations) this.resetPlan();
     this.setStatus("Fetching metadata…");
     this.emitState();
 
@@ -911,9 +925,9 @@ export class AppController {
   private replannable(next: Settings): PlannedOperation[] | null {
     const operations = this.heldOperations;
     if (!operations || !this.session || !keepsMatches(this.session.settings, next)) return null;
-    // Files just added for review have no operation yet.
-    const complete = operations.length === this.files.length && operations.every((op) => !op.lookupError);
-    return complete ? operations : null;
+    // Files added since the fetch have no operation yet.
+    const complete = this.plan === "incomplete" || operations.length === this.files.length;
+    return complete && operations.every((op) => !op.lookupError) ? operations : null;
   }
 
   /**
@@ -930,7 +944,7 @@ export class AppController {
       if (planned) {
         this.session = session;
         this.operations = planned;
-        this.plan = "planned";
+        this.plan = planned.length === this.files.length ? "planned" : "incomplete";
         this.corrector = session.corrector(planned);
         this.setStatus("Settings saved. The list shows the new names.", "success");
         return undefined;

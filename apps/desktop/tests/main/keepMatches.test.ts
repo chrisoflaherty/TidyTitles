@@ -1,4 +1,4 @@
-/** AppController: files added for review (watch folders) keep the matches, answers, and names the list already has. */
+/** AppController: files added to a fetched list keep the matches, answers, and names the list already has. */
 
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -16,6 +16,7 @@ import {
   type MovieProvider,
   type MusicParser,
   type MusicProvider,
+  type PlannedMediaFile,
   type TVProvider,
 } from "@tidytitles/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -115,7 +116,7 @@ async function arrive(controller: AppController, ...names: string[]) {
   lookups = [];
   questions = [];
   const files = await Promise.all(names.map(touch));
-  await controller.addPaths(files, { keepMatches: true });
+  await controller.addPaths(files);
   const outcome = await controller.fetch({ keepMatches: true });
   return { kind: outcome.kind, lookups, questions };
 }
@@ -249,19 +250,15 @@ describe("files added for review", () => {
     expect(nameOf(controller, "Ambig 1.mkv")).toBe("Mine.mkv");
   });
 
-  it("looks everything up again without a usable plan: settings changed, renamed, or other files added", async () => {
+  it("looks everything up again without a usable plan: settings changed, or renamed", async () => {
     const { controller, config } = await open();
     await arrive(controller, "Ambig 1.mkv");
     const settings = await config.load();
     await config.save({ ...settings, metadata: { ...settings.metadata, language: "de-DE" } });
     expect((await arrive(controller, "Ambig 2.mkv")).questions).toEqual(["Ambig 1.mkv", "Ambig 2.mkv"]);
 
-    await controller.addPaths([await touch("Ambig 3.mkv")]);
-    expect(controller.getState().plan).toBe("none");
-    expect((await arrive(controller, "Ambig 4.mkv")).questions).toHaveLength(4);
-
     await controller.rename();
-    expect((await arrive(controller, "Movie 5.mkv")).lookups).toHaveLength(5);
+    expect((await arrive(controller, "Movie 5.mkv")).lookups).toHaveLength(3);
   });
 
   it("asks again when the user fetches", async () => {
@@ -318,6 +315,229 @@ describe("files added for review", () => {
       await whole.addPaths(videos.map((v) => path.join(media, v)));
       await whole.fetch();
       expect(stepwise.getState().operations, `round ${round}`).toEqual(whole.getState().operations);
+    }
+  });
+});
+
+describe("files added by the user", () => {
+  async function add(controller: AppController, ...names: string[]) {
+    await controller.addPaths(await Promise.all(names.map(touch)));
+    lookups = [];
+    questions = [];
+  }
+  async function fetch(controller: AppController) {
+    lookups = [];
+    questions = [];
+    return { kind: (await controller.fetch()).kind, lookups, questions };
+  }
+  /** A fetched list with an answered question and a typed name. */
+  async function fetched() {
+    const { controller, config } = await open();
+    await add(controller, "Ambig 1.mkv", "Movie 2.mkv");
+    await fetch(controller);
+    await controller.setFileName(idOf(controller, "Movie 2.mkv"), "Mine");
+    return { controller, config };
+  }
+  const names = (controller: AppController) => (controller.getState().operations ?? []).map((op) => path.basename(op.destination));
+
+  it("keeps the names, looks nothing up until the fetch, and then only the new files", async () => {
+    const { controller } = await fetched();
+    await add(controller, "Ambig 3.mkv", "Alpha 4.mkv");
+    expect(controller.getState()).toMatchObject({ plan: "incomplete", status: { text: expect.stringContaining("Added 2 files") } });
+    expect(names(controller)).toEqual(["Ambig 1 Alt 1 (2001).mkv", "Mine.mkv"]);
+    expect(await controller.rename()).toEqual({ kind: "nothing" });
+    expect(await controller.setFileName(idOf(controller, "Movie 2.mkv"), "Other")).toEqual({ kind: "unavailable" });
+    expect(lookups).toEqual([]);
+
+    const again = await fetch(controller);
+    expect(again).toEqual({ kind: "done", lookups: expect.arrayContaining(["Alpha 4", "Ambig 3"]), questions: ["Ambig 3.mkv"] });
+    expect(again.lookups).toHaveLength(2);
+    expect(controller.getState().plan).toBe("planned");
+    expect(names(controller)).toEqual(["Alpha 4 (2001).mkv", "Ambig 1 Alt 1 (2001).mkv", "Ambig 3 Alt 1 (2001).mkv", "Mine.mkv"]);
+
+    // Nothing is new: the whole list is looked up afresh.
+    expect(await fetch(controller)).toMatchObject({ questions: ["Ambig 1.mkv", "Ambig 3.mkv"] });
+    expect(lookups).toHaveLength(4);
+    expect(nameOf(controller, "Movie 2.mkv")).toBe("Movie 2 (2001).mkv");
+  });
+
+  it("shows the names during that fetch, and tries only the new files again after it was canceled", async () => {
+    const { controller } = await fetched();
+    await add(controller, "Ambig 3.mkv");
+    let during: string[] = [];
+    answer = () => {
+      during = names(controller);
+      return "cancel";
+    };
+    expect((await fetch(controller)).kind).toBe("canceled");
+    expect(during).toEqual(["Ambig 1 Alt 1 (2001).mkv", "Mine.mkv"]);
+    expect(nameOf(controller, "Movie 2.mkv")).toBe("Mine.mkv");
+    answer = () => 1;
+    expect(await fetch(controller)).toEqual({ kind: "done", lookups: ["Ambig 3"], questions: ["Ambig 3.mkv"] });
+    expect(nameOf(controller, "Movie 2.mkv")).toBe("Mine.mkv");
+  });
+
+  it("adds nothing while a question is open, and drops a match search that is open", async () => {
+    const { controller } = await fetched();
+    const search = await controller.searchMatches(idOf(controller, "Ambig 1.mkv"), { mediaType: "movie", title: "Other 9" });
+    if (search.kind !== "results") throw new Error(search.kind);
+    await add(controller, "Ambig 3.mkv");
+    expect(await controller.chooseMatch(search.searchId, 0, { applyToSimilar: false })).toEqual({ kind: "unavailable" });
+
+    const late = await touch("Late 4.mkv");
+    let added: Promise<{ added: number }> | undefined;
+    answer = () => {
+      added = controller.addPaths([late]);
+      return 1;
+    };
+    await fetch(controller);
+    expect(await added).toMatchObject({ added: 0 });
+    expect(controller.getState()).toMatchObject({ plan: "planned", files: { length: 3 } });
+  });
+
+  it("gets the plan back when the new files are removed, but not when others are", async () => {
+    const { controller } = await fetched();
+    const before = controller.getState().operations;
+    await add(controller, "Alpha 3.mkv", "Zulu 4.mkv");
+    controller.removeFiles([idOf(controller, "Alpha 3.mkv")]);
+    expect(controller.getState().plan).toBe("incomplete");
+    controller.removeFiles([idOf(controller, "Zulu 4.mkv")]);
+    expect(controller.getState()).toMatchObject({ plan: "planned", operations: before });
+    await controller.clearMatch(idOf(controller, "Ambig 1.mkv"));
+    expect(opOf(controller, "Ambig 1.mkv").skipReason).toBe("match_cleared");
+
+    await add(controller, "Alpha 3.mkv", "Zulu 4.mkv");
+    controller.removeFiles([idOf(controller, "Movie 2.mkv")]);
+    expect(controller.getState()).toMatchObject({ plan: "none", operations: null });
+  });
+
+  it("renames with a transfer mode chosen before the new files were removed", async () => {
+    const { controller } = await fetched();
+    await add(controller, "Alpha 3.mkv");
+    controller.setOptions({ transferMode: "copy" });
+    controller.removeFiles([idOf(controller, "Alpha 3.mkv")]);
+    expect(await controller.rename()).toMatchObject({ kind: "done", transferMode: "copy", summary: { completed: 2 } });
+    expect(existsSync(path.join(media, "Movie 2.mkv"))).toBe(true);
+  });
+
+  it("does not bring back a plan in another order than the list", async () => {
+    const { controller } = await open();
+    await add(controller, "Ambig 1.mkv", "Movie 2.mkv");
+    await fetch(controller);
+    await controller.setFileName(idOf(controller, "Ambig 1.mkv"), "Zulu 1");
+    await controller.rename();
+    await fetch(controller);
+    expect(controller.getState().files.map((f) => f.name)).toEqual(["Zulu 1.mkv", "Movie 2 (2001).mkv"]);
+    await add(controller, "Alpha 3.mkv");
+    controller.removeFiles([idOf(controller, "Alpha 3.mkv")]);
+    expect(controller.getState()).toMatchObject({ plan: "none", operations: null });
+  });
+
+  it("starts over after a rename, a rename that stopped partway, or a new type or provider", async () => {
+    const renamed = (await fetched()).controller;
+    await renamed.rename();
+    await add(renamed, "Movie 3.mkv");
+    expect(renamed.getState()).toMatchObject({ plan: "none", operations: null });
+    expect((await fetch(renamed)).lookups).toHaveLength(3);
+
+    media = path.join(dir, "partway");
+    const partway = (await fetched()).controller;
+    partway.getState().operations![0]!.status = "completed";
+    await add(partway, "Movie 3.mkv");
+    expect(partway.getState()).toMatchObject({ plan: "none", operations: null });
+
+    for (const option of [{ mediaType: "movie" }, { provider: "tmdb" }] as const) {
+      media = path.join(dir, Object.keys(option)[0]!);
+      const { controller } = await fetched();
+      await add(controller, "Movie 3.mkv");
+      controller.setOptions(option);
+      expect(controller.getState()).toMatchObject({ plan: "none", operations: null });
+      expect((await fetch(controller)).lookups).toHaveLength(3);
+    }
+  });
+
+  it("follows a new transfer mode and new settings while files wait for the fetch", async () => {
+    const { controller, config } = await fetched();
+    await add(controller, "Movie 3.mkv");
+    controller.setOptions({ transferMode: "copy" });
+    const { settings } = await controller.getSettingsPayload();
+    await controller.saveSettings({ ...settings, templates: { ...settings.templates, movie: "{title}" } });
+    expect(controller.getState().plan).toBe("incomplete");
+    expect(names(controller)).toEqual(["Ambig 1 Alt 1.mkv", "Mine.mkv"]);
+    expect(await fetch(controller)).toEqual({ kind: "done", lookups: ["Movie 3"], questions: [] });
+    expect(await controller.rename()).toMatchObject({ kind: "done", transferMode: "copy", summary: { completed: 2 } });
+
+    // A change outside the app that affects lookups is noticed at the fetch.
+    media = path.join(dir, "outside");
+    controller.clearFiles();
+    await add(controller, "Ambig 1.mkv");
+    await fetch(controller);
+    await add(controller, "Movie 3.mkv");
+    const saved = await config.load();
+    await config.save({ ...saved, metadata: { ...saved.metadata, language: "de-DE" } });
+    expect((await fetch(controller)).questions).toEqual(["Ambig 1.mkv"]);
+  });
+
+  it("gives the plan one full fetch gives", async () => {
+    let seed = 11;
+    const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    // One album for all songs: a pick for one song also answers for the others in its folder.
+    answer = (r) => (r.kind === "track" ? 1 : [0, 1, 2, null][number(String(r.options[0]!.id) + r.options[0]!.title) % 4]!);
+    // After a failed lookup; such a song is not tried again once it was corrected.
+    const songNamedByTags = ({ matchedMetadata: m }: PlannedMediaFile) => m?.kind === "track" && m.id === "local";
+    const plan = (controller: AppController) =>
+      JSON.parse(JSON.stringify(controller.getState().operations, (key, value) => (key === "sequence" ? undefined : value))) as unknown;
+    for (let round = 0; round < 20; round++) {
+      media = path.join(dir, `media-${round}`);
+      const pool = Array.from({ length: 16 }, () => {
+        const n = random(4);
+        return [`Ambig ${n}.mkv`, `Twin ${n}.mkv`, `Nomatch ${n}.mkv`, `Ambig ${n} S01E0${1 + random(3)}.mkv`, `d${n}/Movie 1.mkv`, `Movie ${n}.mkv`, `d${n}/Song ${random(5)}.mp3`][random(7)]!;
+      });
+      // On disk but not in the list: subtitles, and a name that is taken.
+      for (const n of [0, 1, 2]) await touch(`Movie ${n}.en.srt`);
+      if (random(2)) await touch("Twin (2001).mkv");
+      const files = [...new Set(pool)];
+      for (const f of files) await touch(f);
+      const [steps, whole] = [await open(), await open()];
+      for (const { config } of [steps, whole]) {
+        await config.save({ ...(await config.load()), conflictResolution: (["skip", "auto_version", "overwrite"] as const)[round % 3]! });
+      }
+      const corrections: { file: string; name: string | null }[] = [];
+      const correct = async (controller: AppController, { file, name }: (typeof corrections)[number]) => {
+        const id = controller.getState().files.find((f) => f.path === file)!.id;
+        if (name === null) await controller.clearMatch(id);
+        else await controller.setFileName(id, name);
+      };
+      const c = steps.controller;
+      for (let i = 0; i < files.length; ) {
+        const take = 1 + random(4);
+        await add(c, ...files.slice(i, i + take));
+        i += take;
+        if (random(3) === 0) {
+          const extra = path.join(media, "extra", `Twin ${random(9)}.mkv`);
+          await mkdir(path.dirname(extra), { recursive: true });
+          await writeFile(extra, "");
+          await c.addPaths([extra]);
+          c.removeFiles(c.getState().files.filter((f) => f.path === extra).map((f) => f.id));
+        }
+        // Failed lookups are tried again by the next fetch; a canceled one too.
+        failing = i < files.length && random(3) === 0 ? "1" : undefined;
+        await c.fetch();
+        failing = undefined;
+        const uncorrected = c.getState().files.filter((f, j) => {
+          const { lookupError, mediaFile } = c.getState().operations![j]!;
+          return !lookupError && mediaFile.matchedMetadata && !songNamedByTags(mediaFile) && !corrections.some((x) => x.file === f.path);
+        });
+        if (uncorrected.length > 0 && random(2)) {
+          const correction = { file: uncorrected[random(uncorrected.length)]!.path, name: random(4) ? `Typed ${random(3)}` : null };
+          corrections.push(correction);
+          await correct(c, correction);
+        }
+      }
+      await whole.controller.addPaths(files.map((f) => path.join(media, f)));
+      await whole.controller.fetch();
+      for (const correction of corrections) await correct(whole.controller, correction);
+      expect(plan(c), `round ${round}`).toEqual(plan(whole.controller));
     }
   });
 });
