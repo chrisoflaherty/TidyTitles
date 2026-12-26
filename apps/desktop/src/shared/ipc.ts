@@ -66,6 +66,7 @@ export const IPC = {
   getMatchContext: "match:context",
   searchMatches: "match:search",
   chooseMatch: "match:choose",
+  cancelMatch: "match:cancel",
   clearMatch: "match:clear",
   getEditableName: "name:get",
   setFileName: "name:set",
@@ -477,14 +478,21 @@ export type MatchContextOutcome = { kind: "ok"; context: MatchContext } | { kind
 
 export type MatchSearchOutcome =
   /** Choose one with `chooseMatch(searchId, index, ...)`. */
-  | { kind: "results"; searchId: string; query: MatchQuery; options: SelectableOption[] }
+  | {
+      kind: "results";
+      searchId: string;
+      query: MatchQuery;
+      options: SelectableOption[];
+      /** Music only: for each option, how many other tracks in the folder can take its album too. */
+      albumCounts?: number[];
+    }
   /** No metadata service is set up for this kind (no API key, or another provider chosen). */
   | { kind: "noProvider"; mediaType: MatchQueryType }
   | { kind: "error"; error: LookupErrorInfo }
   | { kind: "unavailable" };
 
 export type ChooseMatchOutcome =
-  /** `changed` files got the match; `unmatched` similar files had no such episode and were left alone. */
+  /** `changed` files got the match; `unmatched` other files had no such episode or track and were left alone. */
   | { kind: "applied"; changed: number; unmatched: number }
   | { kind: "episodeNotFound"; season: number; episode: number }
   | { kind: "needsEpisode" }
@@ -492,7 +500,10 @@ export type ChooseMatchOutcome =
   | { kind: "unavailable" };
 
 export interface ChooseMatchOptions {
-  /** For a TV show: also give it to the other files with the same parsed show title. */
+  /**
+   * For a TV show: also give it to the other files with the same parsed show
+   * title. For a track: also give its album to the other tracks in the folder.
+   */
   applyToSimilar: boolean;
   /** For a TV show: the episode to use, when the numbers changed after the search. */
   season?: number;
@@ -573,6 +584,8 @@ export interface TidyTitlesApi {
   searchMatches(fileId: number, query: MatchQuery): Promise<MatchSearchOutcome>;
   /** Give the searched file result `index` of search `searchId` (see `ChooseMatchOptions`). */
   chooseMatch(searchId: string, index: number, options: ChooseMatchOptions): Promise<ChooseMatchOutcome>;
+  /** Stop the album lookup of a running `chooseMatch`; nothing is changed then. */
+  cancelMatch(): Promise<void>;
   /** Clear a file's match, so it is left alone. */
   clearMatch(fileId: number): Promise<CorrectionOutcome>;
   /** The name a file gets, for editing. */
