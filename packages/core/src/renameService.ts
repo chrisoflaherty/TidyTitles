@@ -255,7 +255,17 @@ export interface FetchOptions {
   progressCallback?: ProgressCallback;
   /** Aborting stops new requests and rejects with the signal's reason. */
   signal?: AbortSignal;
+  /** See `FileFoundCallback`. */
+  onFileFound?: FileFoundCallback;
 }
+
+/**
+ * Called with a copy of each file as soon as its own lookup ends, in any
+ * order, while others still run; never after the fetch was aborted. For
+ * display only: the files themselves are still updated together at the end,
+ * and an error thrown here is ignored.
+ */
+export type FileFoundCallback = (index: number, mediaFile: PlannedMediaFile) => void;
 
 export interface ProcessOptions {
   /** Treat every non-music file as this media type. */
@@ -264,6 +274,8 @@ export interface ProcessOptions {
   destinationDir?: string | DestinationDirResolver;
   progressCallback?: ProcessProgressCallback;
   signal?: AbortSignal;
+  /** See `FileFoundCallback`. */
+  onFileFound?: FileFoundCallback;
 }
 
 // ---------------------------------------------------------------------------
@@ -398,6 +410,17 @@ interface LookupOutcome {
   matchedMetadata?: PlannedMediaFile["matchedMetadata"];
   lookupError?: LookupErrorInfo;
   selectionSkipped?: true;
+}
+
+/** Replace what an earlier lookup or correction left on the file with this outcome. */
+function applyOutcome(mediaFile: PlannedMediaFile, out: LookupOutcome): void {
+  delete mediaFile.matchedMetadata;
+  delete mediaFile.correction;
+  delete mediaFile.lookupError;
+  delete mediaFile.selectionSkipped;
+  if (out.matchedMetadata) mediaFile.matchedMetadata = out.matchedMetadata;
+  if (out.lookupError) mediaFile.lookupError = out.lookupError;
+  if (out.selectionSkipped) mediaFile.selectionSkipped = true;
 }
 
 /**
@@ -607,7 +630,7 @@ export class RenameService {
     mediaFiles: T[],
     options: FetchOptions = {},
   ): Promise<T[]> {
-    const { forceType, progressCallback, signal } = options;
+    const { forceType, progressCallback, signal, onFileFound } = options;
     signal?.throwIfAborted();
 
     // Aborted by the caller's signal, or by a selection callback error.
@@ -639,6 +662,15 @@ export class RenameService {
         run.pass(index);
       }
       outcomes[index] = out;
+      if (onFileFound && !stop.signal.aborted) {
+        const found: PlannedMediaFile = { ...mediaFile };
+        applyOutcome(found, out);
+        try {
+          onFileFound(index, found);
+        } catch {
+          // Display only: the fetch goes on.
+        }
+      }
       run.progress.complete(index, `Fetching: ${mediaFile.parsedInfo.title}`);
     };
 
@@ -648,16 +680,7 @@ export class RenameService {
       signal?.removeEventListener("abort", onAbort);
     }
 
-    for (const [i, mediaFile] of mediaFiles.entries()) {
-      const out = outcomes[i]!;
-      delete mediaFile.matchedMetadata;
-      delete mediaFile.correction;
-      delete mediaFile.lookupError;
-      delete mediaFile.selectionSkipped;
-      if (out.matchedMetadata) mediaFile.matchedMetadata = out.matchedMetadata;
-      if (out.lookupError) mediaFile.lookupError = out.lookupError;
-      if (out.selectionSkipped) mediaFile.selectionSkipped = true;
-    }
+    for (const [i, mediaFile] of mediaFiles.entries()) applyOutcome(mediaFile, outcomes[i]!);
     return mediaFiles;
   }
 
@@ -1144,6 +1167,28 @@ export class RenameService {
   }
 
   /**
+   * The destination each file would get on its own, for showing names while
+   * others are still looked up (`onFileFound`); undefined for a file without
+   * a match or a usable name. Not a plan: conflicts with other files or the
+   * disk are not checked, so `generatePreview` can still decide otherwise.
+   */
+  async previewDestinations(
+    mediaFiles: readonly PlannedMediaFile[],
+    destinationDir?: string | DestinationDirResolver,
+  ): Promise<(string | undefined)[]> {
+    const planner = new RenameService({
+      templateEngine: this.templateEngine,
+      associatedFilesSettings: { ...this.associatedFilesSettings, enabled: false },
+      conflictStrategy: "skip",
+    });
+    // Copies: planning fills in track numbers from the tags.
+    const operations = await planner.generatePreview(mediaFiles.map((file) => ({ ...file })), destinationDir);
+    return operations.map((op) =>
+      op.status === "pending" || op.skipReason === "duplicate_destination" ? op.destination : undefined,
+    );
+  }
+
+  /**
    * Execute rename operations (see `FileRenamer.execute`); operations are
    * updated in place. Operations the renamer skips get a `skipReason`.
    */
@@ -1187,6 +1232,7 @@ export class RenameService {
       forceType: options.forceType,
       progressCallback: phase("fetch"),
       signal,
+      onFileFound: options.onFileFound,
     });
     signal?.throwIfAborted();
     return this.generatePreview(mediaFiles, options.destinationDir);

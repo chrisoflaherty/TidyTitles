@@ -6,6 +6,8 @@
 import type { PlannedOperation } from "@tidytitles/core";
 import type {
   AppState,
+  EarlyName,
+  EarlyNamesEvent,
   FileEntry,
   ProgressEvent,
   RenameOutcome,
@@ -32,6 +34,8 @@ export type Modal =
 export interface UiState {
   app: AppState | null;
   progress: ProgressEvent | null;
+  /** Names found so far by the running fetch, by file id; null when none runs. Display only. */
+  earlyNames: ReadonlyMap<number, EarlyName> | null;
   /** Open selection request from main (at most one at a time). */
   selection: SelectionRequest | null;
   modal: Modal | null;
@@ -46,6 +50,7 @@ export interface UiState {
 export type Action =
   | { type: "state"; state: AppState }
   | { type: "progress"; progress: ProgressEvent | null }
+  | { type: "earlyNames"; event: EarlyNamesEvent }
   | { type: "selectionRequest"; request: SelectionRequest }
   | { type: "selectionDone"; id: string }
   | { type: "openModal"; modal: Modal }
@@ -60,6 +65,7 @@ export type Action =
 export const initialUiState: UiState = {
   app: null,
   progress: null,
+  earlyNames: null,
   selection: null,
   modal: null,
   selectedFileId: null,
@@ -77,10 +83,19 @@ export function reducer(state: UiState, action: Action): UiState {
       // A finished fetch withdraws any selection still on screen.
       const selection = action.state.busy === "fetching" ? state.selection : null;
       const progress = action.state.busy === null ? null : state.progress;
-      return { ...state, app: reconcileAppState(state.app, action.state), selectedFileId, selection, progress };
+      const sameFetch = action.state.busy === "fetching" && action.state.fetchId === state.app?.fetchId;
+      const earlyNames = sameFetch ? state.earlyNames : null;
+      return { ...state, app: reconcileAppState(state.app, action.state), selectedFileId, selection, progress, earlyNames };
     }
     case "progress":
       return { ...state, progress: action.progress };
+    case "earlyNames": {
+      // Late names of a fetch that ended (or of an older one) are not shown.
+      if (state.app?.busy !== "fetching" || state.app.fetchId !== action.event.fetchId) return state;
+      const earlyNames = new Map(state.earlyNames);
+      for (const name of action.event.names) earlyNames.set(name.id, name);
+      return { ...state, earlyNames };
+    }
     case "selectionRequest":
       return { ...state, selection: action.request };
     case "selectionDone":

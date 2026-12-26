@@ -62,6 +62,7 @@ import type {
   UndoOutcome,
 } from "../shared/ipc";
 import { EVENTS } from "../shared/ipc";
+import { EarlyNames } from "./earlyNames";
 import { episodeOrderNotes, metadataLanguageChoices } from "./metadataOptions";
 import { metadataReport } from "./metadataReport";
 import { previewTemplates } from "./templatePreview";
@@ -164,6 +165,8 @@ export class AppController {
   private session: RenameSession | null = null;
   private busy: BusyKind | null = null;
   private abort: AbortController | null = null;
+  /** Counts fetches, so names from an older one are never shown. */
+  private fetchId = 0;
   private readonly pending = new Map<string, PendingSelection>();
   private options: RunOptions = {
     mediaType: "auto",
@@ -208,6 +211,7 @@ export class AppController {
       operations: this.operations,
       plan: this.plan,
       busy: this.busy,
+      fetchId: this.fetchId,
       options: { ...this.options },
       providerChoices: availableProviderChoices(this.settings),
       apiKeys: getApiKeyStatus(this.settings),
@@ -451,20 +455,29 @@ export class AppController {
     if (this.files.length === 0) return { kind: "empty" };
 
     this.busy = "fetching";
+    const fetchId = ++this.fetchId;
     this.resetPlan();
     this.setStatus("Fetching metadata…");
     this.emitState();
 
     const abort = new AbortController();
     this.abort = abort;
+    let early: EarlyNames | undefined;
     try {
       await this.reloadSettings();
       if (this.configError) return { kind: "error", message: this.configError };
       const session = this.createSession();
+      const found = new EarlyNames({
+        destinations: (files) => session.previewDestinations(files),
+        send: (names) => this.emitEvent(EVENTS.earlyNames, { fetchId, names }),
+      });
+      early = found;
+      const ids = this.files.map((f) => f.id);
       const operations = await session.plan(
         this.files.map((f) => f.path),
         {
           signal: abort.signal,
+          onFileFound: (index, file) => found.add(ids[index]!, file),
           progressCallback: (current, total, message, phase) =>
             this.emitProgress({ phase, current, total, message }),
         },
@@ -491,6 +504,7 @@ export class AppController {
       this.setStatus(`Fetch failed: ${message}`, "error");
       return { kind: "error", message };
     } finally {
+      early?.close();
       this.withdrawSelections(new FetchCanceledError());
       this.abort = null;
       this.busy = null;
