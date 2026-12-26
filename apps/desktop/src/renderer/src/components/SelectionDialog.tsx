@@ -45,15 +45,19 @@ export function SelectionDialog({
   request,
   onSelect,
   onSkip,
+  onSkipRemaining,
   onCancelAll,
 }: {
   request: SelectionRequest;
   onSelect: (index: number) => void;
   onSkip: () => void;
+  /** Skip this question and every later one of this fetch, which goes on. */
+  onSkipRemaining: () => void;
   onCancelAll: () => void;
 }) {
   const [selected, setSelected] = useState(0);
   const descId = useId();
+  const skipRemainingId = useId();
   const name = `selection-${request.id}`;
 
   return (
@@ -76,6 +80,22 @@ export function SelectionDialog({
           <button type="submit" className="btn btn-primary" data-testid="selection-select">
             Select
           </button>
+          {/* Last, so Tab reaches the usual buttons as before. On the left, because the footer moves up or down with
+              the number of matches: repeated clicks on Skip or Select must never land here. */}
+          <div className="selection-skip-remaining">
+            <button
+              type="button"
+              className="btn"
+              onClick={onSkipRemaining}
+              aria-describedby={skipRemainingId}
+              data-testid="selection-skip-remaining"
+            >
+              Skip All Remaining
+            </button>
+            <p id={skipRemainingId}>
+              Don’t want to choose? Leave this file and every other unclear one unchanged. Clear matches still get new names.
+            </p>
+          </div>
         </>
       }
     >

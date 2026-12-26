@@ -12,6 +12,7 @@ import {
   parseRunOptions,
   parseOptionalFolder,
   parseSelectionAnswer,
+  parseSelectionId,
   parseTemplates,
   parseTimestamp,
 } from "../../src/main/validate";
@@ -64,6 +65,8 @@ describe("IPC validation", () => {
     expect(() => parseSelectionAnswer("abc", -1)).toThrow();
     expect(() => parseSelectionAnswer("abc", "1")).toThrow();
     expect(() => parseSelectionAnswer(5, 1)).toThrow();
+    expect(parseSelectionId("abc")).toBe("abc");
+    expect(() => parseSelectionId(5)).toThrow();
   });
 
   it("checks templates and settings", () => {
