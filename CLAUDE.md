@@ -147,6 +147,7 @@ Full list with examples: `templateFields.ts` (kept equal to `TemplateEngine.VALI
 ## Correcting Matches and Names
 
 - Only while the plan is "planned". Corrections live on `PlannedMediaFile.correction` and are never set by a lookup, so the next fetch drops them.
+- With conflict strategy "skip" (and no hard links), a correction reads only the corrected files' folders again (source, old and new destination); other files keep the associated files the last plan found (`PreviewOptions.corrected`). A fetch or a full `replan()` reads everything.
 - Desktop: the renderer sends a file id and a query; main keeps the latest search and the renderer picks by search id and index (never sends metadata). Main is busy (`"correcting"`) while a change re-plans.
 - CLI: "Search with different words..." in the selection callback (terminal only, not with `--auto-select`); a pick outside the original options and the no-match searches are applied after the lookup through `PlanCorrector`. The callback's third argument gives the file's path.
 - A typed name that already exists on disk is refused whatever the conflict strategy (and marked `would_overwrite` when a re-plan puts it there).
