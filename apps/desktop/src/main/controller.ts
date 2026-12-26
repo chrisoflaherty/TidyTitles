@@ -610,6 +610,8 @@ export class AppController {
     if (!this.pending.has(id)) return;
     this.skipRemainingIn = this.abort;
     this.answerSelection(id, null);
+    // Not an answer to this question: the next fetch asks it again.
+    this.answers.forgetLast();
   }
 
   private withdrawSelections(error: unknown): void {
