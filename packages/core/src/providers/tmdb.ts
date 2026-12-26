@@ -44,6 +44,9 @@ import {
 
 const LABEL = "TMDB";
 
+/** Most sub-requests TMDB accepts in one `append_to_response`. */
+export const TMDB_MAX_APPENDED = 20;
+
 export interface TMDBClientOptions {
   /**
    * TMDB API key (v3) or API read access token (v4 bearer token). Keys longer
@@ -86,6 +89,12 @@ export class TMDBClient implements MovieProvider, TVProvider {
   private readonly inflight = new InflightRequests<JsonObject>();
   /** Seasons, show details, episode groups, and English fallbacks, once per client (one run). */
   private readonly memo = new RunMemo();
+  /** Seasons being collected for one request, by show and language (see `appendedSeason`). */
+  private readonly seasonBatches = new Map<string, SeasonBatch>();
+  /** Seasons appended once (whatever came back), so a failing one costs no further batches. */
+  private readonly appendedOnce = new Set<string>();
+  /** Off once a response came back without any of the seasons asked for. */
+  private appendSeasons = true;
   readonly episodeOrder: EpisodeOrder;
   /** True when the key is a v4 bearer token (those are 200+ characters). */
   readonly usesBearerToken: boolean;
@@ -106,17 +115,28 @@ export class TMDBClient implements MovieProvider, TVProvider {
     params: QueryParams = {},
     language: string = this.language,
   ): Promise<JsonObject> {
-    const query: QueryParams = { ...params, language };
-    if (!this.usesBearerToken) query.api_key = this.apiKey;
-
-    const cached = this.cache?.get(TMDBClient.PROVIDER_NAME, endpoint, query);
-    if (cached !== undefined && cached !== null) {
-      return requireObject(cached, LABEL, "cached response");
-    }
+    const query = this.queryFor(params, language);
+    const cached = this.cached(endpoint, query);
+    if (cached) return cached;
 
     return this.inflight.run(requestKey(endpoint, query), () =>
-      throughRequestGate(() => this.fetchJson(endpoint, query)),
+      throughRequestGate(async () => {
+        const data = await this.fetchJson(endpoint, query);
+        this.cache?.set(TMDBClient.PROVIDER_NAME, endpoint, query, data);
+        return data;
+      }),
     );
+  }
+
+  private queryFor(params: QueryParams, language: string): QueryParams {
+    const query: QueryParams = { ...params, language };
+    if (!this.usesBearerToken) query.api_key = this.apiKey;
+    return query;
+  }
+
+  private cached(endpoint: string, query: QueryParams): JsonObject | undefined {
+    const cached = this.cache?.get(TMDBClient.PROVIDER_NAME, endpoint, query);
+    return cached == null ? undefined : requireObject(cached, LABEL, "cached response");
   }
 
   private async fetchJson(endpoint: string, query: QueryParams): Promise<JsonObject> {
@@ -139,9 +159,7 @@ export class TMDBClient implements MovieProvider, TVProvider {
     if (response.status === 429) throw new RateLimitError("TMDB rate limit exceeded");
     if (response.status >= 400) throw new ProviderError(`TMDB API error: ${response.status}`);
 
-    const data = requireObject(await readJson(response, LABEL), LABEL, "response");
-    this.cache?.set(TMDBClient.PROVIDER_NAME, endpoint, query, data);
-    return data;
+    return requireObject(await readJson(response, LABEL), LABEL, "response");
   }
 
   /** Search for movies by title, optionally narrowed by release year. */
@@ -443,7 +461,73 @@ export class TMDBClient implements MovieProvider, TVProvider {
   }
 
   private seasonData(showId: number, season: number, language: string): Promise<JsonObject | undefined> {
-    return this.details(`/tv/${showId}/season/${season}`, language);
+    return this.details(
+      `/tv/${showId}/season/${season}`,
+      language,
+      () => this.appendedSeason(showId, season, language),
+    );
+  }
+
+  /**
+   * A season from the cache, or fetched together with the other seasons of
+   * the show that are asked for at the same moment: one show request with
+   * `append_to_response=season/1,season/2`. Each season is cached under its
+   * own endpoint, as if requested alone. `undefined` when no other season is
+   * wanted, or the response does not carry a usable one: the caller then
+   * requests the season itself.
+   */
+  private async appendedSeason(
+    showId: number,
+    season: number,
+    language: string,
+  ): Promise<JsonObject | undefined> {
+    const endpoint = `/tv/${showId}/season/${season}`;
+    const query = this.queryFor({}, language);
+    const cached = this.cached(endpoint, query);
+    const request = requestKey(endpoint, query);
+    if (cached || !this.appendSeasons || this.appendedOnce.has(request)) return cached;
+
+    const key = `${showId}:${language}`;
+    let batch = this.seasonBatches.get(key);
+    if (!batch) {
+      const seasons: number[] = [];
+      batch = { seasons, response: this.sendSeasonBatch(key, showId, seasons, language) };
+      this.seasonBatches.set(key, batch);
+    }
+    batch.seasons.push(season);
+    // A full request goes out without waiting for more; the next season starts another.
+    if (batch.seasons.length >= TMDB_MAX_APPENDED) this.seasonBatches.delete(key);
+
+    this.appendedOnce.add(request);
+    const data = (await batch.response)?.[`season/${season}`];
+    if (!isSeason(data, season)) return undefined;
+    this.cache?.set(TMDBClient.PROVIDER_NAME, endpoint, query, data);
+    return data;
+  }
+
+  /** Request the seasons collected by the end of this turn; `undefined` for fewer than two, or on failure. */
+  private async sendSeasonBatch(
+    key: string,
+    showId: number,
+    seasons: number[],
+    language: string,
+  ): Promise<JsonObject | undefined> {
+    // The files of a show continue together once its details arrive.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (this.seasonBatches.get(key)?.seasons === seasons) this.seasonBatches.delete(key);
+    if (seasons.length < 2) return undefined;
+
+    const append = seasons.map((n) => `season/${n}`).join(",");
+    try {
+      const data = await throughRequestGate(() =>
+        this.fetchJson(`/tv/${showId}`, this.queryFor({ append_to_response: append }, language)),
+      );
+      if (!seasons.some((n) => isSeason(data[`season/${n}`], n))) this.appendSeasons = false;
+      return data;
+    } catch (error) {
+      if (error instanceof ProviderError) return undefined;
+      throw error;
+    }
   }
 
   private showDetails(showId: number, language: string): Promise<JsonObject | undefined> {
@@ -451,8 +535,14 @@ export class TMDBClient implements MovieProvider, TVProvider {
   }
 
   /** Allow the memo to evict failures before converting them to a missing detail. */
-  private details(endpoint: string, language: string): Promise<JsonObject | undefined> {
-    return this.memo.run(`${endpoint}:${language}`, () => this.request(endpoint, {}, language)).catch((error) => {
+  private details(
+    endpoint: string,
+    language: string,
+    fetchTogether: () => Promise<JsonObject | undefined> = async () => undefined,
+  ): Promise<JsonObject | undefined> {
+    const fetchDetails = async (): Promise<JsonObject> =>
+      (await fetchTogether()) ?? this.request(endpoint, {}, language);
+    return this.memo.run(`${endpoint}:${language}`, fetchDetails).catch((error) => {
       if (error instanceof ProviderError) return undefined;
       throw error;
     });
@@ -510,6 +600,12 @@ const EPISODE_GROUP_DVD = 3;
 
 const ENGLISH = "en-US";
 
+/** Seasons of one show for one request; seasons may be added until it is sent. */
+interface SeasonBatch {
+  seasons: number[];
+  response: Promise<JsonObject | undefined>;
+}
+
 /** One episode of a flattened episode group: its numbers there and in aired order. */
 interface GroupEntry {
   season: number;
@@ -520,6 +616,16 @@ interface GroupEntry {
 
 function byOrder(a: JsonObject, b: JsonObject): number {
   return (optionalNumber(a.order) ?? 0) - (optionalNumber(b.order) ?? 0);
+}
+
+/** True for an appended season that can stand in for a request of its own. */
+function isSeason(value: unknown, season: number): value is JsonObject {
+  return (
+    isRecord(value) &&
+    value.season_number === season &&
+    Array.isArray(value.episodes) &&
+    value.episodes.every(isRecord)
+  );
 }
 
 function seasonEpisodes(data: JsonObject): JsonObject[] {

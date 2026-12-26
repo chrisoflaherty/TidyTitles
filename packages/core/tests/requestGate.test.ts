@@ -21,7 +21,11 @@ function reply(request: RecordedRequest): MockReply {
   const { pathname: p, searchParams: q } = request.url;
   if (p === "/3/search/movie") return { json: { results: [{ id: 1, title: q.get("query") }] } };
   if (p === "/3/search/tv") return { json: { results: [{ id: lastNumber(q.get("query")!), name: q.get("query") }] } };
-  if (/^\/3\/tv\/\d+$/.test(p)) return { json: { id: lastNumber(p), name: `Show ${lastNumber(p)}` } };
+  if (/^\/3\/tv\/\d+$/.test(p)) {
+    const appended = (q.get("append_to_response") ?? "").split(",").filter(Boolean);
+    const seasons = appended.map((key) => [key, { season_number: lastNumber(key), episodes: episodes(lastNumber(key)) }]);
+    return { json: { id: lastNumber(p), name: `Show ${lastNumber(p)}`, ...Object.fromEntries(seasons) } };
+  }
   if (/\/season\/\d+$/.test(p)) return { json: { episodes: episodes(lastNumber(p)) } };
   if (p === "/v4/login") return { json: { data: { token: "t" } } };
   if (p === "/v4/search") return { json: { data: [{ tvdb_id: String(lastNumber(q.get("query")!)), name: q.get("query") }] } };
@@ -102,8 +106,8 @@ describe.each(["TMDB", "TVDB"] as const)("request limit with %s", (name) => {
     await server.answerAll(done);
 
     expect(server.maxOpen()).toBe(3);
-    // Per show: a search, the show, and 2 seasons (and one TVDB login).
-    expect(server.requests).toHaveLength(5 * 4 + (name === "TVDB" ? 1 : 0));
+    // Per show: a search, the show, and 2 seasons (one TMDB request; one TVDB request each, and a login).
+    expect(server.requests).toHaveLength(name === "TVDB" ? 5 * 4 + 1 : 5 * 3);
     expect(new Set(server.paths()).size).toBe(server.requests.length);
     expect(progress).toEqual(parsed.map((_, i) => i + 1));
     expect(
@@ -161,16 +165,14 @@ describe("request limit across providers", () => {
     await server.answerAll(done);
     // The searches come first (as before). While show 1 is read, its slot
     // goes to show 2; show 3 waits for the seasons of both.
-    expect(server.requests.map((r) => r.url.pathname).slice(3)).toEqual([
-      "/3/tv/1",
-      "/3/tv/2",
-      "/3/tv/1/season/1",
-      "/3/tv/1/season/2",
-      "/3/tv/2/season/1",
-      "/3/tv/2/season/2",
-      "/3/tv/3",
-      "/3/tv/3/season/1",
-      "/3/tv/3/season/2",
+    const sent = server.requests.slice(3).map((r) => [r.url.pathname, r.url.searchParams.get("append_to_response")]);
+    expect(sent).toEqual([
+      ["/3/tv/1", null],
+      ["/3/tv/2", null],
+      ["/3/tv/1", "season/1,season/2"],
+      ["/3/tv/2", "season/1,season/2"],
+      ["/3/tv/3", null],
+      ["/3/tv/3", "season/1,season/2"],
     ]);
   });
 
