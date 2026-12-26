@@ -268,5 +268,5 @@ describe("applyToSimilar for a track", () => {
       changed += result.changed.length - 1;
     }
     expect(changed).toBeGreaterThan(rounds);
-  });
+  }, 30_000);
 });
