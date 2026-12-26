@@ -6,6 +6,42 @@
 
 import type { ProgressCallback } from "./renamer";
 
+/**
+ * What to call when a signal aborts, in the order it was asked for. A
+ * signal scans its listeners on every add, so thousands of files waiting on
+ * one signal share a single listener, which is removed with the last of them.
+ */
+interface AbortCallbacks {
+  callbacks: Set<() => void>;
+  listener: () => void;
+}
+
+const abortCallbacks = new WeakMap<AbortSignal, AbortCallbacks>();
+
+/** Call `callback` (which must not throw) once if `signal`, not yet aborted, aborts. */
+function onceAborted(signal: AbortSignal, callback: () => void): void {
+  let shared = abortCallbacks.get(signal);
+  if (!shared) {
+    const callbacks = new Set<() => void>();
+    const listener = (): void => {
+      abortCallbacks.delete(signal);
+      for (const call of callbacks) call();
+    };
+    shared = { callbacks, listener };
+    abortCallbacks.set(signal, shared);
+    signal.addEventListener("abort", listener, { once: true });
+  }
+  shared.callbacks.add(callback);
+}
+
+/** Undo `onceAborted`; does nothing once the signal has aborted. */
+function forgetAborted(signal: AbortSignal, callback: () => void): void {
+  const shared = abortCallbacks.get(signal);
+  if (!shared?.callbacks.delete(callback) || shared.callbacks.size > 0) return;
+  abortCallbacks.delete(signal);
+  signal.removeEventListener("abort", shared.listener);
+}
+
 /** Reject with the signal's reason as soon as it aborts. */
 export function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return promise;
@@ -16,14 +52,14 @@ export function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefine
   }
   return new Promise<T>((resolve, reject) => {
     const onAbort = (): void => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
+    onceAborted(signal, onAbort);
     promise.then(
       (value) => {
-        signal.removeEventListener("abort", onAbort);
+        forgetAborted(signal, onAbort);
         resolve(value);
       },
       (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
+        forgetAborted(signal, onAbort);
         reject(error);
       },
     );
@@ -34,10 +70,18 @@ function validateLimit(limit: number): void {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError(`Invalid limit: ${limit}`);
 }
 
+/** A task in line for a slot; the line is a doubly linked list. */
+interface Waiter {
+  grant: () => void;
+  previous?: Waiter | undefined;
+  next?: Waiter | undefined;
+}
+
 /** Runs at most `limit` tasks at once; waiting tasks start in the order they asked. */
 export class Limiter {
   private active = 0;
-  private readonly waiting: Array<() => void> = [];
+  private first: Waiter | undefined;
+  private last: Waiter | undefined;
 
   constructor(readonly limit: number) {
     validateLimit(limit);
@@ -67,24 +111,41 @@ export class Limiter {
   private waitForSlot(signal: AbortSignal | undefined): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
-        const index = this.waiting.indexOf(grant);
-        if (index >= 0) this.waiting.splice(index, 1);
+        this.leave(waiter);
         reject(signal!.reason);
       };
-      const grant = (): void => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
+      const waiter: Waiter = {
+        grant: () => {
+          if (signal) forgetAborted(signal, onAbort);
+          resolve();
+        },
+        previous: this.last,
       };
-      this.waiting.push(grant);
-      signal?.addEventListener("abort", onAbort, { once: true });
+      if (this.last) this.last.next = waiter;
+      else this.first = waiter;
+      this.last = waiter;
+      if (signal) onceAborted(signal, onAbort);
     });
   }
 
+  /** Take a waiter out of the line, wherever it stands. */
+  private leave(waiter: Waiter): void {
+    if (waiter.previous) waiter.previous.next = waiter.next;
+    else this.first = waiter.next;
+    if (waiter.next) waiter.next.previous = waiter.previous;
+    else this.last = waiter.previous;
+    waiter.previous = waiter.next = undefined;
+  }
+
   private release(): void {
-    const next = this.waiting.shift();
+    const next = this.first;
     // The slot passes directly to the next waiter, so `active` stays the same.
-    if (next) next();
-    else this.active -= 1;
+    if (next) {
+      this.leave(next);
+      next.grant();
+    } else {
+      this.active -= 1;
+    }
   }
 }
 
