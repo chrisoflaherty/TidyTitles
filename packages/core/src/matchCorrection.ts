@@ -36,6 +36,7 @@ import { combineEpisodes, episodeTarget, lookupEpisode, type EpisodeTarget } fro
 import { isMusicFile } from "./musicParser";
 import type { TVProvider } from "./providers/base";
 import {
+  canLeavePlan,
   isNullProvider,
   type PlannedMediaFile,
   type DestinationDirResolver,
@@ -596,6 +597,19 @@ export class PlanCorrector {
       for (const s of saved) restore(s);
       throw error;
     }
+  }
+
+  /**
+   * Take files out of the plan, keeping everything known about the others.
+   * True when a file left may get another name now, because a removed file
+   * had one that it wanted: `replan` has to follow. Otherwise `operations`
+   * is already what `replan` would make, without reading the disk.
+   */
+  remove(indexes: readonly number[]): boolean {
+    const removed = new Set(indexes);
+    const contested = indexes.some((i) => !canLeavePlan(this.ops[i]!));
+    this.ops = this.ops.filter((_, i) => !removed.has(i));
+    return contested;
   }
 
   /**
