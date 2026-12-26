@@ -35,6 +35,7 @@ import {
   type ConfigService,
   type UndoResult,
   type PlannedOperation,
+  type PlanOptions,
   type SelectableOption,
   type SelectionResult,
   type SessionOptions,
@@ -179,7 +180,8 @@ export class AppController {
   private status: StatusMessage = { text: "Ready", tone: "info" };
   /**
    * Corrects the current plan (set by a successful fetch). While `plan` is
-   * "none", it holds matches that wait for a usable output folder.
+   * "none", it holds matches that wait for a usable output folder, or for
+   * the lookup of files added for review.
    */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
@@ -277,6 +279,13 @@ export class AppController {
     return this.corrector !== null && this.plan !== "renamed";
   }
 
+  /** The held matches, unless a rename already touched some of the files. */
+  private get heldOperations(): PlannedOperation[] | null {
+    if (!this.holdsMatches) return null;
+    const { operations } = this.corrector!;
+    return operations.every((op) => op.status === "pending" || op.status === "skipped") ? operations : null;
+  }
+
   /** Drop the current plan (the list or the settings changed). */
   private resetPlan(): void {
     this.operations = null;
@@ -295,11 +304,16 @@ export class AppController {
    * Add files and folders. Folders are scanned (recursively when the option
    * is on) for the selected media type's extensions. `filterExplicitFiles`
    * also applies the extension filter to files named directly (drag and
-   * drop does this, as in the Python GUI).
+   * drop does this, as in the Python GUI). `keepMatches` holds the matches
+   * of the current plan for `fetch({ keepMatches: true })`.
    */
   async addPaths(
     paths: readonly string[],
-    { filterExplicitFiles = true, onAdded }: { filterExplicitFiles?: boolean; onAdded?: (file: string) => void } = {},
+    {
+      filterExplicitFiles = true,
+      keepMatches = false,
+      onAdded,
+    }: { filterExplicitFiles?: boolean; keepMatches?: boolean; onAdded?: (file: string) => void } = {},
   ): Promise<AddResult> {
     if (this.busy) return { added: 0, total: this.files.length };
     this.busy = "adding";
@@ -322,7 +336,13 @@ export class AppController {
       }
       this.sortFiles();
       if (added > 0) {
+        const { session, corrector } = this;
+        const keep = keepMatches && this.heldOperations !== null;
         this.resetPlan();
+        if (keep) {
+          this.session = session;
+          this.corrector = corrector;
+        }
         this.setStatus(`Added ${plural(added, "file")} (${plural(this.files.length, "file")} in the list)`);
       } else if (found.length > 0) {
         this.setStatus("Those files are already in the list");
@@ -456,33 +476,45 @@ export class AppController {
     });
   }
 
-  async fetch(): Promise<FetchOutcome> {
+  /**
+   * Look up the whole list. With `keepMatches` (files from a watch folder
+   * were added), only files without a finished lookup are looked up; matches,
+   * answers, and corrections stay as long as the settings do.
+   */
+  async fetch({ keepMatches = false } = {}): Promise<FetchOutcome> {
     if (this.busy) return { kind: "busy" };
     if (this.files.length === 0) return { kind: "empty" };
 
     this.busy = "fetching";
-    this.resetPlan();
+    if (!keepMatches || !this.heldOperations) this.resetPlan();
     this.setStatus("Fetching metadata…");
     this.emitState();
 
     const abort = new AbortController();
     this.abort = abort;
+    let session: RenameSession | undefined;
+    let found: PlannedOperation[] | undefined;
     try {
       await this.reloadSettings();
       if (this.configError) return { kind: "error", message: this.configError };
-      const session = this.createSession();
-      const operations = await session.plan(
-        this.files.map((f) => f.path),
-        {
-          signal: abort.signal,
-          progressCallback: (current, total, message, phase) =>
-            this.emitProgress({ phase, current, total, message }),
-        },
-      );
+      session = this.createSession();
+      const paths = this.files.map((f) => f.path);
+      const options: PlanOptions = {
+        signal: abort.signal,
+        progressCallback: (current, total, message, phase) => this.emitProgress({ phase, current, total, message }),
+      };
+      // Null after all when the settings on disk changed.
+      const held = this.heldOperations;
+      if (held) found = await session.addFiles(held, paths, options);
+      const operations = (found && (await session.replan(found))) ?? (await session.plan(paths, options));
       this.session = session;
       this.operations = operations;
       this.plan = "planned";
       this.corrector = session.corrector(operations);
+      if (held && abort.signal.aborted) {
+        this.setStatus("Fetch canceled. The other files keep their new names.", "warning");
+        return { kind: "canceled" };
+      }
       const summary = summarizeOperations(operations);
       const ready = summary.pending;
       this.setStatus(
@@ -493,6 +525,11 @@ export class AppController {
       );
       return { kind: "done", summary };
     } catch (error) {
+      this.resetPlan();
+      if (session && found && error instanceof OutputFolderError) {
+        this.session = session;
+        this.corrector = session.corrector(found);
+      }
       if (abort.signal.aborted || error instanceof FetchCanceledError) {
         this.setStatus("Fetch canceled", "warning");
         return { kind: "canceled" };
@@ -872,10 +909,11 @@ export class AppController {
    * tries it again), or a rename already touched some of the files.
    */
   private replannable(next: Settings): PlannedOperation[] | null {
-    if (!this.holdsMatches || !this.session || !keepsMatches(this.session.settings, next)) return null;
-    const { operations } = this.corrector!;
-    const untouched = operations.every((op) => !op.lookupError && (op.status === "pending" || op.status === "skipped"));
-    return untouched ? operations : null;
+    const operations = this.heldOperations;
+    if (!operations || !this.session || !keepsMatches(this.session.settings, next)) return null;
+    // Files just added for review have no operation yet.
+    const complete = operations.length === this.files.length && operations.every((op) => !op.lookupError);
+    return complete ? operations : null;
   }
 
   /**

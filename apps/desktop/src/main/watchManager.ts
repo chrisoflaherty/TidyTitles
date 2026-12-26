@@ -7,8 +7,9 @@
  * it would accept a drop: the app is idle and no dialog is open, the same
  * rule as files opened from the Dock (`OpenedPathsQueue`). Then:
  *
- * - Review mode: the files are added to the list and fetched, exactly as if
- *   the user had added them and clicked Fetch (selection questions included).
+ * - Review mode: the files are added to the list and looked up (selection
+ *   questions included). Files already looked up keep their matches, answers,
+ *   and corrections; the whole list is planned together again.
  * - Automatic mode: they are looked up in batches (`runWatchBatch`, busy
  *   "watching"); unambiguous files are renamed and saved to the history,
  *   and the rest are added to the list and fetched for review.
@@ -251,7 +252,7 @@ export class WatchManager {
     }
   }
 
-  /** Add files to the list and fetch, as if the user had dropped them and clicked Fetch. */
+  /** Add files to the list and look them up, keeping what the list already has. */
   private async takeForReview(files: readonly (ReadyFile | ReviewFile)[], renamed = 0): Promise<WatchTakeOutcome> {
     const candidates: (ReadyFile | ReviewFile)[] = [];
     for (const file of files) {
@@ -262,7 +263,7 @@ export class WatchManager {
     let review = 0;
     if (paths.length > 0) {
       const added = new Set<string>();
-      await this.controller.addPaths(paths, { onAdded: (file) => added.add(file) });
+      await this.controller.addPaths(paths, { keepMatches: true, onAdded: (file) => added.add(file) });
       review = added.size;
       for (const file of candidates) {
         const p = file.path;
@@ -285,7 +286,7 @@ export class WatchManager {
       // A skipped arrival must not be re-delivered on every rescan.
       await this.watcher?.markHandled(paths);
       this.totals.review += review;
-      if (review > 0) await this.controller.fetch();
+      if (review > 0) await this.controller.fetch({ keepMatches: true });
     }
     if (renamed > 0 || review > 0) this.options.finished({ renamed, review });
     return { kind: "done", renamed, review };
