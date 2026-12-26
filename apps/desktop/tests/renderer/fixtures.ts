@@ -80,7 +80,7 @@ export function settingsPayload(): SettingsPayload {
       output: { movie: "", tv: "", music: "", transferMode: "move" },
       history: { maxEntries: 200 },
       tv: { episodeOrder: "aired" },
-      metadata: { language: "en-US" },
+      metadata: { language: "en-US", pickExactMatch: false },
       writeMetadata: { musicTags: false, nfo: false },
       watch: { enabled: false, folders: [], recursive: true, mode: "review", settleSeconds: 10 },
     },

@@ -321,7 +321,7 @@ describe("AppController: settings", () => {
     h = await createHarness(`${KEYS_TOML}\n[metadata]\nlanguage = "de-AT"\n`);
     const payload = await h.controller.getSettingsPayload();
     expect(payload.settings.tv).toEqual({ episodeOrder: "aired" });
-    expect(payload.settings.metadata).toEqual({ language: "de-AT" });
+    expect(payload.settings.metadata).toEqual({ language: "de-AT", pickExactMatch: false });
     expect(payload.metadataLanguages[0]).toEqual({ code: "en-US", name: "English" });
     // A code from config.toml that is not in the list is offered, so saving keeps it.
     expect(payload.metadataLanguages.at(-1)).toEqual({ code: "de-AT", name: "de-AT" });

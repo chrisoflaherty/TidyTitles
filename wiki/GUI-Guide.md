@@ -117,6 +117,7 @@ Rows are tinted: green for a confident match, amber for music whose tags could n
 | Status | Meaning |
 |--------|---------|
 | **Auto-matched** | Movie or TV: the search found exactly one result. |
+| **Exact match** | Movie: chosen automatically from several results, as the only one with the same title and year (a setting, off by default). If it is wrong, use **Change Match…**. |
 | **Selected** | You picked this match: from several in the match dialog, or with **Change Match…**. |
 | **Verified** | Music: the file's tags were confirmed on MusicBrainz. |
 | **Checking…** | Music: the file's tags are still being checked on MusicBrainz. The name will not change, so you can rename without waiting. |
@@ -276,6 +277,7 @@ See [Watch folders](#watch-folders) below.
 
 - **Episode order**: **Aired** (the broadcast order, right for most shows), **DVD**, or **Absolute** (one running number, as anime is often numbered). An order that the TV service in use has only for some shows is marked in the list, for example "DVD (only some shows on TMDB)", and the note below says what happens to the others. See [Configuration](Configuration.md#tv-and-metadata).
 - **Metadata language**: the language for movie, show, and episode titles, listed by name. A title with no translation comes in English, then in the original language.
+- **Choose the match automatically when exactly one result has the same title and year** (off by default): movies only. You are asked less often; the rows are marked **Exact match** so you can check them. See [Configuration](Configuration.md#tv-and-metadata).
 
 Files that hold several episodes (`Show.S01E01E02.mkv`) get one name for all of them, such as `Show - S01E01-E02 - First & Second.mkv`. Files named by date (`Show.2024.03.15.mkv`) and anime numbered without a season (`[Group] Show - 123.mkv`) are matched too.
 

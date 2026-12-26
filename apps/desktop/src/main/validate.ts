@@ -164,7 +164,7 @@ export function parseEditableSettings(value: unknown): EditableSettings {
     tvProvider: oneOf(r.tvProvider, TV_PROVIDER_CHOICES, "tvProvider"),
     ...parseOutputAndHistory(r),
     tv: { episodeOrder: oneOf(tv.episodeOrder, EPISODE_ORDER_CHOICES, "tv.episodeOrder") },
-    metadata: { language },
+    metadata: { language, pickExactMatch: bool(metadata.pickExactMatch, "metadata.pickExactMatch") },
     writeMetadata: parseWriteMetadata(r.writeMetadata),
     watch: parseWatchSettings(r.watch),
   };

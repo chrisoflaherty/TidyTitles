@@ -108,6 +108,7 @@ episode_order = "aired"
 
 [metadata]
 language = "en-US"
+pick_exact_match = false
 
 [write_metadata]
 music_tags = false
@@ -224,7 +225,7 @@ describe("settings", () => {
       output: { movie: "", tv: "", music: "", transferMode: "move" },
       history: { maxEntries: 200 },
       tv: { episodeOrder: "aired" },
-      metadata: { language: "en-US" },
+      metadata: { language: "en-US", pickExactMatch: false },
       writeMetadata: { musicTags: false, nfo: false },
       watch: { enabled: false, folders: [], recursive: true, mode: "review", settleSeconds: 10 },
     });
@@ -237,7 +238,7 @@ describe("settings", () => {
   it("loads a file without [tv] or [metadata] with their defaults", () => {
     const settings = parseSettings(PYTHON_DEFAULT_TOML);
     expect(settings.tv).toEqual({ episodeOrder: "aired" });
-    expect(settings.metadata).toEqual({ language: "en-US" });
+    expect(settings.metadata).toEqual({ language: "en-US", pickExactMatch: false });
   });
 
   it("reads [tv] episode_order and [metadata] language, and writes them back", () => {
@@ -246,6 +247,14 @@ describe("settings", () => {
     expect(settings.tv.episodeOrder).toBe("dvd");
     expect(settings.metadata.language).toBe("de-DE");
     expect(parseSettings(settingsToToml(settings))).toEqual(settings);
+  });
+
+  it("reads [metadata] pick_exact_match, off when missing, and writes it back", () => {
+    expect(parseSettings('[metadata]\nlanguage = "de-DE"\n').metadata.pickExactMatch).toBe(false);
+    const settings = parseSettings("[metadata]\npick_exact_match = true\n");
+    expect(settings.metadata).toEqual({ language: "en-US", pickExactMatch: true });
+    expect(parseSettings(settingsToToml(settings))).toEqual(settings);
+    expect(() => parseSettings('[metadata]\npick_exact_match = "maybe"\n')).toThrow(/metadata\.pick_exact_match/);
   });
 
   it("rejects an unknown episode order or language code, naming the key", () => {

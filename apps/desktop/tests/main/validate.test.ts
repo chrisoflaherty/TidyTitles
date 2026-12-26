@@ -28,7 +28,7 @@ const validSettings = () => ({
   output: { movie: MOVIES, tv: "", music: "", transferMode: "move" },
   history: { maxEntries: 200 },
   tv: { episodeOrder: "aired" },
-  metadata: { language: "en-US" },
+  metadata: { language: "en-US", pickExactMatch: false },
   writeMetadata: { musicTags: false, nfo: false },
   watch: { enabled: true, folders: ["/srv/in"], recursive: true, mode: "review", settleSeconds: 10 },
 });
@@ -90,7 +90,7 @@ describe("IPC validation", () => {
     expect(
       parseEditableSettings({ ...validSettings(), writeMetadata: { musicTags: true, nfo: false, extra: 1 } }).writeMetadata,
     ).toEqual({ musicTags: true, nfo: false });
-    expect(parseEditableSettings({ ...validSettings(), metadata: { language: "pt-BR" } }).metadata.language).toBe(
+    expect(parseEditableSettings({ ...validSettings(), metadata: { language: "pt-BR", pickExactMatch: true } }).metadata.language).toBe(
       "pt-BR",
     );
     // Extra properties are dropped, not passed through.

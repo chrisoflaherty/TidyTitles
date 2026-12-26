@@ -628,6 +628,23 @@ describe("WatchQueue", () => {
   });
 });
 
+describe("[metadata] pick_exact_match", () => {
+  it("does not let automatic mode rename a file with several results", async () => {
+    const file = path.join(inbox, "The.Matrix.1999.mkv");
+    await writeFile(file, "x");
+    const defaults = createDefaultSettings();
+    const settings = { ...defaults, metadata: { ...defaults.metadata, pickExactMatch: true } };
+    const session = new RenameSession(watchSessionSettings(settings, "automatic"), {
+      requireApiKeys: false,
+      providers: { movieProvider: new FakeMovieProvider({ "The Matrix": [matrix, matrixReloaded] }) },
+    });
+    const ready = { path: file, identity: fileIdentity(await nodeWatchFileSystem.stat(file)) };
+    const result = await processWatchBatch(session, [ready as never], { mode: "automatic", settleMs: 0 });
+    expect(result.outcomes).toMatchObject([{ path: file, result: "review", reason: "several_matches" }]);
+    expect(await readFile(file, "utf8")).toBe("x");
+  });
+});
+
 describe("automaticBlocker", () => {
   it("lets only unambiguous, pending operations through", () => {
     const base = {
@@ -644,6 +661,7 @@ describe("automaticBlocker", () => {
     expect(automaticBlocker(withStatus("auto_matched") as never)).toBeUndefined();
     expect(automaticBlocker(withStatus("verified") as never)).toBeUndefined();
     expect(automaticBlocker(withStatus("manual_selection") as never)).toBe("not_renamable");
+    expect(automaticBlocker(withStatus("exact_match") as never)).toBe("not_renamable");
     expect(automaticBlocker(withStatus("unverified") as never)).toBe("unverified");
     expect(automaticBlocker({ ...withStatus("auto_matched"), mediaFile: { ...withStatus("auto_matched").mediaFile, selectionSkipped: true } } as never)).toBe("several_matches");
   });

@@ -31,6 +31,8 @@ function matchStatus(op: PlannedOperation): StatusView {
   switch (status) {
     case "auto_matched":
       return { label: "Auto-matched", tone: "success", icon: "check", rowTone: "success", detail: "Matched automatically: the search found one clear result." };
+    case "exact_match":
+      return { label: "Exact match", tone: "success", icon: "check", rowTone: "success", detail: "Chosen automatically from several results: the only one with the same title and year. If it is wrong, use Change Match." };
     case "manual_selection":
       if (op.mediaFile.correction?.match === "chosen") {
         return { label: "Selected", tone: "success", icon: "user-check", rowTone: "success", detail: "You chose this match." };

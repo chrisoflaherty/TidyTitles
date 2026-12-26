@@ -35,6 +35,8 @@ export type VerificationStatus =
   | "from_provider"
   /** Movie/TV: the system automatically found a match. */
   | "auto_matched"
+  /** Movie: picked from several results as the only one with the file's title and year. */
+  | "exact_match"
   /** Movie/TV: the user manually selected this result. */
   | "manual_selection";
 
