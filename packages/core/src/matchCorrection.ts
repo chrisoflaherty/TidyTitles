@@ -318,6 +318,19 @@ async function lookupChoice(
   return combineEpisodes(found) ?? { kind: "needs_episode" };
 }
 
+/** True when another file already has the name `destination`. */
+function takenOnDisk(file: PlannedMediaFile, destination: string): boolean {
+  return (
+    path.normalize(destination) !== path.normalize(file.path) &&
+    !isCaseOnlyRename(file.path, destination) &&
+    existsSync(destination)
+  );
+}
+
+function nameTakenMessage(destination: string): string {
+  return `A file named “${path.basename(destination)}” already exists. Choose another name.`;
+}
+
 interface Snapshot {
   file: PlannedMediaFile;
   matchedMetadata: PlannedMediaFile["matchedMetadata"];
@@ -554,16 +567,8 @@ export class PlanCorrector {
 
     const destDir = this.destinationDirFor(file);
     const intended = path.join(destDir, editable.folder, check.name + editable.extension);
-    if (
-      path.normalize(intended) !== path.normalize(file.path) &&
-      !isCaseOnlyRename(file.path, intended) &&
-      existsSync(intended)
-    ) {
-      return {
-        kind: "invalid",
-        problem: "exists",
-        message: `A file named “${path.basename(intended)}” already exists. Choose another name.`,
-      };
+    if (takenOnDisk(file, intended)) {
+      return { kind: "invalid", problem: "exists", message: nameTakenMessage(intended) };
     }
 
     const sequence = this.nextSequence();
@@ -619,6 +624,17 @@ export class PlanCorrector {
       if (op.mediaFile.correction?.match === "cleared" && op.skipReason === "no_match") {
         op.skipReason = "match_cleared";
         op.errorMessage = MATCH_CLEARED_MESSAGE;
+      }
+      // Another folder can hold a file with a typed name; like `setName`, never overwrite it.
+      if (
+        op.mediaFile.correction?.customName !== undefined &&
+        op.status === "pending" &&
+        takenOnDisk(op.mediaFile, op.destination)
+      ) {
+        op.status = "skipped";
+        op.skipReason = "would_overwrite";
+        op.errorMessage = nameTakenMessage(op.destination);
+        op.associatedFiles = [];
       }
       operations[i] = op;
     });

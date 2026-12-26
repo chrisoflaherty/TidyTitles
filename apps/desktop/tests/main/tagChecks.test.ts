@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createArtist, createParsedMusicInfo, createTrack, type Track } from "@tidytitles/core";
-import { AppController } from "../../src/main/controller";
+import { AppController, toEditableSettings } from "../../src/main/controller";
 import { createFakeSessionOverrides, FakeMusicProvider } from "../../src/e2e/fakes";
 import { EVENTS, type AppState } from "../../src/shared/ipc";
 import { createHarness, type Harness } from "./helpers";
@@ -63,6 +63,19 @@ afterEach(async () => {
 });
 
 describe("AppController: background tag checks", () => {
+  it("goes on after settings that keep the matches are saved", async () => {
+    await controller.fetch();
+    await answer("One", found("One"));
+    await vi.waitFor(() => expect(searches.has("Three")).toBe(true));
+    const edited = toEditableSettings(controller.currentSettings);
+    edited.templates.music = "{title}";
+    expect(await controller.saveSettings(edited)).toEqual({ ok: true });
+    await vi.waitFor(() => expect(asked.filter((t) => t === "Three")).toHaveLength(2));
+    await answer("Three", found("Three"));
+    await answer("Two", found("Two"));
+    await vi.waitFor(() => expect(statuses()).toEqual(["verified", "verified", "verified"]));
+  });
+
   it("shows a usable plan before any answer, then fills in the results", async () => {
     expect(await controller.fetch()).toMatchObject({ kind: "done", summary: { pending: 3 } });
     expect(controller.isBusy).toBe(false);

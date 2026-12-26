@@ -441,7 +441,7 @@ describe("TVDBClient cache before login", () => {
     const check = async (cache: APICache) => {
       const { fetch, requests } = failing();
       const error = await lookUp(fetch, cache, "bad").catch((e: unknown) => e);
-      expect((error as Error).constructor).toBe(type);
+      expect(error).toBeInstanceOf(type);
       expect((error as Error).message).toContain(message);
       expect(requests.every((r) => r.url.pathname === LOGIN_PATH)).toBe(true);
     };

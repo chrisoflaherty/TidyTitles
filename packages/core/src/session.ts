@@ -18,7 +18,9 @@
  * a `RenameService` differently when it needs to.
  */
 
+import { stat } from "node:fs/promises";
 import path from "node:path";
+import { abortable, mapConcurrent } from "./concurrency";
 import { fileIdentity } from "./watcher";
 import {
   toHistoryOperation,
@@ -42,7 +44,7 @@ import {
   type TagUndoOutcome,
   type WriteMetadataSettings,
 } from "./metadataWrite";
-import type { MusicParser } from "./musicParser";
+import { isMusicFile, type MusicParser } from "./musicParser";
 import type { FilenameParser } from "./parser";
 import type { FetchFn, MovieProvider, MusicProvider, TVProvider } from "./providers/base";
 import { APICache } from "./providers/cache";
@@ -849,6 +851,23 @@ export interface PlanOptions {
   onFileFound?: FileFoundCallback;
 }
 
+/** Music files whose identity is read at once. */
+const IDENTITY_CONCURRENCY = 8;
+
+/** Which file the tags of each planned music file came from (see `tagSource`). */
+const tagSources = new WeakMap<PlannedMediaFile, string | undefined>();
+
+/** Changes whenever a file's content may have; undefined when it cannot be read. */
+async function tagSource(file: string): Promise<string | undefined> {
+  try {
+    const { dev, ino, size, mtimeNs, ctimeNs } = await stat(file, { bigint: true });
+    // Tag editors can put the modification time back, but not the change time.
+    return `${dev}:${ino}:${size}:${mtimeNs}:${ctimeNs}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Everything a front end needs for one rename run, built from settings. */
 export class RenameSession {
   readonly settings: Settings;
@@ -980,6 +999,11 @@ export class RenameSession {
    */
   async plan(paths: readonly string[], options: PlanOptions = {}): Promise<PlannedOperation[]> {
     const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
+    // Before the tags are read, so a later change is always noticed.
+    const sources = await abortable(
+      mapConcurrent(paths, IDENTITY_CONCURRENCY, async (file) => (isMusicFile(file) ? tagSource(file) : undefined)),
+      options.signal,
+    );
     const { tmdb, tvdb } = this.providers.clients;
     const keys = [tmdb?.keyRefusal, tvdb?.keyRefusal];
     for (const key of keys) key?.startRun();
@@ -989,6 +1013,30 @@ export class RenameSession {
     } finally {
       for (const key of keys) key?.endRun();
     }
+    operations.forEach((op, i) => tagSources.set(op.mediaFile, sources[i]));
+    await checkOutputFolders(this.output, operations, { dryRun: true });
+    return operations;
+  }
+
+  /**
+   * Plan the files of another session's plan again with this session's
+   * templates, folders, and conflict strategy, without looking anything up:
+   * matches, skipped questions, and corrections stay. The disk is read again,
+   * so the result is what `plan` would give with the same answers. The two
+   * sessions must look files up the same way (keys, provider, language, ...).
+   *
+   * Undefined when a music file is gone or changed since its tags were read:
+   * its match may no longer be right, so `plan` has to run again.
+   * @throws OutputFolderError as `plan` does.
+   */
+  async replan(previous: readonly PlannedOperation[]): Promise<PlannedOperation[] | undefined> {
+    const same = await mapConcurrent(previous, IDENTITY_CONCURRENCY, async ({ mediaFile }) => {
+      if (!isMusicFile(mediaFile.path)) return true;
+      const now = await tagSource(mediaFile.path);
+      return now !== undefined && now === tagSources.get(mediaFile);
+    });
+    if (same.includes(false)) return undefined;
+    const operations = await this.corrector(previous).replan();
     await checkOutputFolders(this.output, operations, { dryRun: true });
     return operations;
   }

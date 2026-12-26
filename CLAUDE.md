@@ -149,7 +149,8 @@ Full list with examples: `templateFields.ts` (kept equal to `TemplateEngine.VALI
 - Only while the plan is "planned". Corrections live on `PlannedMediaFile.correction` and are never set by a lookup, so the next fetch drops them.
 - Desktop: the renderer sends a file id and a query; main keeps the latest search and the renderer picks by search id and index (never sends metadata). Main is busy (`"correcting"`) while a change re-plans.
 - CLI: "Search with different words..." in the selection callback (terminal only, not with `--auto-select`); a pick outside the original options and the no-match searches are applied after the lookup through `PlanCorrector`. The callback's third argument gives the file's path.
-- A typed name that already exists on disk is refused whatever the conflict strategy.
+- A typed name that already exists on disk is refused whatever the conflict strategy (and marked `would_overwrite` when a re-plan puts it there).
+- Saving settings re-plans with the same matches (`RenameSession.replan`) when only settings in `REPLAN_SETTINGS` (`apps/desktop/src/main/settingsChange.ts`) changed; anything else, a failed lookup, or a changed music file drops the plan. An unusable output folder leaves no plan but keeps the matches. A new setting must be classified in `settingsChange.test.ts`.
 
 ## Watch Folders
 

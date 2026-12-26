@@ -173,7 +173,7 @@ export function SettingsDialog({
   /** The tab shown first (default: Templates). */
   initialTab?: "output" | "watch";
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (planError?: string) => void;
   /** Update state; the "Check for updates automatically" setting is saved with the rest. */
   updates?: UpdateState | null;
 }) {
@@ -229,7 +229,7 @@ export function SettingsDialog({
         if (updates && updates.capability.kind !== "off" && autoCheck !== updates.autoCheck) {
           await api.setAutoCheckForUpdates(autoCheck);
         }
-        onSaved();
+        onSaved(result.planError);
         return;
       }
       setErrors(result.errors);

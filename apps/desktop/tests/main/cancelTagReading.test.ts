@@ -36,7 +36,7 @@ describe("AppController: cancel during tag reading", () => {
     controller.cancelFetch();
     expect((await fetching).kind).toBe("canceled");
     const canceled = controller.getState();
-    expect(canceled).toEqual({ ...before, status: { ...canceled.status, text: "Fetch canceled" } });
+    expect(canceled).toEqual({ ...before, fetchId: before.fetchId + 1, status: { ...canceled.status, text: "Fetch canceled" } });
 
     // The next fetch runs while the old reads are still open, and they change nothing in it.
     held = false;

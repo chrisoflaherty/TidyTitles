@@ -15,6 +15,7 @@ import { COUNT, plural } from "./counts";
 import {
   ConfigError,
   HistoryChangedError,
+  OutputFolderError,
   RenameSession,
   TemplateEngine,
   FIELD_GROUP_LABELS,
@@ -65,6 +66,7 @@ import { EVENTS } from "../shared/ipc";
 import { EarlyNames } from "./earlyNames";
 import { episodeOrderNotes, metadataLanguageChoices } from "./metadataOptions";
 import { metadataReport } from "./metadataReport";
+import { keepsMatches } from "./settingsChange";
 import { previewTemplates } from "./templatePreview";
 import {
   describeLookupError,
@@ -181,7 +183,10 @@ export class AppController {
    * link stay out, because the link can be pointed elsewhere.
    */
   private readonly linkFree = new Set<string>();
-  /** Corrects the current plan (set by a successful fetch). */
+  /**
+   * Corrects the current plan (set by a successful fetch). While `plan` is
+   * "none", it holds matches that wait for a usable output folder.
+   */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
   private lastSearch: { id: string; fileId: number; query: MatchQuery; options: SelectableOption[] } | null = null;
@@ -255,7 +260,7 @@ export class AppController {
       this.setStatus("Could not load settings; using defaults", "error");
     }
     this.coerceProvider();
-    if (this.plan === "planned" && (this.configError || !isDeepStrictEqual(this.settings, this.session?.settings))) {
+    if (this.holdsMatches && (this.configError || !isDeepStrictEqual(this.settings, this.session?.settings))) {
       this.resetPlan();
       if (!this.configError) this.setStatus("Settings changed. Fetch metadata again to update the preview.", "warning");
     }
@@ -272,6 +277,11 @@ export class AppController {
     this.lastRename = last
       ? { timestamp: last.timestamp, operations: last.operations, files: last.files, transfer: last.transfer }
       : null;
+  }
+
+  /** True when a fetch's matches can still be renamed or planned again. */
+  private get holdsMatches(): boolean {
+    return this.corrector !== null && this.plan !== "renamed";
   }
 
   /** Drop the current plan (the list or the settings changed). */
@@ -398,7 +408,7 @@ export class AppController {
       this.session.transferMode = next.transferMode;
       applyTransferChecks(this.operations, next.transferMode);
     }
-    if (changedLookup && this.plan === "planned") {
+    if (changedLookup && this.holdsMatches) {
       this.resetPlan();
       this.setStatus("Options changed. Fetch metadata again to update the new names.");
     }
@@ -914,6 +924,51 @@ export class AppController {
     };
   }
 
+  /**
+   * The operations to plan again under `next`, or null when only a new fetch
+   * will do: a setting that affects lookups changed, a lookup failed (a fetch
+   * tries it again), or a rename already touched some of the files.
+   */
+  private replannable(next: Settings): PlannedOperation[] | null {
+    if (!this.holdsMatches || !this.session || !keepsMatches(this.session.settings, next)) return null;
+    const { operations } = this.corrector!;
+    const untouched = operations.every((op) => !op.lookupError && (op.status === "pending" || op.status === "skipped"));
+    return untouched ? operations : null;
+  }
+
+  /**
+   * Plan again with the current settings, keeping every match and typed name.
+   * An output folder that cannot be used leaves no plan, as after a fetch,
+   * but keeps the matches for the next change of settings; its message is
+   * returned.
+   */
+  private async replan(operations: readonly PlannedOperation[]): Promise<string | undefined> {
+    this.resetPlan();
+    const session = this.createSession();
+    try {
+      const planned = await session.replan(operations);
+      if (planned) {
+        this.session = session;
+        this.operations = planned;
+        this.plan = "planned";
+        this.corrector = session.corrector(planned);
+        this.startTagChecks(session, planned);
+        this.setStatus("Settings saved. The list shows the new names.", "success");
+        return undefined;
+      }
+    } catch (error) {
+      if (error instanceof OutputFolderError) {
+        this.session = session;
+        this.corrector = session.corrector(operations);
+        this.setStatus(`Settings saved, but the files can’t be planned: ${error.message}`, "error");
+        return error.message;
+      }
+      // Anything else: a new fetch reports it.
+    }
+    this.setStatus("Settings saved. Fetch metadata again to apply them.", "success");
+    return undefined;
+  }
+
   /** Validate and save edited settings (already shape-checked by the IPC layer). */
   async saveSettings(edited: EditableSettings): Promise<SaveSettingsResult> {
     if (this.busy) return { ok: false, errors: ["Wait for the current task to finish."] };
@@ -967,7 +1022,11 @@ export class AppController {
       if (coverArtDefaultChanged) this.options.coverArt = next.coverArt.enabled;
       if (transferDefaultChanged) this.options.transferMode = next.output.transferMode;
       this.coerceProvider();
-      if (this.plan === "planned") {
+      const operations = this.replannable(next);
+      if (operations) {
+        const planError = await this.replan(operations);
+        if (planError !== undefined) return { ok: true, planError };
+      } else if (this.holdsMatches) {
         this.resetPlan();
         this.setStatus("Settings saved. Fetch metadata again to apply them.", "success");
       } else {
