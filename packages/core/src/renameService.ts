@@ -26,7 +26,7 @@ import {
   pathStem,
   pathSuffix,
 } from "./associatedFiles";
-import { abortable, Limiter, mapConcurrent, OrderedProgress } from "./concurrency";
+import { abortable, Limiter, mapConcurrent, OrderedProgress, withRequestGate } from "./concurrency";
 import type { AssociatedFilesSettings } from "./config";
 import type { ConflictStrategy } from "./conflictResolution";
 import { episodeTarget, lookupEpisode } from "./episodeLookup";
@@ -59,7 +59,7 @@ import { createParser, type FilenameParser } from "./parser";
 import { applyCustomName } from "./customName";
 import { AssociatedFileFinder } from "./associatedFileFinder";
 import type { MatchCorrection } from "./matchCorrection";
-import type { MovieProvider, MusicProvider, TVProvider } from "./providers/base";
+import type { MovieProvider, MusicProvider, RequestingProvider, TVProvider } from "./providers/base";
 import {
   BATCH_OVERWRITE_MESSAGE,
   FileRenamer,
@@ -414,8 +414,12 @@ interface FetchRun {
   memory: SelectionMemory;
   signal: AbortSignal;
   progress: OrderedProgress;
-  /** Run a network step when a slot is free (never starts after abort). */
-  net<T>(task: () => Promise<T>): Promise<T>;
+  /**
+   * Run a network step of `provider` when a slot is free (never starts after
+   * abort). A provider that gates its requests takes a slot per request
+   * instead, so files waiting for a request they share take none.
+   */
+  net<T>(provider: RequestingProvider, task: () => Promise<T>): Promise<T>;
   /** Run `step` in file order (see above). Every file must call it, or `pass`, exactly once. */
   decide<T>(index: number, step: () => Promise<T>): Promise<T>;
   /** Mark that file `index` will not decide, so later files need not wait for it. */
@@ -693,7 +697,13 @@ export class RenameService {
       memory: new SelectionMemory(),
       signal,
       progress: new OrderedProgress(mediaFiles.length, progressCallback),
-      net: (task) => limiter.run(task, signal),
+      net: async (provider, task) => {
+        if (!provider.gatesRequests) return limiter.run(task, signal);
+        signal.throwIfAborted();
+        // One turn for the whole step: its later requests go ahead of steps asked for after it.
+        const turn = limiter.takeTurn();
+        return withRequestGate((send) => limiter.run(send, signal, turn), task);
+      },
       decide: async (index, step) => {
         try {
           if (index > 0) await abortable(turnDone[index - 1]!, signal);
@@ -744,7 +754,7 @@ export class RenameService {
     run: FetchRun,
   ): Promise<void> {
     const parsed = mediaFile.parsedInfo;
-    const movies = await run.net(() => this.movieProvider.searchMovie(parsed.title, parsed.year));
+    const movies = await run.net(this.movieProvider, () => this.movieProvider.searchMovie(parsed.title, parsed.year));
     if (movies.length === 0) return;
 
     if (movies.length === 1 || !this.selectionCallback) {
@@ -773,7 +783,7 @@ export class RenameService {
     const target = episodeTarget(parsed);
     if (!target) return;
 
-    const shows = await run.net(() => this.tvProvider.searchShow(parsed.title, parsed.year));
+    const shows = await run.net(this.tvProvider, () => this.tvProvider.searchShow(parsed.title, parsed.year));
     if (shows.length === 0) return;
 
     let selected: TVShow | undefined;
@@ -793,7 +803,9 @@ export class RenameService {
     if (!selected) return;
 
     const showId = selected.id;
-    const episode = await run.net(() => lookupEpisode(this.tvProvider, showId, target, run.signal));
+    const episode = await run.net(this.tvProvider, () =>
+      lookupEpisode(this.tvProvider, showId, target, run.signal),
+    );
     if (episode) {
       out.matchedMetadata = {
         ...episode,
@@ -847,7 +859,7 @@ export class RenameService {
     }
 
     try {
-      const tracks = await run.net(() =>
+      const tracks = await run.net(provider, () =>
         provider.searchRecording(cleanTitleForSearch(parsed.title ?? ""), parsed.artist, parsed.album),
       );
       return verifyTrackMatch(parsed, tracks) ? "verified" : "unverified";
@@ -871,7 +883,7 @@ export class RenameService {
     const albumTitle = normalizeForMatch(parsed.album ?? "");
     const artist = normalizeForMatch(parsed.artist ?? "");
     const check = run
-      .net(async (): Promise<AlbumCheck> => {
+      .net(provider, async (): Promise<AlbumCheck> => {
         const releases = await provider.searchRelease(parsed.album ?? "", parsed.artist);
         const release = releases.find(
           (r) => normalizeForMatch(r.title) === albumTitle && normalizeForMatch(r.artist.name) === artist,
@@ -903,7 +915,7 @@ export class RenameService {
 
     let tracks: Track[];
     try {
-      tracks = await run.net(() => provider.searchRecording(title, parsed.artist, parsed.album));
+      tracks = await run.net(provider, () => provider.searchRecording(title, parsed.artist, parsed.album));
     } catch (error) {
       if (run.signal.aborted) throw error;
       out.matchedMetadata = trackFromParsedInfo(parsed, "unverified");

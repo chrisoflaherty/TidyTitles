@@ -1,5 +1,6 @@
 /** TVDB API client for TV show metadata. */
 
+import { throughRequestGate } from "../concurrency";
 import { DEFAULT_EPISODE_ORDER, type EpisodeOrder } from "../episodeOrder";
 import {
   AuthenticationError,
@@ -79,6 +80,8 @@ export class TVDBClient implements TVProvider {
   static readonly BASE_URL = "https://api4.thetvdb.com/v4";
   static readonly PROVIDER_NAME = "tvdb";
 
+  readonly gatesRequests = true;
+
   private readonly apiKey: string;
   private readonly pin?: string;
   private readonly cache?: ResponseCache;
@@ -87,7 +90,7 @@ export class TVDBClient implements TVProvider {
   private readonly rateLimitRetry: RateLimitRetryOptions;
   private readonly inflight = new InflightRequests<JsonObject>();
   private token?: string;
-  private pendingLogin?: Promise<string>;
+  private readonly logins = new InflightRequests<string>();
   /** Listings, series records, and translations, once per client (one run). */
   private readonly memo = new RunMemo();
   /** TVDB language codes to try for names, in order: the setting, then English. */
@@ -127,20 +130,12 @@ export class TVDBClient implements TVProvider {
     await this.startLogin();
   }
 
-  /** Start a login, store its token on success, and share it with concurrent callers. */
+  /** Log in and store the token on success; concurrent callers share one login. */
   private startLogin(): Promise<string> {
-    const login = this.login().then(
-      (token) => {
-        this.token = token;
-        return token;
-      },
-    );
-    this.pendingLogin = login;
-    const clear = (): void => {
-      if (this.pendingLogin === login) this.pendingLogin = undefined;
-    };
-    login.then(clear, clear);
-    return login;
+    return this.logins.run("login", async () => {
+      this.token = await throughRequestGate(() => this.login());
+      return this.token;
+    });
   }
 
   private async login(): Promise<string> {
@@ -172,7 +167,7 @@ export class TVDBClient implements TVProvider {
   /** The current token, logging in first if needed (one login shared by concurrent callers). */
   private ensureToken(): Promise<string> {
     if (this.token !== undefined) return Promise.resolve(this.token);
-    return this.pendingLogin ?? this.startLogin();
+    return this.startLogin();
   }
 
   private async request(endpoint: string, params: QueryParams = {}): Promise<JsonObject> {
@@ -184,7 +179,7 @@ export class TVDBClient implements TVProvider {
     }
 
     return this.inflight.run(requestKey(endpoint, params), () =>
-      this.fetchJson(endpoint, params, token),
+      throughRequestGate(() => this.fetchJson(endpoint, params, token)),
     );
   }
 

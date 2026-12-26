@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProviderError, RateLimitError } from "../../src/errors";
+import { RunMemo } from "../../src/providers/memo";
 import { MusicBrainzClient, parseReleaseTracks } from "../../src/providers/musicbrainz";
 import { TMDBClient } from "../../src/providers/tmdb";
 import { TVDBClient } from "../../src/providers/tvdb";
@@ -49,6 +50,36 @@ describe("InflightRequests", () => {
     expect(failing).toHaveBeenCalledTimes(1);
     expect(results.map((r) => r.status)).toEqual(["rejected", "rejected"]);
     expect(await inflight.run("k", () => Promise.resolve(7))).toBe(7);
+  });
+});
+
+describe("a shared failure", () => {
+  it.each([
+    ["in-flight requests", () => new InflightRequests<number>()],
+    ["the run memo", () => new RunMemo()],
+  ])("%s: fails the first 6 callers; the others share another try", async (_name, create) => {
+    const shared = create();
+    let calls = 0;
+    const start = async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("dropped");
+      return calls;
+    };
+    const results = await Promise.allSettled(Array.from({ length: 20 }, () => shared.run("k", start)));
+    expect(results.map((r) => r.status)).toEqual([...Array(6).fill("rejected"), ...Array(14).fill("fulfilled")]);
+    expect(calls).toBe(2);
+  });
+
+  it("TVDB: a failed login does not fail every waiting lookup", async () => {
+    let logins = 0;
+    const { fetch } = mockFetch([
+      { ...TVDB_LOGIN, reply: () => (++logins === 1 ? { status: 500 } : { json: { data: { token: "t" } } }) },
+      { path: "/v4/search", reply: { json: { data: [] } } },
+    ]);
+    const client = new TVDBClient({ apiKey: "k", fetch });
+    const results = await Promise.allSettled(Array.from({ length: 20 }, (_, i) => client.searchShow(`Show ${i}`)));
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(6);
+    expect(logins).toBe(2);
   });
 });
 

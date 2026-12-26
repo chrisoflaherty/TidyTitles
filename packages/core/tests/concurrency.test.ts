@@ -58,6 +58,27 @@ describe("Limiter", () => {
   });
 });
 
+describe("Limiter turns", () => {
+  it("starts a later call with an earlier turn before calls that asked in between", async () => {
+    const limiter = new Limiter(1);
+    const started: string[] = [];
+    const task = (name: string) => async () => {
+      started.push(name);
+      await new Promise((r) => setTimeout(r, 0));
+    };
+    const early = limiter.takeTurn();
+    const runs = [
+      limiter.run(task("running")),
+      limiter.run(task("b")),
+      limiter.run(task("c")),
+      limiter.run(task("early 1"), undefined, early),
+      limiter.run(task("early 2"), undefined, early),
+    ];
+    await Promise.all(runs);
+    expect(started).toEqual(["running", "early 1", "early 2", "b", "c"]);
+  });
+});
+
 describe("abortable", () => {
   it("passes results through and rejects on abort", async () => {
     expect(await abortable(Promise.resolve(1), new AbortController().signal)).toBe(1);

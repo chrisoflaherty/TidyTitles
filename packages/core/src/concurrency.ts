@@ -1,9 +1,11 @@
 /**
- * Small concurrency helpers for the rename workflow: a FIFO limiter, a
- * bounded `map`, abortable waits, and progress that is reported in input
- * order. Internal to core (not exported from the package index).
+ * Small concurrency helpers for the rename workflow: a FIFO limiter, a gate
+ * for the requests of a lookup, a bounded `map`, abortable waits, and
+ * progress that is reported in input order. Internal to core (not exported
+ * from the package index).
  */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { ProgressCallback } from "./renamer";
 
 /** Reject with the signal's reason as soon as it aborts. */
@@ -34,13 +36,23 @@ function validateLimit(limit: number): void {
   if (!Number.isInteger(limit) || limit < 1) throw new RangeError(`Invalid limit: ${limit}`);
 }
 
-/** Runs at most `limit` tasks at once; waiting tasks start in the order they asked. */
+/**
+ * Runs at most `limit` tasks at once; waiting tasks start in the order they
+ * asked, or by the turn they were given (`takeTurn`).
+ */
 export class Limiter {
   private active = 0;
-  private readonly waiting: Array<() => void> = [];
+  private turns = 0;
+  /** Waiting tasks, by turn. */
+  private readonly waiting: Array<{ turn: number; grant: () => void }> = [];
 
   constructor(readonly limit: number) {
     validateLimit(limit);
+  }
+
+  /** A place in line for several `run` calls, so the later ones do not go to the back. */
+  takeTurn(): number {
+    return this.turns++;
   }
 
   /**
@@ -48,12 +60,12 @@ export class Limiter {
    * started when the signal aborts never starts (the call rejects with the
    * signal's reason); a task that has started runs to completion.
    */
-  async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  async run<T>(task: () => Promise<T>, signal?: AbortSignal, turn = this.takeTurn()): Promise<T> {
     signal?.throwIfAborted();
     if (this.active < this.limit) {
       this.active += 1;
     } else {
-      await this.waitForSlot(signal);
+      await this.waitForSlot(signal, turn);
     }
     try {
       signal?.throwIfAborted();
@@ -64,10 +76,10 @@ export class Limiter {
   }
 
   /** Wait in line for a slot; leaving the line on abort. */
-  private waitForSlot(signal: AbortSignal | undefined): Promise<void> {
+  private waitForSlot(signal: AbortSignal | undefined, turn: number): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
-        const index = this.waiting.indexOf(grant);
+        const index = this.waiting.indexOf(waiter);
         if (index >= 0) this.waiting.splice(index, 1);
         reject(signal!.reason);
       };
@@ -75,7 +87,10 @@ export class Limiter {
         signal?.removeEventListener("abort", onAbort);
         resolve();
       };
-      this.waiting.push(grant);
+      const waiter = { turn, grant };
+      let place = this.waiting.length;
+      while (place > 0 && this.waiting[place - 1]!.turn > turn) place -= 1;
+      this.waiting.splice(place, 0, waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -83,9 +98,29 @@ export class Limiter {
   private release(): void {
     const next = this.waiting.shift();
     // The slot passes directly to the next waiter, so `active` stays the same.
-    if (next) next();
+    if (next) next.grant();
     else this.active -= 1;
   }
+}
+
+/** Sends one request when there is room for it. */
+export type RequestGate = <T>(send: () => Promise<T>) => Promise<T>;
+
+const requestGate = new AsyncLocalStorage<RequestGate>();
+
+/**
+ * Run a lookup whose provider sends its requests `throughRequestGate`. The
+ * gate follows the lookup through its awaits, so providers do not pass it
+ * along; calls outside a lookup (a search from a prompt) have none.
+ */
+export function withRequestGate<T>(gate: RequestGate, lookup: () => Promise<T>): Promise<T> {
+  return requestGate.run(gate, lookup);
+}
+
+/** Send a request through the current lookup's gate, or at once without one. */
+export function throughRequestGate<T>(send: () => Promise<T>): Promise<T> {
+  const gate = requestGate.getStore();
+  return gate ? gate(send) : send();
 }
 
 /**

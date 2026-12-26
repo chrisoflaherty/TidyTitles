@@ -6,6 +6,7 @@
 
 import { ProviderError } from "../errors";
 import type { FetchFn } from "./base";
+import { shareCall, type SharedCall } from "./memo";
 
 /** Default per-request timeout, matching the Python httpx clients (30 s). */
 export const DEFAULT_TIMEOUT_MS = 30_000;
@@ -80,18 +81,20 @@ export async function sendRequest(
  * same time. With concurrent lookups, every episode of a show asks for the
  * same search before the first response reaches the cache; this makes them
  * one network call. A settled request is forgotten (the cache takes over).
+ * Only the first few callers share a failure (`shareCall`).
  */
 export class InflightRequests<T> {
-  private readonly pending = new Map<string, Promise<T>>();
+  private readonly pending = new Map<string, SharedCall<T>>();
 
   /** The in-flight promise for `key`, or a new one from `start`. */
   run(key: string, start: () => Promise<T>): Promise<T> {
     const existing = this.pending.get(key);
-    if (existing) return existing;
+    if (existing) return shareCall(existing, () => this.run(key, start));
     const promise = start();
-    this.pending.set(key, promise);
+    const call: SharedCall<T> = { promise, callers: 1 };
+    this.pending.set(key, call);
     const forget = (): void => {
-      if (this.pending.get(key) === promise) this.pending.delete(key);
+      if (this.pending.get(key) === call) this.pending.delete(key);
     };
     promise.then(forget, forget);
     return promise;

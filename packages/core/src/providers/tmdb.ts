@@ -1,5 +1,6 @@
 /** TMDB API client for movie (and TV) metadata. */
 
+import { throughRequestGate } from "../concurrency";
 import { DEFAULT_EPISODE_ORDER, type EpisodeOrder } from "../episodeOrder";
 import {
   AuthenticationError,
@@ -73,6 +74,8 @@ export class TMDBClient implements MovieProvider, TVProvider {
   static readonly BASE_URL = "https://api.themoviedb.org/3";
   static readonly PROVIDER_NAME = "tmdb";
 
+  readonly gatesRequests = true;
+
   private readonly apiKey: string;
   private readonly cache?: ResponseCache;
   private readonly language: string;
@@ -110,7 +113,9 @@ export class TMDBClient implements MovieProvider, TVProvider {
       return requireObject(cached, LABEL, "cached response");
     }
 
-    return this.inflight.run(requestKey(endpoint, query), () => this.fetchJson(endpoint, query));
+    return this.inflight.run(requestKey(endpoint, query), () =>
+      throughRequestGate(() => this.fetchJson(endpoint, query)),
+    );
   }
 
   private async fetchJson(endpoint: string, query: QueryParams): Promise<JsonObject> {
