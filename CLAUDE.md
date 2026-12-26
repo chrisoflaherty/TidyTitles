@@ -148,6 +148,7 @@ Full list with examples: `templateFields.ts` (kept equal to `TemplateEngine.VALI
 - Desktop: the renderer sends a file id and a query; main keeps the latest search and the renderer picks by search id and index (never sends metadata). Main is busy (`"correcting"`) while a change re-plans.
 - CLI: "Search with different words..." in the selection callback (terminal only, not with `--auto-select`); a pick outside the original options and the no-match searches are applied after the lookup through `PlanCorrector`. The callback's third argument gives the file's path.
 - A typed name that already exists on disk is refused whatever the conflict strategy.
+- Removing files from the list keeps the plan (`PlanCorrector.remove`): the operations are only filtered when no other file asked for a removed file's names (`canLeavePlan`, recorded by `generatePreview`), otherwise the rest is planned again. Never a lookup or a question. Adding files still drops the plan.
 
 ## Watch Folders
 
