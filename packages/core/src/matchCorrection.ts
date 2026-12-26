@@ -22,7 +22,6 @@
  * touches files on disk.
  */
 
-import { existsSync } from "node:fs";
 import path from "node:path";
 import { abortable, mapConcurrent } from "./concurrency";
 import { checkFileName, stemWithout, type FileNameProblem } from "./customName";
@@ -34,6 +33,7 @@ import {
 } from "./models";
 import { combineEpisodes, episodeTarget, lookupEpisode, type EpisodeTarget } from "./episodeLookup";
 import { isMusicFile } from "./musicParser";
+import { nameSeemsTaken, seemsCaseOnlyRename } from "./planChecks";
 import type { TVProvider } from "./providers/base";
 import {
   isNullProvider,
@@ -43,7 +43,6 @@ import {
   type RenameService,
   type SelectableOption,
 } from "./renameService";
-import { isCaseOnlyRename } from "./renamer";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -556,8 +555,8 @@ export class PlanCorrector {
     const intended = path.join(destDir, editable.folder, check.name + editable.extension);
     if (
       path.normalize(intended) !== path.normalize(file.path) &&
-      !isCaseOnlyRename(file.path, intended) &&
-      existsSync(intended)
+      !(await seemsCaseOnlyRename(file.path, intended)) &&
+      (await nameSeemsTaken(intended))
     ) {
       return {
         kind: "invalid",

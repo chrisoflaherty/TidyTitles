@@ -2,6 +2,7 @@ import { existsSync, lstatSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { RenameError } from "./errors";
+import { differsOnlyInCase } from "./planChecks";
 import {
   CROSS_DEVICE_LINK_MESSAGE,
   LINK_UNSUPPORTED_MESSAGE,
@@ -51,9 +52,7 @@ function errorText(error: unknown): string {
  * files, so this returns false.
  */
 export function isCaseOnlyRename(source: string, destination: string): boolean {
-  if (source === destination) return false;
-  const fold = (p: string) => path.normalize(p).normalize("NFC").toLowerCase();
-  if (fold(source) !== fold(destination)) return false;
+  if (!differsOnlyInCase(source, destination)) return false;
   try {
     const a = statSync(source, { bigint: true });
     const b = statSync(destination, { bigint: true });
