@@ -157,6 +157,7 @@ Full list with examples: `templateFields.ts` (kept equal to `TemplateEngine.VALI
 - Adding files to a plan keeps it as "incomplete" (`AppState.operations` holds only the files already fetched): no rename or correction until the next `fetch`, which then works like one for watch arrivals (below), as it does after such a fetch was canceled. A fetch of a complete plan looks everything up afresh.
 - Saving settings re-plans with the same matches (`RenameSession.replan`) when only settings in `REPLAN_SETTINGS` (`apps/desktop/src/main/settingsChange.ts`) changed; anything else, a failed lookup, or a changed music file drops the plan. An unusable output folder leaves no plan but keeps the matches. A new setting must be classified in `settingsChange.test.ts`.
 - Removing files from the list keeps the plan (`PlanCorrector.remove`): the operations are only filtered when no other file asked for a removed file's names (`canLeavePlan`, recorded by `generatePreview`), otherwise the rest is planned again. Never a lookup or a question. Adding files still drops the plan.
+- Undoing the rename in the list re-plans it the same way (`AppController.planUndone`), but only when every file of it is back under its old name and nothing that affects lookups changed; otherwise there is no plan.
 
 ## Watch Folders
 

@@ -1,7 +1,7 @@
 /**
  * Changing settings after a fetch in the real built app (see harness.ts):
  * the answered question and a typed name survive, and the new names show
- * without fetching again.
+ * without fetching again. Undo brings them back the same way.
  */
 
 import { existsSync } from "node:fs";
@@ -88,5 +88,21 @@ describe("changing settings after a fetch", () => {
     for (const name of ["2001 - The Matrix Revisited.mkv", "2010 - Inception.mkv", "2010 - Inception.en.srt"]) {
       expect(existsSync(path.join(tmp, "Movies", name)), name).toBe(true);
     }
+    await page.getByTestId("rename-result").getByTestId("ok").click();
+  });
+
+  it("shows the new names again after Undo, until Fetch Metadata starts over", async () => {
+    await page.getByTestId("undo").click();
+    await page.getByTestId("confirm-undo").getByTestId("confirm").click();
+    await page.getByTestId("undo-result").getByTestId("ok").click();
+    await page.getByTestId("status-message").filter({ hasText: "Undid 2 renames. The list shows the new names." }).waitFor();
+    expect(existsSync(path.join(mediaDir, "The.Matrix.1999.mkv"))).toBe(true);
+    await row("The.Matrix.1999").filter({ hasText: "2001 - The Matrix Revisited.mkv" }).waitFor();
+    await expect(page.getByTestId("rename").textContent()).resolves.toContain("Rename 2");
+    expect(await page.evaluate(() => (window as unknown as { questions: number }).questions)).toBe(1);
+
+    await page.getByTestId("fetch").click();
+    await page.getByTestId("selection-dialog").getByTestId("selection-skip").click();
+    await page.getByTestId("status-message").filter({ hasText: "1 file ready to rename" }).waitFor();
   });
 });

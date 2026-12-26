@@ -9,6 +9,7 @@
 
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { COUNT, plural } from "./counts";
@@ -909,6 +910,61 @@ export class AppController {
     return listHistory(this.config);
   }
 
+  /**
+   * The operations of the rename in the list, when `result` put back every
+   * file it renamed; otherwise null.
+   */
+  private undoneOperations(result: UndoResult): PlannedOperation[] | null {
+    if (this.plan !== "renamed" || !this.operations) return null;
+    if (result.missing > 0 || result.kept > 0 || result.failed > 0) return null;
+    const restored = new Map<string, string>();
+    for (const item of result.items) {
+      if (item.mainRestored) restored.set(item.operation.destination, item.operation.source);
+    }
+    const renamed = this.operations.filter((op) => op.status === "completed");
+    return renamed.length > 0 && renamed.every((op) => restored.get(op.destination) === op.source)
+      ? this.operations
+      : null;
+  }
+
+  /**
+   * Plan the list again after `operations` were undone, from the matches,
+   * answers, and typed names it had. The disk is read again, so the plan is
+   * what a new fetch with the same answers gives. In any doubt there is no
+   * plan (false) and the next fetch starts over. Never throws: the undo is done.
+   */
+  private async planUndone(operations: readonly PlannedOperation[], session: RenameSession, done: string): Promise<boolean> {
+    this.resetPlan();
+    try {
+      // As a fetch does: the settings file may have changed since.
+      await this.reloadSettings();
+      const sameLookups =
+        !this.configError &&
+        session.provider === this.options.provider &&
+        session.mediaType === this.options.mediaType &&
+        keepsMatches(session.settings, this.settings) &&
+        operations.every((op) => !op.lookupError);
+      const sameList =
+        operations.length === this.files.length && operations.every((op, i) => op.source === this.files[i]!.path);
+      if (sameLookups && sameList) {
+        // Planning can take a moment on a network drive; the files are back already.
+        this.setStatus(`${done}. Planning the new names…`);
+        this.emitProgress(null);
+        this.emitState();
+        // Undo does not report a companion file that was gone.
+        for (const op of operations) {
+          if (op.status === "completed") for (const file of op.associatedFiles) await lstat(file.source);
+        }
+        await this.replan(operations, done);
+      }
+    } catch {
+      // The next fetch reports it.
+    }
+    if (this.plan === "planned") return true;
+    this.resetPlan();
+    return false;
+  }
+
   private async runUndo(
     status: string,
     timestamp: string | undefined,
@@ -923,6 +979,9 @@ export class AppController {
       const result = await run((current, total, message) =>
         this.emitProgress({ phase: "undo", current, total, message }),
       );
+
+      const { session } = this;
+      const undone = this.undoneOperations(result);
 
       // Put the original names back into the list (a removed copy or link
       // was never in it: the list kept the original).
@@ -945,8 +1004,12 @@ export class AppController {
         this.resetPlan();
       }
       await this.refreshLastRename();
+      const planned =
+        undone !== null && session !== null && (await this.planUndone(undone, session, `Undid ${plural(result.undone, "rename")}`));
 
-      if (!result.historyFound) this.setStatus("There is no rename to undo", "warning");
+      if (planned) {
+        // The status says that the new names are back.
+      } else if (!result.historyFound) this.setStatus("There is no rename to undo", "warning");
       else if (result.failed > 0)
         this.setStatus(`Undid ${plural(result.undone, "rename")}; ${COUNT.format(result.failed)} failed`, "warning");
       else if (result.kept > 0)
@@ -1181,11 +1244,12 @@ export class AppController {
 
   /**
    * Plan again with the current settings, keeping every match and typed name.
+   * The status starts with `done`, what was just finished.
    * An output folder that cannot be used leaves no plan, as after a fetch,
    * but keeps the matches for the next change of settings; its message is
    * returned.
    */
-  private async replan(operations: readonly PlannedOperation[]): Promise<string | undefined> {
+  private async replan(operations: readonly PlannedOperation[], done = "Settings saved"): Promise<string | undefined> {
     this.resetPlan();
     const session = this.createSession();
     try {
@@ -1196,14 +1260,14 @@ export class AppController {
         this.plan = planned.length === this.files.length ? "planned" : "incomplete";
         this.corrector = session.corrector(planned);
         this.startTagChecks(session, planned);
-        this.setStatus("Settings saved. The list shows the new names.", "success");
+        this.setStatus(`${done}. The list shows the new names.`, "success");
         return undefined;
       }
     } catch (error) {
       if (error instanceof OutputFolderError) {
         this.session = session;
         this.corrector = session.corrector(operations);
-        this.setStatus(`Settings saved, but the files can’t be planned: ${error.message}`, "error");
+        this.setStatus(`${done}, but the files can’t be planned: ${error.message}`, "error");
         return error.message;
       }
       // Anything else: a new fetch reports it.
