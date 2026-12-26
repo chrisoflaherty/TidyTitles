@@ -23,6 +23,9 @@ let page: Page;
 
 const shoot = (name: string) => screenshotThemes(electronApp, page, name, { waitForLight: false });
 
+/** Big enough to be cloned instead of copied on macOS (see core's cloneCopy.ts). */
+const MOVIE = "INCEPTION ".repeat(900_000);
+
 const rowFor = (name: string) => page.getByTestId("file-row").filter({ hasText: name });
 
 beforeAll(async () => {
@@ -32,7 +35,7 @@ beforeAll(async () => {
   moviesDir = path.join(tmp, "Library", "Movies");
   showsInbox = path.join(tmp, "Shows Inbox");
   for (const d of [inbox, moviesDir, showsInbox, SHOTS]) await mkdir(d, { recursive: true });
-  await writeFile(path.join(inbox, "Inception.2010.720p.WEB-DL.mkv"), "INCEPTION");
+  await writeFile(path.join(inbox, "Inception.2010.720p.WEB-DL.mkv"), MOVIE);
   await writeFile(path.join(inbox, "Inception.2010.720p.WEB-DL.en.srt"), "SUBS");
   await writeFile(path.join(inbox, "Breaking.Bad.S01E01.720p.HDTV.x264.mkv"), "PILOT");
   await writeFile(path.join(showsInbox, "Breaking.Bad.S01E01.1080p.mkv"), "PILOT-HD");
@@ -98,7 +101,7 @@ describe("output folders, copy mode, and history", () => {
     await result.getByTestId("ok").click();
 
     expect((await readdir(moviesDir)).sort()).toEqual(["Inception (2010).en.srt", "Inception (2010).mkv"]);
-    expect(await readFile(path.join(moviesDir, "Inception (2010).mkv"), "utf8")).toBe("INCEPTION");
+    expect(await readFile(path.join(moviesDir, "Inception (2010).mkv"), "utf8") === MOVIE).toBe(true);
     expect((await readdir(inbox)).sort()).toEqual([
       "Breaking Bad - S01E01 - Pilot.mkv",
       "Breaking.Bad.S01E01.720p.HDTV.x264.mkv",
@@ -148,7 +151,7 @@ describe("output folders, copy mode, and history", () => {
       "Inception.2010.720p.WEB-DL.en.srt",
       "Inception.2010.720p.WEB-DL.mkv",
     ]);
-    expect(await readFile(path.join(inbox, "Inception.2010.720p.WEB-DL.mkv"), "utf8")).toBe("INCEPTION");
+    expect(await readFile(path.join(inbox, "Inception.2010.720p.WEB-DL.mkv"), "utf8") === MOVIE).toBe(true);
     expect(await readdir(showsInbox)).toEqual(["Breaking Bad - S01E01 - Pilot.mkv"]);
     const history = JSON.parse(await readFile(path.join(configDir, "history.json"), "utf8")) as unknown[];
     expect(history).toHaveLength(1);

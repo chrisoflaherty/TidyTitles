@@ -13,9 +13,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { constants, createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
+import { createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
 import {
-  copyFile,
   link,
   lstat,
   open,
@@ -28,6 +27,7 @@ import {
   utimes,
 } from "node:fs/promises";
 import path from "node:path";
+import { copyToTemporary } from "./cloneCopy";
 import { RenameError } from "./errors";
 
 /**
@@ -241,7 +241,7 @@ async function commitTemporary(temp: string, destination: string, overwrite: boo
 async function stagedCopy(source: string, destination: string, overwrite: boolean): Promise<FileFingerprint> {
   const temp = temporaryNameFor(destination);
   try {
-    await copyFile(source, temp, constants.COPYFILE_EXCL);
+    await copyToTemporary(source, temp);
   } catch (error) {
     if (errnoCode(error) !== "EEXIST") await unlink(temp).catch(() => undefined);
     throw new RenameError(`Failed to copy file: ${errorText(error)}`, { cause: error });
