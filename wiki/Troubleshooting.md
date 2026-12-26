@@ -198,7 +198,7 @@ A typed name cannot contain `/ \ : * ? " < > |` or control characters, be only d
 
 ### My changed match or typed name is gone
 
-Corrections last until the next **Fetch Metadata**, which starts over from the file names. Changing **Type**, **Provider**, or Settings also drops the plan. Correct the file again after fetching.
+Corrections last until the next **Fetch Metadata**, which starts over from the file names. Changing **Type**, **Provider**, or Settings also drops the plan. Correct the file again after fetching. Answers to **Choose the Right Match** are kept in most of these cases (see the [GUI Guide](GUI-Guide.md#3-fetch-metadata)).
 
 ### Files with several matches were skipped (CLI)
 

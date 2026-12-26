@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { AnswerMemory, choiceOf } from "./answers";
 import { COUNT, plural } from "./counts";
 import {
   ConfigError,
@@ -37,6 +38,7 @@ import {
   type PlannedOperation,
   type PlanOptions,
   type SelectableOption,
+  type SelectionContext,
   type SelectionResult,
   type SessionOptions,
   type Settings,
@@ -217,6 +219,9 @@ export class AppController {
   private readonly coverArtRuns = new Set<CoverArtRun>();
   /** Settles when the cover art of every rename so far is done. */
   private coverArtTurn: Promise<void> = Promise.resolve();
+  private readonly answers = new AnswerMemory();
+  /** Questions the running fetch did not ask because they were answered before. */
+  private reusedAnswers = 0;
 
   constructor(options: ControllerOptions) {
     this.config = options.config;
@@ -438,6 +443,7 @@ export class AppController {
       indexes.length < this.files.length &&
       this.operations?.every((op) => op.status === "pending" || op.status === "skipped");
     this.files = this.files.filter((f) => !remove.has(f.id));
+    this.answers.forgetFiles(remove);
     this.setStatus(`Removed ${plural(indexes.length, "file")} from the list`);
     if (!corrector || !session || !keep) {
       this.resetPlan();
@@ -479,6 +485,7 @@ export class AppController {
     if (this.busy) return;
     this.files = [];
     this.linkFree.clear();
+    this.answers.clear();
     this.resetPlan();
     this.setStatus("File list cleared");
     this.emitState();
@@ -545,14 +552,27 @@ export class AppController {
   private selectionCallback = (
     options: SelectableOption[],
     filename: string,
+    context: SelectionContext,
   ): Promise<SelectionResult> =>
     new Promise<SelectionResult>((resolve, reject) => {
       if (!this.abort || this.abort.signal.aborted) {
         reject(new FetchCanceledError());
         return;
       }
+      const question = AnswerMemory.question(options, this.settings);
+      const earlier = this.answers.recall(question);
+      if (earlier) {
+        this.reusedAnswers += 1;
+        resolve(earlier.result);
+        return;
+      }
+      const fileId = this.files.find((f) => f.path === context.path)?.id;
+      const answer = (result: SelectionResult): void => {
+        this.answers.remember(question, options, result, fileId);
+        resolve(result);
+      };
       const id = randomUUID();
-      this.pending.set(id, { resolve, reject, optionCount: options.length });
+      this.pending.set(id, { resolve: answer, reject, optionCount: options.length });
       this.emitEvent(EVENTS.selectionRequest, {
         id,
         filename,
@@ -585,6 +605,7 @@ export class AppController {
   cancelFetch(): void {
     if (this.busy !== "fetching" || !this.abort) return;
     const error = new FetchCanceledError();
+    this.answers.forgetLast();
     this.abort.abort(error);
     this.withdrawSelections(error);
   }
@@ -602,10 +623,24 @@ export class AppController {
   }
 
   /**
+   * True when the last fetch got everything it could, so fetching again
+   * means "start over". A lookup that failed can work the next time, except
+   * for a show without the chosen episode order.
+   */
+  private get fetchFinished(): boolean {
+    return (
+      this.operations !== null &&
+      !this.operations.some((op) => op.lookupError && op.lookupError.kind !== "order_unavailable")
+    );
+  }
+
+  /**
    * Look up the whole list. When files were added to a plan, when the lookup
    * of such files was canceled, or with `keepMatches` (files from a watch
    * folder), only files without a finished lookup are looked up; matches,
    * answers, and corrections stay as long as the settings do.
+   * Fetching a finished list again asks every question again; after an
+   * interruption, answers given before are reused.
    */
   async fetch({ keepMatches = false } = {}): Promise<FetchOutcome> {
     if (this.busy) return { kind: "busy" };
@@ -616,7 +651,9 @@ export class AppController {
     // They go on with the new plan.
     this.tagChecks?.abort();
     const unfinished = this.plan === "incomplete" || this.operations?.some((op) => op.lookupError?.name === "Canceled");
+    if (!keepMatches && !unfinished && this.fetchFinished) this.answers.clear();
     if (!(keepMatches || unfinished) || !this.heldOperations) this.resetPlan();
+    this.reusedAnswers = 0;
     this.setStatus("Fetching metadata…");
     this.emitState();
 
@@ -657,10 +694,13 @@ export class AppController {
       }
       const summary = summarizeOperations(operations);
       const ready = summary.pending;
+      const reused = this.reusedAnswers
+        ? `. ${plural(this.reusedAnswers, "earlier answer")} used; ${this.fetchFinished ? "fetch again" : "clear the list"} to be asked again`
+        : "";
       this.setStatus(
-        ready > 0
+        (ready > 0
           ? `${plural(ready, "file")} ready to rename${summary.skipped ? `, ${COUNT.format(summary.skipped)} skipped` : ""}`
-          : "No files can be renamed",
+          : "No files can be renamed") + reused,
         ready > 0 ? "success" : "warning",
       );
       return { kind: "done", summary };
@@ -671,7 +711,11 @@ export class AppController {
         this.corrector = session.corrector(looked);
       }
       if (abort.signal.aborted || error instanceof FetchCanceledError) {
-        this.setStatus("Fetch canceled", "warning");
+        const kept = this.answers.size;
+        this.setStatus(
+          kept > 0 ? `Fetch canceled. ${plural(kept, "earlier answer")} kept; clear the list to be asked again` : "Fetch canceled",
+          "warning",
+        );
         return { kind: "canceled" };
       }
       const message = errorMessage(error);
@@ -742,6 +786,7 @@ export class AppController {
         }
       }
       this.plan = "renamed";
+      this.answers.clear();
 
       let historySaved = 0;
       let historyError: string | undefined;
@@ -1043,10 +1088,12 @@ export class AppController {
             ...(options.episode !== undefined ? { episode: options.episode } : {}),
           }
         : search.query;
+    const before = target.corrector.operations.map((op) => choiceOf(op.mediaFile.matchedMetadata));
     try {
       const result = await this.correct(target.corrector, () =>
         target.corrector.chooseMatch(target.index, query, option, { applyToSimilar: options.applyToSimilar }),
       );
+      if (result.kind === "applied") this.answers.forgetChoices(new Set(result.changed.map((i) => before[i])));
       switch (result.kind) {
         case "applied": {
           const title = option.kind === "track" ? `${option.artist.name} – ${option.title}` : option.title;
@@ -1072,7 +1119,9 @@ export class AppController {
   async clearMatch(fileId: number): Promise<CorrectionOutcome> {
     const target = this.correctable(fileId);
     if (!target) return { kind: "unavailable" };
+    const before = choiceOf(target.corrector.operations[target.index]!.mediaFile.matchedMetadata);
     await this.correct(target.corrector, () => target.corrector.clearMatch(target.index));
+    this.answers.forgetChoices(new Set([before]));
     this.setStatus(`Cleared the match for ${target.name}; it will be left as it is`);
     this.emitState();
     return { kind: "applied" };
