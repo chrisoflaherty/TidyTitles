@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, unlink, utimes, writeFile } from "node:fs/promises";
@@ -666,6 +667,102 @@ describe("history", () => {
     await s.saveHistory([opA]);
     expect(await s.getLastOperations()).toEqual([opA]);
     expect(existsSync(lock)).toBe(false);
+  });
+
+  describe.skipIf(process.platform === "win32")("a lock whose process crashed", () => {
+    /** The marker text this computer writes now. */
+    async function currentScope(historyFile: string): Promise<string> {
+      return withHistoryLock(historyFile, async () => {
+        const [marker, ...others] = await readdir(`${historyFile}.lock`);
+        // Older versions read the process id from the only name in the lock.
+        expect(others).toEqual([]);
+        expect(marker).toMatch(new RegExp(`^${process.pid}\\.[\\da-f-]{36}$`));
+        return readFile(path.join(`${historyFile}.lock`, marker!), "utf8");
+      });
+    }
+
+    async function plantLock(historyFile: string, text: string, pid = deadPid()): Promise<string> {
+      const marker = path.join(`${historyFile}.lock`, `${pid}.${randomUUID()}`);
+      await mkdir(path.dirname(marker), { recursive: true });
+      await writeFile(marker, text);
+      return marker;
+    }
+
+    function deadPid(): number {
+      return spawnSync(process.execPath, ["-e", ""]).pid;
+    }
+
+    /** Let the waiter look at the lock a few times, then run into the timeout. */
+    function timeOutAfterPolls(polls: number): void {
+      const clock = vi.spyOn(performance, "now");
+      for (let i = 0; i <= polls; i++) clock.mockReturnValueOnce(0);
+      clock.mockReturnValue(HISTORY_LOCK_TIMEOUT_MS);
+    }
+
+    it("is released at once and the history is saved", async () => {
+      const s = service();
+      const scope = await currentScope(s.historyFile);
+      expect(scope).not.toBe("");
+      await plantLock(s.historyFile, scope);
+      const started = performance.now();
+      await s.saveHistory([opA]);
+      expect(performance.now() - started).toBeLessThan(HISTORY_LOCK_TIMEOUT_MS / 2);
+      expect(await s.getLastOperations()).toEqual([opA]);
+      expect(existsSync(`${s.historyFile}.lock`)).toBe(false);
+    });
+
+    it.each([
+      ["an older version (empty)", () => ""],
+      ["another computer or an earlier boot", (scope: string) => scope.replace(/^.{8}/, "00000000")],
+      ["a half-written marker", (scope: string) => scope.slice(0, -1)],
+    ])("is kept when written by %s", async (_name, text) => {
+      const s = service();
+      const marker = await plantLock(s.historyFile, text(await currentScope(s.historyFile)));
+      timeOutAfterPolls(3);
+      await expect(s.saveHistory([opA])).rejects.toThrow(/history is in use/);
+      expect(existsSync(marker)).toBe(true);
+    });
+
+    it("is kept when the process may still be running", async () => {
+      const s = service();
+      const marker = await plantLock(s.historyFile, await currentScope(s.historyFile));
+      vi.spyOn(process, "kill").mockImplementation(() => {
+        throw Object.assign(new Error("Not permitted"), { code: "EPERM" });
+      });
+      timeOutAfterPolls(3);
+      await expect(s.saveHistory([opA])).rejects.toThrow(/history is in use/);
+      expect(existsSync(marker)).toBe(true);
+    });
+
+    it("goes to one waiter when another is late to release it", async () => {
+      const s = service();
+      const { historyFile } = s;
+      const marker = await plantLock(historyFile, await currentScope(historyFile));
+      const { unlink: realUnlink } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+      let resume = (): void => undefined;
+      const held = new Promise<void>((resolve) => (resume = resolve));
+      let late = (): void => undefined;
+      const lateWaiting = new Promise<void>((resolve) => (late = resolve));
+      // The first waiter to judge the owner dead stops right before removing the marker.
+      vi.mocked(unlink).mockImplementationOnce(async (file) => {
+        expect(file).toBe(marker);
+        late();
+        await held;
+        await realUnlink(file);
+      });
+      const order: string[] = [];
+      const first = withHistoryLock(historyFile, async () => void order.push("late waiter"));
+      await lateWaiting;
+      await withHistoryLock(historyFile, async () => {
+        order.push("start");
+        resume();
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(await readdir(`${historyFile}.lock`)).toHaveLength(1);
+        order.push("end");
+      });
+      await first;
+      expect(order).toEqual(["start", "end", "late waiter"]);
+    });
   });
 
   it("leaves a successor's lock intact when the original owner finishes", async () => {
