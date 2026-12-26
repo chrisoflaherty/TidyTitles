@@ -4,7 +4,8 @@
  *
  * Safety rules, shared by every mode:
  * - Stage copies under a hidden name. Publish with a hard link when
- *   possible. Volumes without links require an exclusive copy instead.
+ *   possible. On volumes without links, claim the name with an exclusively
+ *   created empty file and rename over that (`claimAndRename`).
  * - Never use a check followed by a replacing rename for an unoccupied
  *   destination. Another process can claim the name in between.
  * - Every file the app moves or creates is recorded with a fingerprint
@@ -13,7 +14,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { constants, createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
+import { constants, createReadStream, lstatSync, renameSync, statSync, unlinkSync, type BigIntStats } from "node:fs";
 import {
   copyFile,
   link,
@@ -193,7 +194,57 @@ export async function publishExclusive(temp: string, destination: string, staged
     if (!NO_LINK_CODES.has(errnoCode(error) ?? "")) throw error;
   }
 
-  return copyExclusive(temp, destination, staged);
+  if (!(await claimAndRename(temp, destination, staged))) return copyExclusive(temp, destination, staged);
+  // FAT and exFAT number an empty file anew when it is renamed. Anything else
+  // that differs is not our file: the staged identity then matches nothing.
+  const landed = fingerprintOf(destination);
+  return landed && landed.size === staged.size && landed.mtimeNs === staged.mtimeNs ? landed : staged;
+}
+
+/** Error codes meaning "this volume cannot do that rename", not "this file is in trouble". */
+const NO_RENAME_CODES = new Set(["EXDEV", "EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/**
+ * Rename without replacing an arrival, on a volume without hard links: the
+ * exclusive create fails if the name is taken, and once it succeeds, only our
+ * own empty file is there to be replaced. Returns false, with the claim
+ * removed, when the volume cannot rename the file (then it has to be copied).
+ *
+ * What remains: a program that replaces or opens our empty file, rather than
+ * creating its own, between the last check and the rename loses that file.
+ * The checks and the rename are synchronous so nothing else in this process,
+ * such as a busy thread pool, can widen that gap. If the process dies in
+ * between, the original is untouched and an empty file is left at the new name.
+ */
+async function claimAndRename(source: string, destination: string, expected: FileFingerprint): Promise<boolean> {
+  const file = await open(destination, "wx");
+  let claim: FileFingerprint;
+  try {
+    claim = fingerprint(await file.stat({ bigint: true }));
+  } finally {
+    await file.close();
+  }
+  // Not the modification time: WebDAV rounds it once the file is closed.
+  const claimIsOurs = () => {
+    const current = fingerprintOf(destination);
+    return current !== undefined && current.size === "0" && sameFileIdentity(current, claim);
+  };
+  try {
+    const info = lstatSync(source, { bigint: true });
+    if (!info.isFile() || !unchangedSince(fingerprint(info), expected) || !claimIsOurs()) {
+      throw new RenameError(`File changed while moving: ${source}`);
+    }
+    renameSync(source, destination);
+    return true;
+  } catch (error) {
+    try {
+      if (claimIsOurs()) unlinkSync(destination);
+    } catch {
+      // The volume is gone or read-only: an empty file may stay behind.
+    }
+    if (NO_RENAME_CODES.has(errnoCode(error) ?? "")) return false;
+    throw error;
+  }
 }
 
 async function copyExclusive(source: string, destination: string, expected: FileFingerprint): Promise<FileFingerprint> {
@@ -354,7 +405,8 @@ export async function moveFile(source: string, destination: string, overwrite = 
       const code = errnoCode(error);
       if (code === "EXDEV") return moveAcrossVolumes(source, destination, false, original);
       if (!NO_LINK_CODES.has(code ?? "")) throw error;
-      // We already know the volume cannot publish a staged copy by linking.
+      if (await claimAndRename(source, destination, original)) return;
+      // The volume can neither link nor rename the file: copy it.
       created = await copyExclusive(source, destination, original);
     }
     await finishMove(source, destination, original, created);
