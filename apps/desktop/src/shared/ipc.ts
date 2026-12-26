@@ -156,6 +156,13 @@ export interface LastRenameInfo {
   files: number;
 }
 
+/** Cover art of the latest rename that asked for it. It downloads after the rename is done. */
+export interface CoverArtState {
+  downloading: boolean;
+  /** Renamed files that have cover art (known when the download is over). */
+  downloaded: number;
+}
+
 /** Snapshot of the main-process state, pushed on every change. */
 export interface AppState {
   files: FileEntry[];
@@ -168,6 +175,8 @@ export interface AppState {
   apiKeys: ApiKeyStatus;
   lastRename: LastRenameInfo | null;
   status: StatusMessage;
+  /** Null until a rename asks for cover art. */
+  coverArt: CoverArtState | null;
   /** Set when config.toml could not be loaded. */
   configError: string | null;
   configFile: string;
@@ -182,7 +191,7 @@ export interface AppState {
 // Events
 // ---------------------------------------------------------------------------
 
-export type ProgressPhase = "parse" | "fetch" | "rename" | "coverArt" | "undo";
+export type ProgressPhase = "parse" | "fetch" | "rename" | "undo";
 
 export interface ProgressEvent {
   phase: ProgressPhase;
@@ -315,8 +324,7 @@ export type RenameOutcome =
       summary: OperationSummary;
       /** Associated files moved along with completed operations. */
       associatedRenamed: number;
-      coverArtDownloaded: number;
-      /** Whether cover art download was attempted. */
+      /** Whether cover art is downloaded; `AppState.coverArt` follows it. */
       coverArtAttempted: boolean;
       /** How the files got their new names. */
       transferMode: TransferMode;

@@ -178,6 +178,8 @@ With **Download cover art** checked, TidyTitles saves, next to each renamed file
 
 An existing poster or cover is kept unless **Replace cover art that is already there** is checked in Settings. Files in the same folder share one poster or cover. The file extension follows the image type (`.jpg`, `.png`, or `.webp`). A download that fails is skipped silently.
 
+Cover art downloads after the rename is done, so you can go on working, undo, or rename more files meanwhile. The summary and the status bar show when it finishes and how many files have cover art. Automatic renames from the watch folders wait until then. A cover is only saved while its file is still in the folder. Undoing a rename stops its downloads; covers already saved stay. If you quit while covers are arriving, TidyTitles asks first: covers that have not arrived are not downloaded later. On macOS, closing only the window lets them finish.
+
 ### Tags and NFO files
 
 With **Write tags into music files** or **Write NFO files for media servers** turned on (**Settings** → **Files** → **Write metadata**), the confirmation says what will also be written, for example "Tags from MusicBrainz matches will be written into the 3 music files where they differ" and "NFO files will be written for 2 videos". In **Hard link** mode it says that tags won't be written, because the originals would change too.
@@ -299,7 +301,7 @@ When files are renamed automatically or wait for review while the TidyTitles win
 TidyTitles checks for a new version about 15 seconds after it starts and then every 4 hours (unless you turned that off in Settings). Downloads happen in the background and never interrupt your work. The status bar shows what is going on, right before the file counts:
 
 - **Downloading update** with a small progress bar and the percentage. Click it for details.
-- **Update ready** with a **Restart to Update** button. TidyTitles quits, installs the new version, and opens again; your window size and position are kept. If files are in the list, it asks first, because the list is cleared. While files are being fetched, renamed, or restored, the button is grayed out until the task finishes. If you never click it, the update installs when you quit TidyTitles.
+- **Update ready** with a **Restart to Update** button. TidyTitles quits, installs the new version, and opens again; your window size and position are kept. If files are in the list or cover art is still downloading, it asks first, because the list is cleared and the downloads stop. While files are being fetched, renamed, or restored, the button is grayed out until the task finishes. If you never click it, the update installs when you quit TidyTitles.
 - **TidyTitles *version* is available** with a **Download** button, when this copy cannot install updates itself (for example an unsigned Mac build) or when installing failed. **Download** opens the release page in your browser.
 
 ![The Software Update dialog saying that TidyTitles 0.2.0-beta.3 is ready to install, with Later and Restart to Update buttons](../docs/images/desktop-update-ready.png)

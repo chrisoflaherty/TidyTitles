@@ -389,7 +389,7 @@ Fetch metadata first, and make sure at least one file is ready (not all skipped)
 
 ### The window will not close
 
-It will not close while files are being renamed or restored. Wait for that to finish. Closing while fetching just stops the fetch.
+It will not close while files are being renamed or restored. Wait for that to finish. Closing while fetching just stops the fetch. If cover art is still downloading, quitting (or closing the window on Windows and Linux) asks first; choose **Quit Anyway** if the cover server does not answer.
 
 ### Dropped files were not added
 

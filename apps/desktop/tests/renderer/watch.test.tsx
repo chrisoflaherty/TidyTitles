@@ -94,6 +94,15 @@ describe("main window", () => {
     expect(api.takeWatchArrivals).toHaveBeenCalledExactlyOnceWith(true);
   });
 
+  it("asks for waiting files again when cover art has finished downloading", async () => {
+    const { api, emit } = createFakeApi(appState({ coverArt: { downloading: true, downloaded: 0 } }));
+    api.getWatchState.mockResolvedValue({ ...watching, waiting: 1 });
+    render(<App />);
+    await waitFor(() => expect(api.takeWatchArrivals).toHaveBeenCalledTimes(1));
+    act(() => emit(EVENTS.state, appState({ coverArt: { downloading: false, downloaded: 1 } })));
+    await waitFor(() => expect(api.takeWatchArrivals).toHaveBeenCalledTimes(2));
+  });
+
   it("only announces truncation when the filter matches more than 500 entries", async () => {
     const { api } = createFakeApi();
     api.getWatchState.mockResolvedValue({ ...watching, activityCount: 501 });

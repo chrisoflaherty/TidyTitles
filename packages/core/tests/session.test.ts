@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigService, createDefaultSettings, type Settings } from "../src/config";
 import { ConfigError } from "../src/errors";
 import { createRenameOperation, createParsedInfo, type RenameOperation } from "../src/models";
@@ -480,6 +480,56 @@ describe("full flow", () => {
       missing: 0,
       failed: 0,
     });
+  });
+
+  it("stops waiting for cover art when aborted, leaving no file and existing art as it was", async () => {
+    const movie = await touch(media, MATRIX_FILE);
+    const settings = settingsWith({ tmdb: "key" });
+    settings.coverArt.overwrite = true;
+    const abort = new AbortController();
+    const requests: (AbortSignal | null | undefined)[] = [];
+    const s = new RenameSession(settings, {
+      providers: { movieProvider: new FakeMovieProvider({ "The Matrix": [matrix] }) },
+      fetch: (_input, init) => {
+        requests.push(init?.signal);
+        return new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason)));
+      },
+    });
+    const ops = await s.execute(await s.plan([movie]));
+    const poster = await touch(media, "poster.jpg", "old");
+    const background = { signal: abort.signal, mayWrite: () => true };
+    const art = s.downloadCoverArt([...ops, ...ops], undefined, background);
+    await vi.waitFor(() => expect(requests).toHaveLength(1));
+    abort.abort();
+    expect(await art).toEqual([]);
+    expect(await s.downloadCoverArt(ops, undefined, background)).toEqual([]);
+    // No request is started after the abort.
+    expect(requests).toHaveLength(1);
+    expect(await readFile(poster, "utf8")).toBe("old");
+    expect((await readdir(media)).sort()).toEqual(["The Matrix (1999).mkv", "poster.jpg"]);
+  });
+
+  it("asks before writing background cover art, and creates no folder for it", async () => {
+    const fetch = mockFetch([{ path: /^\/t\/p\//, reply: { body: "JPEGDATA" } }]);
+    const s = await session({ fetch: fetch.fetch });
+    const ops = await s.execute(await s.plan([await touch(media, MATRIX_FILE)]));
+    const { signal } = new AbortController();
+    const poster = path.join(media, "poster.jpg");
+    const asked: string[] = [];
+    const answer = (allowed: boolean) => (file: string) => {
+      asked.push(file);
+      return allowed;
+    };
+    expect(await s.downloadCoverArt(ops, undefined, { signal, mayWrite: answer(false) })).toEqual([]);
+    expect(existsSync(poster)).toBe(false);
+    expect(await s.downloadCoverArt(ops, undefined, { signal, mayWrite: answer(true) })).toEqual([poster]);
+    expect(asked).toEqual([poster, poster]);
+
+    await rm(media, { recursive: true });
+    expect(await s.downloadCoverArt(ops, undefined, { signal, mayWrite: answer(true) })).toEqual([]);
+    expect(existsSync(media)).toBe(false);
+    // In the foreground (the CLI and watch folders), the folder is created as before.
+    expect(await s.downloadCoverArt(ops)).toEqual([poster]);
   });
 
   it("dry run renames nothing and records no history or cover art", async () => {

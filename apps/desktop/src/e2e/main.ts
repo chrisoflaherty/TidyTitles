@@ -6,7 +6,7 @@
 
 import { readFileSync } from "node:fs";
 import path from "node:path";
-import { app } from "electron";
+import { app, dialog } from "electron";
 import { startApp } from "../main/app";
 import type { UpdateCapability } from "../shared/ipc";
 import { CONFIG_DIR_ENV } from "../main/configDir";
@@ -57,6 +57,10 @@ if (fakeUpdates === "1" || fakeUpdates === "unsigned") {
 // the tests. The window counts as focused unless a test says otherwise.
 const feedback: TidyTitlesE2eFeedback = { notifications: [], attention: 0, focused: true };
 globalThis.__tidytitlesE2eFeedback = feedback;
+
+// Nobody answers a native message box here, and an open one could keep the app
+// from quitting. Take the second button ("Quit Anyway"); tests can replace this.
+dialog.showMessageBox = (async () => ({ response: 1, checkboxChecked: false })) as typeof dialog.showMessageBox;
 
 startApp({
   sessionOverrides: createFakeSessionOverrides(),

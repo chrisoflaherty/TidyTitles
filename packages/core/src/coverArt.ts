@@ -43,6 +43,11 @@ export interface CoverArtDownloaderOptions {
   fetch?: FetchFn;
   /** Request timeout in milliseconds. Default 30,000. */
   timeoutMs?: number;
+  /**
+   * Asked right before each file is written; false skips it. With this set,
+   * a missing folder is not created.
+   */
+  mayWrite?: (file: string) => boolean;
 }
 
 /** Replace a path's final extension, like Python's `Path.with_suffix`. */
@@ -63,6 +68,7 @@ export class CoverArtDownloader {
   size: string;
   private readonly fetchFn: FetchFn;
   private readonly timeoutMs: number;
+  private readonly mayWrite: ((file: string) => boolean) | undefined;
 
   constructor(options: CoverArtDownloaderOptions = {}) {
     this.filename = options.filename ?? "poster.jpg";
@@ -71,6 +77,7 @@ export class CoverArtDownloader {
     this.size = options.size ?? "w500";
     this.fetchFn = options.fetch ?? globalThis.fetch.bind(globalThis);
     this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.mayWrite = options.mayWrite;
   }
 
   /** TMDB image URL for a poster path such as "/abc.jpg". */
@@ -149,7 +156,7 @@ export class CoverArtDownloader {
       if (response.status !== 200) return undefined;
 
       const body = Buffer.from(await response.arrayBuffer());
-      await mkdir(path.dirname(destPath), { recursive: true });
+      if (!this.mayWrite) await mkdir(path.dirname(destPath), { recursive: true });
 
       const contentType = response.headers.get("content-type") ?? "";
       let ext: string;
@@ -159,6 +166,7 @@ export class CoverArtDownloader {
       else ext = ".jpg";
 
       const finalPath = pathSuffix(destPath).toLowerCase() === ext ? destPath : withSuffix(destPath, ext);
+      if (this.mayWrite && !this.mayWrite(finalPath)) throw new Error("Cover art no longer wanted");
       try {
         await writeFile(finalPath, body, { flag: this.overwrite ? "w" : "wx" });
       } catch (error) {

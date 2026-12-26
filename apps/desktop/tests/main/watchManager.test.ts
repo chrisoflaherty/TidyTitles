@@ -225,6 +225,17 @@ describe("WatchManager", () => {
     expect(manager.getState().waiting).toBe(1);
   });
 
+  it("keeps automatic arrivals waiting while cover art of a rename downloads", async () => {
+    const { manager, clock } = await setup({ mode: "automatic" });
+    await h.touch("Inception.2010.mkv");
+    await clock.run(6_000);
+    const downloading = vi.spyOn(h.controller, "isDownloadingCoverArt", "get").mockReturnValue(true);
+    expect(await manager.take(true)).toEqual({ kind: "busy" });
+    expect(manager.getState().waiting).toBe(1);
+    downloading.mockRestore();
+    expect(await manager.take(true)).toEqual({ kind: "done", renamed: 1, review: 0 });
+  });
+
   it("pauses and resumes; files that arrived meanwhile are picked up on resume", async () => {
     const { manager, clock } = await setup();
     await manager.setPaused(true);

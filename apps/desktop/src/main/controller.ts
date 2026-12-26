@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { COUNT, plural } from "./counts";
@@ -43,6 +43,7 @@ import type {
   AddResult,
   AppState,
   BusyKind,
+  CoverArtState,
   EditableSettings,
   EventPayloads,
   FetchOutcome,
@@ -97,6 +98,22 @@ export interface ControllerOptions {
   emit: Emit;
   platform?: NodeJS.Platform;
   sessionOverrides?: SessionOverrides;
+}
+
+/** The cover art downloads of one rename. */
+interface CoverArtRun {
+  /** The renamed files. */
+  files: ReadonlySet<string>;
+  /** Paths that later belong to other files (`pathKey`); no cover goes there. */
+  taken: Set<string>;
+  stop: AbortController;
+  /** Null until its turn. */
+  work: Promise<string[]> | null;
+}
+
+/** One key for the spellings that can name one file on a case-insensitive disk. */
+function pathKey(file: string): string {
+  return path.normalize(file).normalize("NFC").toLowerCase();
 }
 
 /** Thrown into the core selection callback to cancel the whole fetch. */
@@ -181,6 +198,11 @@ export class AppController {
   private lastSearch: { id: string; fileId: number; query: MatchQuery; options: SelectableOption[] } | null = null;
   /** A new search or a dropped plan invalidates every older in-flight search. */
   private searchVersion = 0;
+  private coverArt: CoverArtState | null = null;
+  /** Renames whose cover art is downloading or waits for its turn. */
+  private readonly coverArtRuns = new Set<CoverArtRun>();
+  /** Settles when the cover art of every rename so far is done. */
+  private coverArtTurn: Promise<void> = Promise.resolve();
 
   constructor(options: ControllerOptions) {
     this.config = options.config;
@@ -213,6 +235,7 @@ export class AppController {
       apiKeys: getApiKeyStatus(this.settings),
       lastRename: this.lastRename,
       status: this.status,
+      coverArt: this.coverArt,
       configError: this.configError,
       configFile: this.config.configFile,
       platform: this.platform,
@@ -513,6 +536,7 @@ export class AppController {
     this.busy = "renaming";
     this.setStatus("Renaming files…");
     this.emitState();
+    this.keepFromCoverArt(operations.flatMap((op) => [op.destination, ...op.associatedFiles.map((a) => a.destination)]));
     try {
       await session.execute(operations, (current, total, message) =>
         this.emitProgress({ phase: "rename", current, total, message }),
@@ -540,15 +564,8 @@ export class AppController {
       }
       if (historySaved > 0) await this.refreshLastRename();
 
-      let coverArtDownloaded = 0;
       const coverArtAttempted =
         this.options.coverArt && operations.some((op) => op.status === "completed");
-      if (coverArtAttempted) {
-        const downloaded = await session.downloadCoverArt(operations, (current, total, message) =>
-          this.emitProgress({ phase: "coverArt", current, total, message }),
-        );
-        coverArtDownloaded = downloaded.length;
-      }
 
       const summary = summarizeOperations(operations);
       const failures: RenameFailure[] = [];
@@ -572,11 +589,11 @@ export class AppController {
         [`${verb} ${plural(summary.completed, "file")}`, ...warnings].join(", "),
         warnings.length ? "warning" : "success",
       );
+      if (coverArtAttempted) this.startCoverArt(session, operations);
       return {
         kind: "done",
         summary,
         associatedRenamed,
-        coverArtDownloaded,
         coverArtAttempted,
         transferMode: session.transferMode,
         failures,
@@ -596,9 +613,70 @@ export class AppController {
     }
   }
 
+  /**
+   * Download cover art in the background: the renamed files are ready to use.
+   * Renames take turns, so two never write covers at the same time. A cover
+   * is written only while a file it belongs to is still in the folder, and
+   * never over a file that an undo or a later rename puts there.
+   */
+  private startCoverArt(session: RenameSession, operations: PlannedOperation[]): void {
+    const { text, tone } = this.status;
+    this.setStatus(`${text}; downloading cover art…`, tone);
+    const status = this.status;
+    const current: CoverArtState = { downloading: true, downloaded: 0 };
+    this.coverArt = current;
+
+    const files = operations.filter((op) => op.status === "completed").map((op) => op.destination);
+    const run: CoverArtRun = { files: new Set(files), taken: new Set(), stop: new AbortController(), work: null };
+    this.coverArtRuns.add(run);
+    const mayWrite = (file: string) =>
+      !run.taken.has(pathKey(file)) && files.some((f) => path.dirname(f) === path.dirname(file) && existsSync(f));
+
+    this.coverArtTurn = this.coverArtTurn.then(async () => {
+      // The rename stands, whatever happens to its covers.
+      const work = session.downloadCoverArt(operations, undefined, { signal: run.stop.signal, mayWrite }).catch(() => []);
+      run.work = work;
+      const covers = await work;
+      this.coverArtRuns.delete(run);
+      if (this.coverArt === current) this.coverArt = { downloading: false, downloaded: covers.length };
+      if (this.status === status) this.setStatus(`${text}; cover art downloaded for ${plural(covers.length, "file")}`, tone);
+      // A running task sends the state when it ends.
+      if (!this.busy) this.emitState();
+    });
+  }
+
+  get isDownloadingCoverArt(): boolean {
+    return this.coverArtRuns.size > 0;
+  }
+
+  /**
+   * Give up on covers that have not arrived, of every rename or of `runs`.
+   * Resolves once none of them is being written; never waits for the network.
+   */
+  async stopCoverArt(runs: Iterable<CoverArtRun> = this.coverArtRuns): Promise<void> {
+    const stopped = [...runs];
+    for (const run of stopped) run.stop.abort();
+    await Promise.all(stopped.map((run) => run.work));
+    for (const run of stopped) this.coverArtRuns.delete(run);
+  }
+
+  /** Before an undo: stop the covers of the renames it reverses, and keep the others off the files it restores. */
+  private async clearCoverArtFor(timestamp: string | undefined): Promise<void> {
+    if (this.coverArtRuns.size === 0) return;
+    const history = await this.config.loadHistory();
+    const entry = timestamp === undefined ? history[0] : history.find((e) => e.timestamp === timestamp);
+    if (!entry) return;
+    this.keepFromCoverArt(entry.operations.flatMap((op) => [op.source, ...op.associatedFiles.map((a) => a.source)]));
+    await this.stopCoverArt([...this.coverArtRuns].filter((run) => entry.operations.some((op) => run.files.has(op.destination))));
+  }
+
+  private keepFromCoverArt(paths: readonly string[]): void {
+    for (const run of this.coverArtRuns) for (const file of paths) run.taken.add(pathKey(file));
+  }
+
   /** Undo the most recent history entry (written by this app or the CLI). */
   async undo(): Promise<UndoOutcome> {
-    return this.runUndo("Undoing the last rename…", (progressCallback) =>
+    return this.runUndo("Undoing the last rename…", this.lastRename?.timestamp, (progressCallback) =>
       // Undo only the entry the confirmation showed; the CLI may have
       // recorded a newer one since.
       undoLastRename(this.config, {
@@ -613,7 +691,7 @@ export class AppController {
    * renames moved or replaced are left in place and reported.
    */
   async undoEntry(timestamp: string): Promise<UndoOutcome> {
-    return this.runUndo("Undoing a rename…", (progressCallback) =>
+    return this.runUndo("Undoing a rename…", timestamp, (progressCallback) =>
       undoHistoryEntry(this.config, timestamp, { progressCallback }),
     );
   }
@@ -625,6 +703,7 @@ export class AppController {
 
   private async runUndo(
     status: string,
+    timestamp: string | undefined,
     run: (progressCallback: (current: number, total: number, message: string) => void) => Promise<UndoResult>,
   ): Promise<UndoOutcome> {
     if (this.busy) return { kind: "busy" };
@@ -632,6 +711,7 @@ export class AppController {
     this.setStatus(status);
     this.emitState();
     try {
+      await this.clearCoverArtFor(timestamp);
       const result = await run((current, total, message) =>
         this.emitProgress({ phase: "undo", current, total, message }),
       );
@@ -942,10 +1022,11 @@ export class AppController {
    * Look up files from a watch folder and, in automatic mode, rename the
    * unambiguous ones (`processWatchBatch`). The app is busy ("watching")
    * meanwhile. Resolves to null, touching nothing, when the app is busy or
+   * still downloading cover art (the batch may write covers too), or when
    * watch settings have changed or cannot be read.
    */
   async runWatchBatch(files: readonly ReadyFile[]): Promise<WatchBatchResult | null> {
-    if (this.busy) return null;
+    if (this.busy || this.isDownloadingCoverArt) return null;
     this.busy = "watching";
     this.setStatus("Looking up new files from the watch folders…");
     this.emitState();
