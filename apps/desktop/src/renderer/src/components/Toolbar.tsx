@@ -99,7 +99,11 @@ export function Toolbar({ app, handlers }: { app: AppState; handlers: ToolbarHan
           onClick={handlers.onRename}
           disabled={!can.rename}
           primary={planned}
-          title={`Rename the files (${shortcut(p, p === "darwin" ? "↩" : "Enter")})`}
+          title={
+            app.plan === "incomplete"
+              ? "Fetch metadata for the added files first"
+              : `Rename the files (${shortcut(p, p === "darwin" ? "↩" : "Enter")})`
+          }
           testId="rename"
         />
       </div>

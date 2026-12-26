@@ -134,9 +134,11 @@ export interface OutputFolders {
 /**
  * - "none": no fetch has run for the current list
  * - "planned": `operations` holds a plan that can be renamed
+ * - "incomplete": files were added to the plan, and only the others have
+ *   operations; it can be renamed after the next fetch, which looks them up
  * - "renamed": `operations` holds the results of a rename
  */
-export type PlanState = "none" | "planned" | "renamed";
+export type PlanState = "none" | "planned" | "incomplete" | "renamed";
 
 export type StatusTone = "info" | "success" | "warning" | "error";
 
@@ -159,7 +161,10 @@ export interface LastRenameInfo {
 /** Snapshot of the main-process state, pushed on every change. */
 export interface AppState {
   files: FileEntry[];
-  /** One operation per file, index-aligned with `files`, when `plan` is not "none". */
+  /**
+   * One operation per file, index-aligned with `files`, when `plan` is not
+   * "none". While it is "incomplete", files without one are left out.
+   */
   operations: PlannedOperation[] | null;
   plan: PlanState;
   busy: BusyKind | null;

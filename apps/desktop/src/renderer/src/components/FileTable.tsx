@@ -271,11 +271,14 @@ export const FileTable = memo(function FileTable({ app, selectedFileId, onSelect
   }));
 
   const items: Item[] = useMemo(
-    () =>
-      files.map((file, i) => {
-        const op = operations?.[i];
+    () => {
+      // Files added to a plan have no operation until the next fetch.
+      const bySource = plan === "incomplete" ? new Map(operations?.map((op) => [op.source, op])) : null;
+      return files.map((file, i) => {
+        const op = bySource ? bySource.get(file.path) : operations?.[i];
         return { file, op, rows: 1 + (op && plan !== "none" ? op.associatedFiles.length : 0) };
-      }),
+      });
+    },
     [files, operations, plan],
   );
   const indexById = useMemo(() => new Map(items.map((item, i) => [item.file.id, i])), [items]);
