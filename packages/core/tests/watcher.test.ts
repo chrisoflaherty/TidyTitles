@@ -122,6 +122,8 @@ describe("while the folders are still being listed", () => {
     fs.release(ROOT);
     await flush();
     expect(ofType("started").map((e) => e.folders[0]!.existing)).toEqual([1]);
+    // On Linux the scan that follows a resume adds the watches the pause closed.
+    await clock.advance(500);
     expect(fs.watchers.filter((w) => !w.closed)).toHaveLength(1);
     watcher.stop();
     expect(clock.pending).toBe(0);
