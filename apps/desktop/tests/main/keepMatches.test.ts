@@ -415,6 +415,15 @@ describe("files added by the user", () => {
     expect(controller.getState()).toMatchObject({ plan: "none", operations: null });
   });
 
+  it("renames with a transfer mode chosen before the new files were removed", async () => {
+    const { controller } = await fetched();
+    await add(controller, "Alpha 3.mkv");
+    await controller.setOptions({ transferMode: "copy" });
+    await controller.removeFiles([idOf(controller, "Alpha 3.mkv")]);
+    expect(await controller.rename()).toMatchObject({ kind: "done", transferMode: "copy", summary: { completed: 2 } });
+    expect(existsSync(path.join(media, "Movie 2.mkv"))).toBe(true);
+  });
+
   it("does not bring back a plan in another order than the list", async () => {
     const { controller } = await open();
     await add(controller, "Ambig 1.mkv", "Movie 2.mkv");
@@ -445,7 +454,7 @@ describe("files added by the user", () => {
       media = path.join(dir, Object.keys(option)[0]!);
       const { controller } = await fetched();
       await add(controller, "Movie 3.mkv");
-      controller.setOptions(option);
+      await controller.setOptions(option);
       expect(controller.getState()).toMatchObject({ plan: "none", operations: null });
       expect((await fetch(controller)).lookups).toHaveLength(3);
     }
@@ -454,7 +463,7 @@ describe("files added by the user", () => {
   it("follows a new transfer mode and new settings while files wait for the fetch", async () => {
     const { controller, config } = await fetched();
     await add(controller, "Movie 3.mkv");
-    controller.setOptions({ transferMode: "copy" });
+    await controller.setOptions({ transferMode: "copy" });
     const { settings } = await controller.getSettingsPayload();
     await controller.saveSettings({ ...settings, templates: { ...settings.templates, movie: "{title}" } });
     expect(controller.getState().plan).toBe("incomplete");
