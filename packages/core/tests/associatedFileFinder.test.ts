@@ -1,5 +1,5 @@
 import { existsSync, stat } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +9,11 @@ import { findAssociatedFiles, getExtensionsFromSettings } from "../src/associate
 vi.mock("node:fs", async (original) => {
   const fs = await original<typeof import("node:fs")>();
   return { ...fs, stat: vi.fn(fs.stat) };
+});
+
+vi.mock("node:fs/promises", async (original) => {
+  const fs = await original<typeof import("node:fs/promises")>();
+  return { ...fs, access: vi.fn(fs.access) };
 });
 
 let dir: string;
@@ -113,6 +118,17 @@ describe("AssociatedFileFinder", () => {
     } finally {
       await chmod(dir, 0o700);
     }
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("asks for access to a folder only when its mode leaves it open", async () => {
+    const find = () => new AssociatedFileFinder().find(path.join(dir, "Movie.mkv"), getExtensionsFromSettings());
+    vi.mocked(access).mockClear();
+    await find();
+    expect(access).not.toHaveBeenCalled();
+    await chmod(dir, 0o600);
+    await find().catch(() => undefined);
+    await chmod(dir, 0o700);
+    expect(access).toHaveBeenCalledTimes(1);
   });
 
   it("gives names that differ only in case or Unicode form the same key", () => {
