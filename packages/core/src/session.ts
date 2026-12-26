@@ -19,6 +19,7 @@
  */
 
 import path from "node:path";
+import { fileIdentity } from "./watcher";
 import {
   toHistoryOperation,
   type ConfigService,
@@ -72,6 +73,7 @@ import {
   type OutputPlan,
 } from "./output";
 import {
+  fingerprintOf,
   historyPathKey,
   undoTransferredFile,
   type TransferMode,
@@ -523,6 +525,7 @@ interface UndoItemInternal extends UndoItemResult {
 async function undoItems(
   operations: readonly HistoryOperation[],
   options: UndoOptions,
+  config?: ConfigService,
 ): Promise<UndoItemInternal[]> {
   const renamer = options.renamer ?? new FileRenamer();
   if (renamer.dryRun || renamer.overwrite) {
@@ -576,6 +579,17 @@ async function undoItems(
       errors.push(`${path.basename(op.destination)}: tags not restored: ${tagUndo.outcome.message ?? "unknown error"}`);
     }
     const mainDone = tagUndo.outcome?.reason === "failed" ? false : await undoOne(mainRecord);
+    if (mainRestored && !op.transfer && config) {
+      const restored = fingerprintOf(op.source);
+      if (restored && (!op.fingerprint || fileIdentity(restored) !== fileIdentity(op.fingerprint))) {
+        try {
+          // Publish before moving the next file, which can take longer than the settle period.
+          await config.rememberRestored(fileIdentity(restored));
+        } catch (error) {
+          errors.push(`Restored ${path.basename(op.source)} but could not notify watch folders: ${String(error)}`);
+        }
+      }
+    }
 
     const status: UndoItemStatus =
       errors.length > 0 ? "failed" : kept.length > 0 ? "kept" : moved ? "undone" : "missing";
@@ -645,7 +659,7 @@ async function undoEntry(
   entry: HistoryEntry,
   options: UndoOptions,
 ): Promise<UndoResult> {
-  const items = await undoItems(entry.operations, options);
+  const items = await undoItems(entry.operations, options, config);
   const left = items.filter((i) => i.remaining);
   if (left.length === 0) {
     await config.replaceHistoryEntry(entry, []);

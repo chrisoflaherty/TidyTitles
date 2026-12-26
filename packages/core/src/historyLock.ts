@@ -56,16 +56,24 @@ export async function withHistoryLock<T>(historyFile: string, fn: () => Promise<
     const deadline = performance.now() + HISTORY_LOCK_TIMEOUT_MS;
     while (performance.now() < deadline) {
       try {
-        await rename(pending, lock);
-        acquired = true;
-        break;
+        // Windows can rename a directory over a legacy lock file. Honor
+        // that file until its owner releases it or stale cleanup succeeds.
+        const occupied = await lstat(lock).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        });
+        if (!occupied) {
+          await rename(pending, lock);
+          acquired = true;
+          break;
+        }
       } catch (error) {
         // Existing directories and legacy files produce different errors across platforms.
         const code = (error as NodeJS.ErrnoException).code;
         if (!code || !["EEXIST", "ENOTEMPTY", "ENOTDIR", "EPERM", "EACCES"].includes(code)) throw error;
-        await reapStaleLock(lock).catch(() => undefined);
-        await delay(20);
       }
+      await reapStaleLock(lock).catch(() => undefined);
+      await delay(20);
     }
     if (!acquired) {
       throw new ConfigError(`The rename history is in use by another TidyTitles process (lock file ${lock})`);

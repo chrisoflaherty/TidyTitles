@@ -1032,14 +1032,14 @@ export class ConfigService {
   }
 
   /** Only a missing file is safe to treat as empty during a history update. */
-  private async readRawHistory(): Promise<unknown[]> {
+  private async readRawHistory(file = this.historyFile): Promise<unknown[]> {
     try {
-      const parsed: unknown = JSON.parse(await readFile(this.historyFile, "utf8"));
+      const parsed: unknown = JSON.parse(await readFile(file, "utf8"));
       if (!Array.isArray(parsed)) throw new Error("Expected a JSON array");
       return parsed;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw new ConfigError(`Could not read ${this.historyFile}: ${(error as Error).message}`, { cause: error });
+      throw new ConfigError(`Could not read ${file}: ${(error as Error).message}`, { cause: error });
     }
   }
 
@@ -1048,15 +1048,33 @@ export class ConfigService {
    * mid-write never leaves a truncated file that the next save would treat
    * as empty and replace.
    */
-  private async writeRawHistory(history: unknown[]): Promise<void> {
-    const temp = `${this.historyFile}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  private async writeRawHistory(history: unknown[], file = this.historyFile): Promise<void> {
+    const temp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
     try {
       await writeFile(temp, pythonJson(history), "utf8");
-      await rename(temp, this.historyFile);
+      await rename(temp, file);
     } catch (error) {
       await unlink(temp).catch(() => undefined);
       throw error;
     }
+  }
+
+  /** Undo removes the history entry. A running watcher in another process
+   * still needs to recognize restored files that acquired a new identity. */
+  get restoredFile(): string {
+    return path.join(this.configDir, "watch-restored.json");
+  }
+
+  async restoredIdentities(): Promise<string[]> {
+    return (await this.readRawHistory(this.restoredFile)).filter((id): id is string => typeof id === "string");
+  }
+
+  async rememberRestored(identity: string): Promise<void> {
+    await withHistoryLock(this.historyFile, async () => {
+      const recent = await this.restoredIdentities();
+      recent.push(identity);
+      await this.writeRawHistory(recent.slice(-4096), this.restoredFile);
+    });
   }
 
   /**

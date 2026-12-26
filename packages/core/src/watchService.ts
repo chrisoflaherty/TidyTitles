@@ -169,12 +169,13 @@ export class WatchQueue {
 /**
  * Identities of files the rename history says TidyTitles produced, in this
  * process or another (the other front end, an earlier run), so a watch
- * never treats them as new. Reloaded only when history.json changes.
+ * never treats them as new. Undo can produce a new identity after a copy.
  */
 export class HistoryIdentities {
   private readonly config: ConfigService;
   private identities = new Set<string>();
-  private loadedMtime: number | undefined;
+  private restored = new Set<string>();
+  private loadedVersion: string | undefined;
 
   constructor(config: ConfigService) {
     this.config = config;
@@ -192,22 +193,26 @@ export class HistoryIdentities {
   }
 
   has(identity: string): boolean {
-    return this.identities.has(identity);
+    return this.identities.has(identity) || this.restored.has(identity);
   }
 
   async refresh(): Promise<void> {
-    let mtime: number;
-    try {
-      mtime = (await stat(this.config.historyFile)).mtimeMs;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      this.identities = new Set();
-      this.loadedMtime = undefined;
-      return;
-    }
-    if (mtime === this.loadedMtime) return;
+    const version = async (file: string) => {
+      try {
+        const info = await stat(file, { bigint: true });
+        return `${info.ino}:${info.mtimeNs}:${info.size}`;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        return "";
+      }
+    };
+    const { historyFile, restoredFile } = this.config;
+    const versions = await Promise.all([version(historyFile), version(restoredFile)]);
+    const key = versions.join("/");
+    if (key === this.loadedVersion) return;
     this.identities = HistoryIdentities.fromEntries(await this.config.loadHistory());
-    this.loadedMtime = mtime;
+    this.restored = new Set(await this.config.restoredIdentities());
+    this.loadedVersion = key;
   }
 }
 

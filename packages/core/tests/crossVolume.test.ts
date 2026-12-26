@@ -97,10 +97,10 @@ function op(source: string, destination: string) {
 const names = async (d: string) => (await readdir(d)).sort();
 
 describe("move across volumes (EXDEV)", () => {
-  it("refuses a replacement source between the first move and the copy fallback", async () => {
+  it.each(["EXDEV", "ENOTSUP"])("refuses a replacement source before the %s copy fallback", async (code) => {
     const src = await touch(media, "a.mkv", "original");
     const dest = path.join(dir, "b.mkv");
-    faults.current = [{ op: "link", code: "EXDEV", before: async () => {
+    faults.current = [{ op: "link", code, before: async () => {
       await touch(media, "a.mkv", "unexpected replacement");
     } }];
     const [result] = await new FileRenamer().execute([op(src, dest)]);

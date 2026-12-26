@@ -19,6 +19,9 @@ import {
   link,
   lstat,
   open,
+  readlink,
+  realpath,
+  symlink,
   rename as fsRename,
   stat,
   unlink,
@@ -190,14 +193,20 @@ export async function publishExclusive(temp: string, destination: string, staged
     if (!NO_LINK_CODES.has(errnoCode(error) ?? "")) throw error;
   }
 
+  return copyExclusive(temp, destination, staged);
+}
+
+async function copyExclusive(source: string, destination: string, expected: FileFingerprint): Promise<FileFingerprint> {
   // No atomic no-replace rename in Node. On FAT the destination is visible
   // during the copy. Keep the handle so a replacement cannot inherit our timestamps or identity.
-  const source = await lstat(temp);
-  if (!source.isFile()) throw new RenameError(`Cannot copy a non-regular file: ${temp}`);
-  const file = await open(destination, "wx", source.mode);
+  const info = await lstat(source, { bigint: true });
+  if (!info.isFile() || !unchangedSince(fingerprint(info), expected)) {
+    throw new RenameError(`Cannot verify regular file for copy: ${source}`);
+  }
+  const file = await open(destination, "wx", Number(info.mode));
   try {
-    await file.writeFile(createReadStream(temp));
-    await file.utimes(source.atime, source.mtime).catch(() => undefined);
+    await file.writeFile(createReadStream(source));
+    await file.utimes(info.atime, info.mtime).catch(() => undefined);
     return fingerprint(await file.stat({ bigint: true }));
   } catch (error) {
     const partial = await file.stat({ bigint: true }).catch(() => undefined);
@@ -286,36 +295,74 @@ async function finishMove(source: string, destination: string, original: FileFin
   }
 }
 
-export async function moveAcrossVolumes(source: string, destination: string, overwrite: boolean): Promise<void> {
-  const original = fingerprintOf(source);
-  if (!original) throw new RenameError(`Cannot verify source: ${source}`);
-  return copyThenRemove(source, destination, overwrite, original);
-}
-
-async function copyThenRemove(source: string, destination: string, overwrite: boolean, original: FileFingerprint) {
-  const current = await lstat(source, { bigint: true }).catch(() => undefined);
-  if (!current?.isFile() || !unchangedSince(fingerprint(current), original)) {
-    throw new RenameError(`Cannot verify regular file for move: ${source}`);
+// On macOS link() follows symlinks. Recreate the link itself and keep a
+// relative target pointing at the same location when the parent changes.
+async function moveSymlink(source: string, destination: string, original: FileFingerprint, overwrite: boolean) {
+  let target = await readlink(source);
+  if (!path.isAbsolute(target) && path.dirname(source) !== path.dirname(destination)) {
+    const from = await realpath(path.dirname(source));
+    const to = await realpath(path.dirname(destination));
+    target = path.relative(to, path.resolve(from, target));
   }
-  const created = await stagedCopy(source, destination, overwrite);
+  const name = overwrite ? temporaryNameFor(destination) : destination;
+  await symlink(target, name, "file");
+  const created = overwrite ? await commitTemporary(name, destination, true) : fingerprintOf(name);
+  if (!created) throw new RenameError(`Cannot verify symbolic link: ${destination}`);
   await finishMove(source, destination, original, created);
 }
 
-/** Claim the name before releasing the original. rename() would replace a concurrent arrival. */
-export async function moveExclusive(source: string, destination: string): Promise<void> {
-  const original = fingerprintOf(source);
-  if (!original) throw new RenameError(`Cannot verify source: ${source}`);
+export async function moveAcrossVolumes(
+  source: string,
+  destination: string,
+  overwrite: boolean,
+  expected?: FileFingerprint,
+): Promise<void> {
   try {
-    await link(source, destination);
-  } catch (error) {
-    const code = errnoCode(error);
-    if (code === "EXDEV" || NO_LINK_CODES.has(code ?? "")) {
-      return copyThenRemove(source, destination, false, original);
+    const current = lstatSync(source, { bigint: true });
+    const original = fingerprint(current);
+    if (expected && !unchangedSince(original, expected)) {
+      throw new RenameError(`File changed while moving: ${source}`);
     }
-    if (code === "EEXIST") throw new RenameError(`Destination already exists: ${destination}`);
+    if (current.isSymbolicLink()) return await moveSymlink(source, destination, original, overwrite);
+    if (!current.isFile()) throw new RenameError(`Cannot verify regular file for move: ${source}`);
+    const created = await stagedCopy(source, destination, overwrite);
+    await finishMove(source, destination, original, created);
+  } catch (error) {
+    if (error instanceof RenameError) throw error;
+    throw new RenameError(`Failed to move file: ${errorText(error)}`, { cause: error });
+  }
+}
+
+/** Claim the name before releasing the original. rename() would replace a concurrent arrival. */
+export async function moveFile(source: string, destination: string, overwrite = false): Promise<void> {
+  try {
+    const info = lstatSync(source, { bigint: true });
+    const original = fingerprint(info);
+    if (info.isSymbolicLink()) return await moveSymlink(source, destination, original, overwrite);
+    if (overwrite) {
+      try {
+        return await fsRename(source, destination);
+      } catch (error) {
+        if (errnoCode(error) !== "EXDEV") throw error;
+        return moveAcrossVolumes(source, destination, true, original);
+      }
+    }
+    let created = original;
+    try {
+      await link(source, destination);
+    } catch (error) {
+      const code = errnoCode(error);
+      if (code === "EXDEV") return moveAcrossVolumes(source, destination, false, original);
+      if (!NO_LINK_CODES.has(code ?? "")) throw error;
+      // We already know the volume cannot publish a staged copy by linking.
+      created = await copyExclusive(source, destination, original);
+    }
+    await finishMove(source, destination, original, created);
+  } catch (error) {
+    if (error instanceof RenameError) throw error;
+    if (errnoCode(error) === "EEXIST") throw new RenameError(`Destination already exists: ${destination}`);
     throw new RenameError(`Failed to rename file: ${errorText(error)}`, { cause: error });
   }
-  await finishMove(source, destination, original, original);
 }
 
 // ---------------------------------------------------------------------------

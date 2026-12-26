@@ -371,7 +371,7 @@ Saving rewrites the whole file in a fixed layout, without comments or unknown ke
 
 ### The rename history is in use by another TidyTitles process
 
-The CLI and the app take turns writing `history.json`, using a lock file. If one process crashed while holding it, the lock is ignored after 30 seconds. If the message persists, make sure no other TidyTitles is running and delete `history.json.lock` from the settings folder.
+The CLI and the app take turns writing `history.json`, using a lock directory. After 30 seconds, TidyTitles checks whether the owner has exited before clearing a stale lock. If the message persists, make sure no other TidyTitles is running and delete `history.json.lock` from the settings folder.
 
 ## Desktop app
 

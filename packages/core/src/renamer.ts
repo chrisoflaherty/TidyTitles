@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
-import { mkdir, rename as fsRename } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { RenameError } from "./errors";
 import {
@@ -9,8 +9,7 @@ import {
   crossesVolumes,
   fingerprintOf,
   hardLink,
-  moveAcrossVolumes,
-  moveExclusive,
+  moveFile,
   temporaryNameFor,
   unchangedSince,
   type FileFingerprint,
@@ -42,14 +41,6 @@ export interface FileRenamerOptions {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function isErrnoCode(error: unknown, code: string): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    (error as NodeJS.ErrnoException).code === code
-  );
 }
 
 /**
@@ -180,25 +171,16 @@ export class FileRenamer {
 
     if (caseOnly) {
       const temp = temporaryNameFor(destination);
-      await moveExclusive(source, temp);
+      await moveFile(source, temp);
       try {
-        await moveExclusive(temp, destination);
+        await moveFile(temp, destination);
       } catch (error) {
-        await moveExclusive(temp, source).catch(() => undefined);
+        await moveFile(temp, source).catch(() => undefined);
         throw error;
       }
       return;
     }
-    if (!this.overwrite) return moveExclusive(source, destination);
-
-    try {
-      await fsRename(source, destination);
-    } catch (error) {
-      if (!isErrnoCode(error, "EXDEV")) {
-        throw new RenameError(`Failed to rename file: ${errorText(error)}`, { cause: error });
-      }
-      await moveAcrossVolumes(source, destination, true);
-    }
+    await moveFile(source, destination, this.overwrite);
   }
 
   private sameTarget(source: string, destination: string): boolean {

@@ -603,6 +603,17 @@ describe("history", () => {
     expect(await s.loadHistory()).toHaveLength(2);
   });
 
+  it("respects an active legacy lock even if the OS can rename over it", async () => {
+    const s = service();
+    await mkdir(configDir);
+    const lock = s.historyFile + ".lock";
+    await writeFile(lock, "");
+    vi.spyOn(performance, "now").mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(HISTORY_LOCK_TIMEOUT_MS);
+    await expect(s.saveHistory([opA])).rejects.toThrow(/history is in use/);
+    expect(await readFile(lock, "utf8")).toBe("");
+    expect(await readdir(configDir)).toEqual(["history.json.lock"]);
+  });
+
   it("times out if removing a stale lock keeps failing", async () => {
     const s = service();
     const lock = `${s.historyFile}.lock`;

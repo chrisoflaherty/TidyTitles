@@ -61,6 +61,24 @@ describe("FileRenamer.rename", () => {
     expect(await readFile(p("b.mkv"), "utf8")).toBe("data");
   });
 
+  it.each(["b.mkv", path.join("other", "b.mkv")])("moves and undoes a relative symlink at %s without linking its target", async (name) => {
+    const target = await touch("real.mkv", "movie");
+    const source = p("a.mkv");
+    await fsp.symlink("real.mkv", source, "file");
+    const item = op(source, p(name));
+    const renamer = new FileRenamer();
+    await renamer.execute([item]);
+    expect(item.status).toBe("completed");
+    expect(existsSync(source)).toBe(false);
+    expect((await fsp.lstat(item.destination)).isSymbolicLink()).toBe(true);
+    expect(await readFile(item.destination, "utf8")).toBe("movie");
+    expect((await stat(target)).nlink).toBe(1);
+    await renamer.undo([item]);
+    expect(item.status).toBe("pending");
+    expect(await fsp.readlink(source)).toBe("real.mkv");
+    expect(existsSync(item.destination)).toBe(false);
+  });
+
   it("creates destination directories for templates with path separators", async () => {
     const src = await touch("track.flac");
     const dest = p("Artist", "Album (2020)", "01 - Song.flac");

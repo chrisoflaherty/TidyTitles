@@ -6,7 +6,7 @@
  * mode renames only what is unambiguous.
  */
 
-import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -35,6 +35,11 @@ import {
 } from "./fakes";
 import { FakeClock } from "./watchFakes";
 
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return { ...actual, link: vi.fn(actual.link) };
+});
+
 const SETTLE = 10_000;
 const inception = createMovie({ id: 27205, title: "Inception", originalTitle: "Inception", year: 2010 });
 
@@ -56,6 +61,7 @@ beforeEach(async () => {
   events = [];
   config = new ConfigService({ configDir: path.join(dir, "config"), cacheDir: path.join(dir, "cache"), env: {} });
   services = [];
+  vi.mocked(link).mockReset();
 });
 
 afterEach(async () => {
@@ -146,6 +152,32 @@ describe("automatic mode", () => {
     await run(s, SETTLE * 3);
     expect(ofType("ready")).toHaveLength(1);
     expect(await names()).toEqual(["Inception.2010.1080p.mkv"]);
+  });
+
+  it("does not reprocess a copy-based undo by another process on a drive without links", async () => {
+    const watcher = service();
+    await watcher.start();
+    const file = path.join(inbox, "Inception.2010.mkv");
+    const noLinks = Object.assign(new Error("No hard links"), { code: "ENOTSUP" });
+    vi.mocked(link).mockRejectedValue(noLinks);
+    await writeFile(file, "original");
+    await run(watcher, SETTLE * 3);
+    expect(ofType("renamed")).toHaveLength(1);
+    const other = new ConfigService({ configDir: config.configDir, cacheDir: config.cacheDir, env: {} });
+    expect(await undoLastRename(other)).toMatchObject({ undone: 1 });
+    expect(await config.loadHistory()).toEqual([]);
+    const id = fileIdentity(await nodeWatchFileSystem.stat(file));
+    const known = new HistoryIdentities(config);
+    await known.refresh();
+    expect(known.has(id)).toBe(true);
+    await run(watcher, SETTLE * 3);
+    expect(ofType("ready")).toHaveLength(1);
+    expect(await readFile(file, "utf8")).toBe("original");
+
+    // Only that identity is suppressed. A new download at the same path is eligible.
+    await writeFile(file, "replacement");
+    await run(watcher, SETTLE * 3);
+    expect(ofType("renamed")).toHaveLength(2);
   });
 
   it("reports completed renames separately when saving undo history fails", async () => {
