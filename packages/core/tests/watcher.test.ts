@@ -451,6 +451,198 @@ describe("real life", () => {
   });
 });
 
+describe("events in a folder that is slow to scan", () => {
+  const SCAN_MS = 200;
+  let scans = 0;
+
+  /** From now on listing a folder takes `ms`, and `scans` counts the scans that start. */
+  function slowListings(ms: number): void {
+    const readdir = fs.readdir.bind(fs);
+    scans = 0;
+    fs.readdir = async (dir) => {
+      if (dir === ROOT) scans += 1;
+      if (ms > 0) await new Promise<void>((resolve) => clock.setTimeout(resolve, ms));
+      return readdir(dir);
+    };
+  }
+
+  /** A watched tree of 10 folders whose scan takes `scanMs`. */
+  async function startTree(scanMs: number, options: Partial<FolderWatcherOptions> = {}): Promise<FolderWatcher> {
+    for (let i = 0; i < 9; i++) fs.write(at(`Show ${i}`, "Old.mkv"), 10);
+    const watcher = create({ settleMs: 600_000, ...options });
+    await watcher.start();
+    slowListings(scanMs / 10);
+    return watcher;
+  }
+
+  /** A file changes five times a second for `ms`. Returns how many scans started. */
+  async function keepBusy(ms: number): Promise<number> {
+    const busy = fs.write(at("Show 0", "Busy.mkv.part"), 1);
+    scans = 0;
+    for (let t = 0; t < ms; t += 200) {
+      fs.append(busy, 1);
+      fs.fire(busy);
+      await clock.advance(200);
+    }
+    return scans;
+  }
+
+  it("scans a fast folder half a second after an event, as often as events come", async () => {
+    const watcher = await startTree(20);
+    expect(await keepBusy(60_000)).toBeGreaterThan(80);
+    watcher.stop();
+  });
+
+  it("spaces scans by what they cost while events keep coming", async () => {
+    const watcher = await startTree(SCAN_MS);
+    // One every 4.2 seconds (it was about 85).
+    const count = await keepBusy(60_000);
+    expect(count).toBeGreaterThanOrEqual(13);
+    expect(count).toBeLessThanOrEqual(16);
+    watcher.stop();
+  });
+
+  it("never waits more than five seconds between scans", async () => {
+    const watcher = await startTree(3_000);
+    // One every 8 seconds: 3 to scan, 5 to wait.
+    expect(await keepBusy(80_000)).toBeGreaterThanOrEqual(10);
+    watcher.stop();
+  });
+
+  it("scans half a second after an event that follows a quiet time", async () => {
+    const watcher = await startTree(SCAN_MS);
+    await keepBusy(10_000);
+    await clock.advance(10_000);
+    const file = fs.write(at("Show 1", "New.mkv"), 1);
+    fs.fire(file);
+    await clock.advance(500 + SCAN_MS);
+    expect(ofType("arriving").map((e) => e.path)).toEqual([file]);
+    watcher.stop();
+  });
+
+  it("finds a file whose event was lost at the next event-driven scan", async () => {
+    const watcher = await startTree(SCAN_MS);
+    await keepBusy(10_000);
+    const lost = fs.write(at("Show 1", "Lost.mkv"), 1);
+    await keepBusy(5_000);
+    expect(ofType("arriving").map((e) => e.path)).toEqual([lost]);
+    watcher.stop();
+  });
+
+  it("scans again after an event that came during a scan", async () => {
+    const watcher = await startTree(SCAN_MS, { rescanMs: 600_000 });
+    fs.fire(at("Show 0"));
+    await clock.advance(500 + SCAN_MS - 10); // every folder but the last is listed
+    const file = fs.write(at("Show 1", "New.mkv"), 1);
+    fs.fire(file);
+    await clock.advance(500);
+    expect(ofType("arriving")).toEqual([]);
+    await clock.advance(5_000);
+    expect(ofType("arriving").map((e) => e.path)).toEqual([file]);
+    watcher.stop();
+  });
+
+  it("does not wait longer when the clock is set back", async () => {
+    let offset = 0;
+    const shifted = {
+      now: () => clock.now() + offset,
+      setTimeout: (fn: () => void, ms: number) => clock.setTimeout(fn, ms),
+      clearTimeout: (handle: unknown) => clock.clearTimeout(handle),
+    };
+    const watcher = await startTree(SCAN_MS, { clock: shifted, rescanMs: 600_000 });
+    fs.fire(at("Show 0"));
+    await clock.advance(1_000);
+    offset = -3_600_000;
+    const file = fs.write(at("Show 1", "New.mkv"), 1);
+    fs.fire(file);
+    await clock.advance(5_000);
+    expect(ofType("arriving").map((e) => e.path)).toEqual([file]);
+    watcher.stop();
+  });
+
+  /**
+   * Random changes to a small tree, a third of their events lost. Returns
+   * what the watcher knew after each round and which files it handed on.
+   */
+  async function simulate(seed: number, listingMs: number) {
+    clock = new FakeClock();
+    fs = new MemoryFs(clock);
+    fs.mkdir(ROOT);
+    events = [];
+    ready = [];
+    let state = seed;
+    const rnd = (n: number) => {
+      state = (Math.imul(state, 1_103_515_245) + 12_345) >>> 0;
+      return Math.floor((state / 2 ** 32) * n);
+    };
+    const pick = <T,>(items: readonly T[]) => items[rnd(items.length)]!;
+    const FOLDERS = ["A", "B", "Am\u00e9lie", ".hidden", "Movies"];
+    const SUFFIXES = [".mkv", ".mkv", ".mkv.part", ".txt"];
+    for (let i = 0; i < 12; i++) fs.write(at(pick(FOLDERS), pick(FOLDERS), `${i}.mkv`), 1);
+    const watcher = create({ settleMs: 30_000, excludedFolders: [at("Movies")] });
+    await watcher.start();
+    slowListings(listingMs);
+    let id = 100;
+    const event = (p: string) => {
+      if (rnd(3) > 0) fs.fire(p);
+    };
+    const rounds: unknown[] = [];
+    for (let round = 0; round < 12; round++) {
+      for (let k = 0; k < 8; k++) {
+        const dir = pick([...fs.dirs].filter((d) => d === ROOT || d.startsWith(ROOT + path.sep)));
+        const file = pick([...fs.files.keys()]);
+        const op = rnd(6);
+        if (op <= 1) {
+          event(fs.write(path.join(dir, `${id++}${pick(SUFFIXES)}`), 1));
+        } else if (op === 2) {
+          event(fs.write(path.join(dir, `${pick(FOLDERS)} ${id++}`, pick(FOLDERS), `${id++}.mkv`), 1));
+        } else if (op === 3 && file?.endsWith(".part")) {
+          fs.rename(file, file.slice(0, -".part".length));
+          event(file);
+        } else if (op === 4 && dir !== ROOT) {
+          fs.renameDir(dir, at(`Moved ${id++}`));
+          event(dir);
+        } else if (op === 5 && dir !== ROOT) {
+          fs.removeDir(dir);
+          event(dir);
+        }
+        await clock.advance(rnd(1_500));
+      }
+      fs.fire(ROOT); // one more event, then at most one gap and one scan
+      await clock.advance(8_000);
+      rounds.push({ existing: watcher.counts().existing, temporary: watcher.counts().temporary });
+    }
+    await clock.advance(80_000);
+    const present = readyPaths().filter((p) => fs.files.has(p));
+    const expected = [...fs.files.keys()].filter((p) => {
+      const folders = path.relative(ROOT, path.dirname(p)).split(path.sep);
+      return p.endsWith(".mkv") && !folders.some((f) => f.startsWith(".")) && folders[0] !== "Movies";
+    });
+    // Not `queued`: a file handed on and then moved stays queued under its old path.
+    const { arriving, temporary, existing } = watcher.counts();
+    const counts = { arriving, temporary, existing };
+    watcher.stop();
+    return { rounds, present: [...new Set(present)].sort(), counts, scans, expected: expected.length };
+  }
+
+  it("hands on the same files as with fast scans, whatever happens to the tree and though events are lost", async () => {
+    let slowScans = 0;
+    let fastScans = 0;
+    let handedOn = 0;
+    for (let seed = 1; seed <= 25; seed++) {
+      const slow = await simulate(seed, 20);
+      const fast = await simulate(seed, 0);
+      expect([slow.rounds, slow.present, slow.counts], `seed ${seed}`).toEqual([fast.rounds, fast.present, fast.counts]);
+      expect(slow.present.length + slow.counts.existing, `seed ${seed}`).toBe(slow.expected);
+      slowScans += slow.scans;
+      fastScans += fast.scans;
+      handedOn += slow.present.length;
+    }
+    expect(slowScans).toBeLessThan(fastScans * 0.8); // the comparison is not between two equal schedules
+    expect(handedOn).toBeGreaterThan(100);
+  }, 30_000);
+});
+
 describe("normalizeWatchFolders", () => {
   it("drops duplicates and folders inside another watched folder", () => {
     const a = path.resolve("/a");

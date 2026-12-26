@@ -155,6 +155,24 @@ export class MemoryFs implements WatchFileSystem {
     for (const p of [...this.dirs]) if (inside(p)) this.dirs.delete(p);
   }
 
+  /** Move or rename a folder with everything in it. */
+  renameDir(from: string, to: string): void {
+    const a = this.norm(from);
+    const b = this.norm(to);
+    const inside = (p: string) => p === a || p.startsWith(a + path.sep);
+    this.mkdir(path.dirname(b));
+    for (const p of [...this.dirs]) {
+      if (!inside(p)) continue;
+      this.dirs.delete(p);
+      this.dirs.add(b + p.slice(a.length));
+    }
+    for (const [p, f] of [...this.files]) {
+      if (!inside(p)) continue;
+      this.files.delete(p);
+      this.files.set(b + p.slice(a.length), f);
+    }
+  }
+
   /** Simulate a file-system event for watchers of `dir` (or a folder above it). */
   fire(p: string): void {
     const full = this.norm(p);
