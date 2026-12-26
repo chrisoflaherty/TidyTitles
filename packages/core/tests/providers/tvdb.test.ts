@@ -1,7 +1,12 @@
+import { rmSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { AuthenticationError, ProviderError, RateLimitError } from "../../src/errors";
+import type { FetchFn } from "../../src/providers/base";
+import { cacheKey, type APICache } from "../../src/providers/cache";
 import { TVDBClient } from "../../src/providers/tvdb";
-import { mockFetch, queryOf, type Route } from "./mock-fetch";
+import type { QueryParams } from "../../src/providers/util";
+import { mockFetch, queryOf, type MockReply, type Route } from "./mock-fetch";
 import { testCache } from "./test-cache";
 
 const API_KEY = "test-tvdb-key";
@@ -357,5 +362,121 @@ describe("TVDBClient caching", () => {
     expect(second).toEqual(first);
     expect(requests.filter((r) => r.url.pathname === "/v4/search")).toHaveLength(1);
     expect(cache.get("tvdb", "/search", { query: "Breaking Bad", type: "series" })).toEqual(SEARCH);
+  });
+});
+
+describe("TVDBClient cache before login", () => {
+  const LOGIN_PATH = "/v4/login";
+  const SHOW = {
+    data: { id: 7, name: "Original", originalLanguage: "jpn", nameTranslations: ["jpn", "deu"] },
+  };
+  const LISTING = {
+    data: { episodes: [1, 2].map((n) => ({ id: n, seasonNumber: 1, number: n, name: `Original ${n}`, nameTranslations: ["jpn", "deu"] })) },
+  };
+  const routes = (): Route[] => [
+    LOGIN,
+    { path: "/v4/search", reply: { json: { data: [{ tvdb_id: "7", name: "Original" }] } } },
+    { path: "/v4/series/7", reply: { json: SHOW } },
+    { path: "/v4/series/7/translations/deu", reply: { json: { data: { name: "Deutsch" } } } },
+    { path: "/v4/series/7/episodes/official", reply: { json: LISTING } },
+    { path: "/v4/series/7/episodes/official/deu", reply: { json: { data: { episodes: [{ id: 1, name: "Eins" }, { id: 2, name: "Zwei" }] } } } },
+  ];
+  /** Look up both episodes; every run gets a new client, as every fetch does. */
+  const lookUp = async (fetch: FetchFn, cache: APICache, apiKey = API_KEY) => {
+    const client = new TVDBClient({ apiKey, fetch, cache, language: "de-DE" });
+    return Promise.all(
+      [1, 2].map(async (n) => {
+        const [show] = await client.searchShow("Original");
+        return client.getEpisode(show!.id, 1, n);
+      }),
+    );
+  };
+  const drop = (cache: APICache, endpoint: string, params: QueryParams) =>
+    rmSync(path.join(cache.cacheDir, `${cacheKey("tvdb", endpoint, params)}.json`));
+  /** Every entry a lookup reads. */
+  const ENTRIES: Array<[string, QueryParams]> = [
+    ["/search", { query: "Original", type: "series" }],
+    ["/series/7", {}],
+    ["/series/7/translations/deu", {}],
+    ["/series/7/episodes/official", { page: 0, season: 1 }],
+    ["/series/7/episodes/official/deu", { page: 0 }],
+  ];
+  const filled = async () => {
+    const cache = testCache();
+    const first = await lookUp(mockFetch(routes()).fetch, cache);
+    expect(first.map((e) => [e?.show.title, e?.title])).toEqual([["Deutsch", "Eins"], ["Deutsch", "Zwei"]]);
+    return { cache, first };
+  };
+  const FAILED_LOGINS: Array<[string, MockReply, typeof ProviderError, string]> = [
+    ["a rejected key", { status: 401 }, AuthenticationError, "Invalid TVDB API key"],
+    ["a server error", { status: 500 }, ProviderError, "TVDB authentication failed: 500"],
+    ["no connection", new TypeError("fetch failed"), ProviderError, "TVDB request failed: "],
+  ];
+
+  it("sends no request at all, not even a login, when everything is cached", async () => {
+    const { cache, first } = await filled();
+    const again = mockFetch(routes());
+    expect(await lookUp(again.fetch, cache)).toEqual(first);
+    expect(again.requests).toHaveLength(0);
+  });
+
+  it.each(ENTRIES)("logs in once and sends one request when only %s is missing", async (endpoint, params) => {
+    const { cache, first } = await filled();
+    drop(cache, endpoint, params);
+    const again = mockFetch(routes());
+    expect(await lookUp(again.fetch, cache)).toEqual(first);
+    expect(again.requests.map((r) => r.url.pathname)).toEqual([LOGIN_PATH, `/v4${endpoint}`]);
+    expect(again.requests[1]?.headers.authorization).toBe("Bearer tok-123");
+  });
+
+  it.each(FAILED_LOGINS)("uses cached results with %s", async (_name, reply) => {
+    const { cache, first } = await filled();
+    const { fetch, requests } = mockFetch([{ method: "POST", path: LOGIN_PATH, reply }]);
+    expect(await lookUp(fetch, cache, "bad")).toEqual(first);
+    expect(requests).toHaveLength(0);
+  });
+
+  describe.each(FAILED_LOGINS)("with %s", (_name, reply, type, message) => {
+    const failing = () => mockFetch([{ method: "POST", path: LOGIN_PATH, reply }, ...routes()]);
+    const check = async (cache: APICache) => {
+      const { fetch, requests } = failing();
+      const error = await lookUp(fetch, cache, "bad").catch((e: unknown) => e);
+      expect((error as Error).constructor).toBe(type);
+      expect((error as Error).message).toContain(message);
+      expect(requests.every((r) => r.url.pathname === LOGIN_PATH)).toBe(true);
+    };
+
+    it("reports the login error with an empty cache", () => check(testCache()));
+
+    // Never "episode not found", and never the untranslated name.
+    it.each(ENTRIES)("reports the login error when only %s is missing", async (endpoint, params) => {
+      const { cache } = await filled();
+      drop(cache, endpoint, params);
+      await check(cache);
+    });
+  });
+
+  it("logs in again in the next run after a token expired", async () => {
+    const cache = testCache();
+    let n = 0;
+    const { fetch, requests } = mockFetch([
+      { method: "POST", path: LOGIN_PATH, reply: () => ({ json: { data: { token: `tok-${++n}` } } }) },
+      {
+        path: "/v4/search",
+        reply: (request) => (request.headers.authorization === "Bearer tok-1" ? { status: 401 } : { json: SEARCH }),
+      },
+    ]);
+    await expect(new TVDBClient({ apiKey: API_KEY, fetch, cache }).searchShow("x")).rejects.toThrow(
+      "TVDB token expired or invalid",
+    );
+    await expect(new TVDBClient({ apiKey: API_KEY, fetch, cache }).searchShow("x")).resolves.toHaveLength(3);
+    expect(requests.filter((r) => r.url.pathname === LOGIN_PATH)).toHaveLength(2);
+  });
+
+  it("authenticate() still logs in when everything is cached", async () => {
+    const { cache } = await filled();
+    const { fetch, requests } = mockFetch([{ method: "POST", path: LOGIN_PATH, reply: { status: 401 } }]);
+    await expect(new TVDBClient({ apiKey: "bad", fetch, cache }).authenticate()).rejects.toThrow(AuthenticationError);
+    expect(requests).toHaveLength(1);
   });
 });
