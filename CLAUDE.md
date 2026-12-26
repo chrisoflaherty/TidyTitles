@@ -149,6 +149,7 @@ Full list with examples: `templateFields.ts` (kept equal to `TemplateEngine.VALI
 - CLI: "Search with different words..." in the selection callback (terminal only, not with `--auto-select`); a pick outside the original options and the no-match searches are applied after the lookup through `PlanCorrector`. The callback's third argument gives the file's path.
 - A typed name that already exists on disk is refused whatever the conflict strategy (and marked `would_overwrite` when a re-plan puts it there).
 - Saving settings re-plans with the same matches (`RenameSession.replan`) when only settings in `REPLAN_SETTINGS` (`apps/desktop/src/main/settingsChange.ts`) changed; anything else, a failed lookup, or a changed music file drops the plan. An unusable output folder leaves no plan but keeps the matches. A new setting must be classified in `settingsChange.test.ts`.
+- Undoing the rename in the list re-plans it the same way (`AppController.planUndone`), but only when every file of it is back under its old name and nothing that affects lookups changed; otherwise there is no plan.
 
 ## Watch Folders
 
