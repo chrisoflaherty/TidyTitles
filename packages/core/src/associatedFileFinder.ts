@@ -4,15 +4,32 @@
  * `findAssociatedFiles` lists the media file's folder and checks every name
  * in it, so planning n files in one folder costs n listings of n names. A
  * finder lists each folder once and finds the dotted variants (movie.en.srt)
- * with a prefix search over the sorted names. Results are the same as
- * `findAssociatedFiles`, in the same order (see the test). The listing is
- * taken once per finder, so use one finder per plan.
+ * with a prefix search over the sorted names. The listing also tells which
+ * same-named companions cannot exist, so the disk is asked only about names
+ * that might: asking for every extension is a round trip each on a network
+ * share. Results are the same as `findAssociatedFiles`, in the same order
+ * (see the test). The listing is taken once per finder, so use one finder
+ * per plan.
  */
 
-import { existsSync, statSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { constants, statSync } from "node:fs";
+import { access, readdir } from "node:fs/promises";
 import path from "node:path";
 import { getFileType, pathStem, pathSuffix, type AssociatedFile } from "./associatedFiles";
+
+/**
+ * A key that is equal for any two names a filesystem may treat as the same
+ * file: whatever its case and Unicode normalization rules, they leave the
+ * same ASCII behind. Unrelated names may share a key, so equal keys only mean
+ * "ask the disk".
+ */
+export function coarseNameKey(name: string): string {
+  // Lowercase first: only "ß" expands to "SS", capital "ẞ" does not.
+  return name.normalize("NFKD").toLowerCase().toUpperCase().toLowerCase().replace(/[^\x00-\x7f]+/g, "");
+}
+
+/** Windows and FAT also open a file by a short name (MOVIE~1.SRT) that no listing shows. */
+const SHORT_NAME = /~\d/;
 
 interface FolderIndex {
   /** Names in listing order. */
@@ -20,20 +37,24 @@ interface FolderIndex {
   /** Indexes into `names`, sorted by the names' stems. */
   byStem: number[];
   stems: string[];
+  /** `coarseNameKey` of every name; undefined when the folder cannot be listed and entered. */
+  keys: ReadonlySet<string> | undefined;
 }
 
 async function indexFolder(dir: string): Promise<FolderIndex> {
   let names: string[] = [];
-  if (existsSync(dir)) {
-    try {
-      names = await readdir(dir);
-    } catch {
-      names = [];
-    }
+  let keys: Set<string> | undefined;
+  try {
+    names = await readdir(dir);
+    // A folder that can be listed but not entered fails every question; let it.
+    await access(dir, constants.X_OK);
+    keys = new Set(names.map(coarseNameKey));
+  } catch {
+    // Missing or unreadable: ask the disk about every companion.
   }
   const stems = names.map((name) => pathStem(name));
   const byStem = names.map((_, i) => i).sort((a, b) => (stems[a]! < stems[b]! ? -1 : stems[a]! > stems[b]! ? 1 : a - b));
-  return { names, byStem, stems };
+  return { names, byStem, stems, keys };
 }
 
 export class AssociatedFileFinder {
@@ -54,9 +75,13 @@ export class AssociatedFileFinder {
     const baseName = pathStem(media);
     const parentDir = path.dirname(media);
     const associated: AssociatedFile[] = [];
+    const { names, byStem, stems, keys } = await this.folder(parentDir);
 
     // Files with the same base name (existence follows the filesystem's case rules).
+    const baseKey = coarseNameKey(baseName);
+    const listed = SHORT_NAME.test(baseName) ? undefined : keys;
     for (const ext of extensions) {
+      if (listed && !listed.has(baseKey + ext)) continue;
       const potential = path.join(parentDir, `${baseName}${ext}`);
       if (potential !== media && statSync(potential, { throwIfNoEntry: false })?.isFile()) {
         associated.push({ path: potential, fileType: getFileType(potential) });
@@ -64,7 +89,6 @@ export class AssociatedFileFinder {
     }
 
     // Dotted variants: names whose stem starts with "<baseName>.", in listing order.
-    const { names, byStem, stems } = await this.folder(parentDir);
     const prefix = `${baseName}.`;
     let lo = 0;
     let hi = byStem.length;

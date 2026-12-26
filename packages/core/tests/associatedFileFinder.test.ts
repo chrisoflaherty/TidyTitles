@@ -1,9 +1,15 @@
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { AssociatedFileFinder } from "../src/associatedFileFinder";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AssociatedFileFinder, coarseNameKey } from "../src/associatedFileFinder";
 import { findAssociatedFiles, getExtensionsFromSettings } from "../src/associatedFiles";
+
+vi.mock("node:fs", async (original) => {
+  const fs = await original<typeof import("node:fs")>();
+  return { ...fs, statSync: vi.fn(fs.statSync) };
+});
 
 let dir: string;
 beforeEach(async () => {
@@ -47,6 +53,74 @@ describe("AssociatedFileFinder", () => {
         expect(await finder.find(media, extensions), name).toEqual(await findAssociatedFiles(media, extensions));
       }
     }
+  });
+
+  it("asks the disk only about names that may be in the folder", async () => {
+    for (let i = 1; i <= 20; i++) await writeFile(path.join(dir, `Movie ${i}.mkv`), "");
+    await writeFile(path.join(dir, "Movie 7.srt"), "");
+    await writeFile(path.join(dir, "Movie 8.en.srt"), "");
+    const finder = new AssociatedFileFinder();
+    vi.mocked(statSync).mockClear();
+    const found: string[] = [];
+    for (let i = 1; i <= 20; i++) {
+      const files = await finder.find(path.join(dir, `Movie ${i}.mkv`), getExtensionsFromSettings());
+      found.push(...files.map((f) => path.basename(f.path)));
+    }
+    expect(found).toEqual(["Movie 7.srt", "Movie 8.en.srt"]);
+    expect(statSync).toHaveBeenCalledTimes(2);
+  });
+
+  it("follows the filesystem's own rules for case, Unicode form, and links", async () => {
+    const names = [
+      "The Matrix.mkv", "the matrix.SRT", "Am\u00e9lie.mkv", "AME\u0301LIE.nfo", "\u212Aelvin.mkv", "kelvin.srt",
+      "Stra\u00dfe.mkv", "STRASSE.srt", "\u6620\u753b.mkv", "\u5225.srt", "\ud55c\uae00.mkv", "\ud55c\uae00.srt".normalize("NFD"),
+      "Zero\u200dw.mkv", "Zerow.srt", "Linked.mkv", "Broken.mkv",
+    ];
+    for (const name of names) await writeFile(path.join(dir, name), "");
+    if (process.platform !== "win32") {
+      await symlink("kelvin.srt", path.join(dir, "Linked.srt"));
+      await symlink("missing", path.join(dir, "Broken.srt"));
+    }
+    const finder = new AssociatedFileFinder();
+    for (const name of names.filter((n) => n.endsWith(".mkv"))) {
+      const media = path.join(dir, name);
+      const extensions = getExtensionsFromSettings();
+      expect(await finder.find(media, extensions), name).toEqual(await findAssociatedFiles(media, extensions));
+    }
+  });
+
+  it("asks about every extension when the listing cannot rule a name out", async () => {
+    await writeFile(path.join(dir, "MOVIE~1.mkv"), "");
+    const extensions = getExtensionsFromSettings();
+    vi.mocked(statSync).mockClear();
+    // A short name is never listed; a folder that cannot be listed says nothing.
+    await new AssociatedFileFinder().find(path.join(dir, "MOVIE~1.mkv"), extensions);
+    expect(statSync).toHaveBeenCalledTimes(extensions.size);
+    vi.mocked(statSync).mockClear();
+    await new AssociatedFileFinder().find(path.join(dir, "missing", "x.mkv"), extensions);
+    expect(statSync).toHaveBeenCalledTimes(extensions.size);
+  });
+
+  it.skipIf(process.platform === "win32" || process.getuid?.() === 0)("fails as findAssociatedFiles does in a folder it may not enter", async () => {
+    const media = path.join(dir, "Movie.mkv");
+    await writeFile(media, "");
+    await chmod(dir, 0o400);
+    try {
+      await expect(findAssociatedFiles(media)).rejects.toMatchObject({ code: "EACCES" });
+      await expect(new AssociatedFileFinder().find(media, getExtensionsFromSettings())).rejects.toMatchObject({ code: "EACCES" });
+    } finally {
+      await chmod(dir, 0o700);
+    }
+  });
+
+  it("gives names that differ only in case or Unicode form the same key", () => {
+    for (const [a, b] of [
+      ["MOVIE.SRT", "movie.srt"], ["\u00e9.srt", "E\u0301.srt"], ["\u212a", "k"], ["\u017f", "S"], ["\u00df", "SS"], ["\u1e9e", "\u00df"],
+      ["\ufb01ne", "FINE"], ["\u0130", "i"], ["a\u200db", "ab"], ["\u10a0", "\u10d0"],
+    ] as const) {
+      expect(coarseNameKey(a), a).toBe(coarseNameKey(b));
+    }
+    expect(coarseNameKey("Movie 1.srt")).not.toBe(coarseNameKey("Movie 2.srt"));
   });
 
   it("returns nothing for a folder that does not exist", async () => {

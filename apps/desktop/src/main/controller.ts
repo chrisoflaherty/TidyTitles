@@ -115,14 +115,6 @@ interface PendingSelection {
 
 const COLLATOR = new Intl.Collator("en-US", { numeric: true, sensitivity: "base" });
 
-function realKey(file: string): string {
-  try {
-    return realpathSync(file);
-  } catch {
-    return path.resolve(file);
-  }
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -175,6 +167,12 @@ export class AppController {
   };
   private lastRename: LastRenameInfo | null = null;
   private status: StatusMessage = { text: "Ready", tone: "info" };
+  /**
+   * Paths seen to be their own real path. Adding files does not resolve them
+   * again (a round trip each on a network share). Paths through a symbolic
+   * link stay out, because the link can be pointed elsewhere.
+   */
+  private readonly linkFree = new Set<string>();
   /** Corrects the current plan (set by a successful fetch). */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
@@ -300,10 +298,10 @@ export class AppController {
         mediaType: forceTypeForChoice(this.options.mediaType),
         filterExplicitFiles,
       });
-      const seen = new Set(this.files.map((f) => realKey(f.path)));
+      const seen = new Set(this.files.map((f) => (this.linkFree.has(f.path) ? f.path : this.realKey(f.path))));
       let added = 0;
       for (const file of found) {
-        const key = realKey(file);
+        const key = this.realKey(file);
         if (seen.has(key)) continue;
         seen.add(key);
         this.files.push(this.makeEntry(file));
@@ -323,6 +321,18 @@ export class AppController {
     } finally {
       this.busy = null;
       this.emitState();
+    }
+  }
+
+  /** The real path of a file, by which the list is kept free of duplicates. */
+  private realKey(file: string): string {
+    try {
+      const real = realpathSync(file);
+      if (real === file) this.linkFree.add(file);
+      else this.linkFree.delete(file);
+      return real;
+    } catch {
+      return path.resolve(file);
     }
   }
 
@@ -357,6 +367,7 @@ export class AppController {
   clearFiles(): void {
     if (this.busy) return;
     this.files = [];
+    this.linkFree.clear();
     this.resetPlan();
     this.setStatus("File list cleared");
     this.emitState();
