@@ -14,6 +14,17 @@ export class ParsingError extends FileRenamerError {}
 /** Error from an external API provider. */
 export class ProviderError extends FileRenamerError {}
 
+/**
+ * No answer from an API provider: timeout, DNS, refused or lost connection.
+ * It keeps the name "ProviderError", which `LookupErrorInfo.name` carries.
+ */
+export class ConnectionError extends ProviderError {
+  constructor(message?: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "ProviderError";
+  }
+}
+
 /** Authentication failed with an API provider. */
 export class AuthenticationError extends ProviderError {}
 

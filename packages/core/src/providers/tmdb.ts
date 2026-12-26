@@ -3,6 +3,7 @@
 import { DEFAULT_EPISODE_ORDER, type EpisodeOrder } from "../episodeOrder";
 import {
   AuthenticationError,
+  ConnectionError,
   EpisodeOrderUnavailableError,
   ProviderError,
   RateLimitError,
@@ -16,6 +17,7 @@ import {
   type Movie,
   type TVShow,
 } from "../models";
+import { ConnectionBreaker, type ConnectionBreakerOptions } from "./breaker";
 import type { FetchFn, MovieProvider, TVProvider } from "./base";
 import { RunMemo } from "./memo";
 import {
@@ -58,6 +60,8 @@ export interface TMDBClientOptions {
   fetch?: FetchFn;
   /** Per-request timeout in milliseconds (default 30,000). */
   timeoutMs?: number;
+  /** When to stop waiting for a server that cannot be reached (see `ConnectionBreaker`). */
+  breaker?: ConnectionBreakerOptions;
   /** Retries for HTTP 429 (default: 2 retries, honoring `Retry-After` up to 10 s). */
   rateLimitRetry?: RateLimitRetryOptions;
   /**
@@ -91,7 +95,7 @@ export class TMDBClient implements MovieProvider, TVProvider {
     this.cache = options.cache;
     this.language = options.language ?? DEFAULT_METADATA_LANGUAGE;
     this.episodeOrder = options.episodeOrder ?? DEFAULT_EPISODE_ORDER;
-    this.fetchFn = options.fetch ?? globalThis.fetch;
+    this.fetchFn = new ConnectionBreaker(options.breaker).wrap(options.fetch ?? globalThis.fetch);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.rateLimitRetry = options.rateLimitRetry ?? {};
     this.usesBearerToken = options.apiKey.length > 50;
@@ -192,7 +196,7 @@ export class TMDBClient implements MovieProvider, TVProvider {
     });
   }
 
-  /** Get TV show details by ID, or `undefined` if the request fails. */
+  /** Get TV show details by ID, or `undefined` if the server refuses the request. */
   async getShow(showId: number): Promise<TVShow | undefined> {
     const localized = await this.showDetails(showId, this.language);
     if (!localized) return undefined;
@@ -222,8 +226,8 @@ export class TMDBClient implements MovieProvider, TVProvider {
   /**
    * Get episode details in the configured order. Fetches the show, then
    * the season (once per run, shared by its episodes), and picks the
-   * episode. Returns `undefined` if the show or season request fails or the
-   * season has no such episode.
+   * episode. Returns `undefined` if the server refuses the show or season,
+   * or the season has no such episode.
    *
    * DVD order maps the numbers through the show's DVD episode group;
    * absolute order reads the episode number as the absolute number (season
@@ -444,10 +448,13 @@ export class TMDBClient implements MovieProvider, TVProvider {
     return this.details(`/tv/${showId}`, language);
   }
 
-  /** Allow the memo to evict failures before converting them to a missing detail. */
+  /**
+   * Allow the memo to evict failures before converting them to a missing
+   * detail. A lost connection stays an error: it says nothing about the show.
+   */
   private details(endpoint: string, language: string): Promise<JsonObject | undefined> {
     return this.memo.run(`${endpoint}:${language}`, () => this.request(endpoint, {}, language)).catch((error) => {
-      if (error instanceof ProviderError) return undefined;
+      if (error instanceof ProviderError && !(error instanceof ConnectionError)) return undefined;
       throw error;
     });
   }

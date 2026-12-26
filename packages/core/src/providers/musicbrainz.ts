@@ -15,6 +15,7 @@ import {
   type Artist,
   type Track,
 } from "../models";
+import { ConnectionBreaker, type ConnectionBreakerOptions } from "./breaker";
 import type { FetchFn, MusicProvider } from "./base";
 import {
   buildUrl,
@@ -46,6 +47,8 @@ export interface MusicBrainzClientOptions {
   fetch?: FetchFn;
   /** Per-request timeout in milliseconds (default 30,000). */
   timeoutMs?: number;
+  /** When to stop waiting for a server that cannot be reached (see `ConnectionBreaker`). */
+  breaker?: ConnectionBreakerOptions;
 }
 
 /**
@@ -83,8 +86,22 @@ export class MusicBrainzClient implements MusicProvider {
   constructor(options: MusicBrainzClientOptions = {}) {
     this.cache = options.cache;
     this.rateLimitDelayMs = options.rateLimitDelayMs ?? 1000;
-    this.fetchFn = options.fetch ?? globalThis.fetch;
-    this.lastRequest = sharedRequestTime(this.fetchFn);
+    const send = options.fetch ?? globalThis.fetch;
+    // Keyed on the app's own `fetch`, not on this client's wrapper around it.
+    this.lastRequest = sharedRequestTime(send);
+    // Inside the breaker, so only requests that were really sent are spaced.
+    this.fetchFn = new ConnectionBreaker(options.breaker).wrap(async (input, init) => {
+      this.lastRequest.at = Date.now();
+      try {
+        return await send(input, init);
+      } finally {
+        // Python only recorded the time after a response; also record it
+        // after a network failure. That keeps a retry loop from hammering
+        // the server, and a short drop from failing the whole library: at
+        // one file per second it costs only the files it lasts for.
+        this.lastRequest.at = Date.now();
+      }
+    });
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
@@ -119,27 +136,19 @@ export class MusicBrainzClient implements MusicProvider {
       return requireObject(cached, LABEL, "cached response");
     }
 
-    let response: Response;
-    this.lastRequest.at = Date.now();
-    try {
-      response = await sendRequest(
-        this.fetchFn,
-        buildUrl(MusicBrainzClient.BASE_URL, endpoint, query),
-        {
-          method: "GET",
-          headers: {
-            "User-Agent": MusicBrainzClient.USER_AGENT,
-            Accept: "application/json",
-          },
+    const response = await sendRequest(
+      this.fetchFn,
+      buildUrl(MusicBrainzClient.BASE_URL, endpoint, query),
+      {
+        method: "GET",
+        headers: {
+          "User-Agent": MusicBrainzClient.USER_AGENT,
+          Accept: "application/json",
         },
-        LABEL,
-        this.timeoutMs,
-      );
-    } finally {
-      // Python only recorded the time after a response; also record it after
-      // a network failure so a retry loop cannot hammer the server.
-      this.lastRequest.at = Date.now();
-    }
+      },
+      LABEL,
+      this.timeoutMs,
+    );
 
     if (response.status === 503) {
       throw new RateLimitError("MusicBrainz rate limit exceeded. Please wait.");
