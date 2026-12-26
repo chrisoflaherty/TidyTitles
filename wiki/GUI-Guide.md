@@ -98,9 +98,13 @@ Each match shows its title and year, and details such as the release date, netwo
 
 - **Select** (or Enter, or double-click a match) uses the selected match.
 - **Skip This File** (or Esc) leaves the file unchanged; it is marked **No match**.
-- **Cancel All** stops the whole fetch.
+- **Cancel All** stops the whole fetch. The next one goes on where you stopped: it asks your last answered question again, in case that answer was wrong, and then the remaining ones.
 
-You are asked each question once per fetch. When later files produce the same list of matches (every episode of one show, or two copies of a movie), your answer, or your skip, is applied to them too. For music, once you pick a track, other files in the same folder take the match on the same album without asking. Click **Fetch Metadata** again to be asked afresh.
+You are asked each question once per fetch. When later files produce the same list of matches (every episode of one show, or two copies of a movie), your answer, or your skip, is applied to them too. For music, once you pick a track, other files in the same folder take the match on the same album without asking.
+
+Your answers also survive an interruption: after a canceled fetch, lookups that failed, or a changed Type, setting, or list, **Fetch Metadata** asks only what you have not answered yet. A question is asked again when any of its matches, the metadata language, or the episode order is different. Answers are never saved: they are gone when you rename the files or quit.
+
+**To be asked again:** click **Fetch Metadata** on a list that has just been fetched, and every question starts over. If the fetch was canceled or some lookups failed, click **Clear** and add the files again. The status bar says which one applies whenever earlier answers are used or kept. For a single file, use **Change Match…**, or remove it and add it again.
 
 If none of the matches is right, skip the file and fix it afterward with **Change Match…** (see [Fix a match or a name](#fix-a-match-or-a-name)).
 
