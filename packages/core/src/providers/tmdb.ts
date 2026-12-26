@@ -44,8 +44,8 @@ import {
 
 const LABEL = "TMDB";
 
-/** Most sub-requests TMDB accepts in one `append_to_response`. */
-export const TMDB_MAX_APPENDED = 20;
+/** Most seasons in one request. TMDB accepts 20 parts in `append_to_response`; half keeps responses smaller. */
+export const TMDB_MAX_APPENDED = 10;
 
 export interface TMDBClientOptions {
   /**
@@ -91,9 +91,9 @@ export class TMDBClient implements MovieProvider, TVProvider {
   private readonly memo = new RunMemo();
   /** Seasons being collected for one request, by show and language (see `appendedSeason`). */
   private readonly seasonBatches = new Map<string, SeasonBatch>();
-  /** Seasons appended once (whatever came back), so a failing one costs no further batches. */
-  private readonly appendedOnce = new Set<string>();
-  /** Off once a response came back without any of the seasons asked for. */
+  /** By language: whether a season that came in a batch equaled the same season requested alone. */
+  private readonly batchesProven = new Map<string, Promise<boolean>>();
+  /** Off for the rest of the run after any batch that failed or was not exactly as expected. */
   private appendSeasons = true;
   readonly episodeOrder: EpisodeOrder;
   /** True when the key is a v4 bearer token (those are 200+ characters). */
@@ -472,9 +472,12 @@ export class TMDBClient implements MovieProvider, TVProvider {
    * A season from the cache, or fetched together with the other seasons of
    * the show that are asked for at the same moment: one show request with
    * `append_to_response=season/1,season/2`. Each season is cached under its
-   * own endpoint, as if requested alone. `undefined` when no other season is
-   * wanted, or the response does not carry a usable one: the caller then
-   * requests the season itself.
+   * own endpoint, as if requested alone. `undefined` when the caller should
+   * request the season itself: no other season is wanted, the show does not
+   * list it, or batches are off.
+   *
+   * TMDB documents `append_to_response` but not its use for seasons, so every
+   * run checks it: see `provenBatch`.
    */
   private async appendedSeason(
     showId: number,
@@ -484,50 +487,96 @@ export class TMDBClient implements MovieProvider, TVProvider {
     const endpoint = `/tv/${showId}/season/${season}`;
     const query = this.queryFor({}, language);
     const cached = this.cached(endpoint, query);
-    const request = requestKey(endpoint, query);
-    if (cached || !this.appendSeasons || this.appendedOnce.has(request)) return cached;
+    if (cached || !this.appendSeasons) return cached;
+
+    const show = await this.showDetails(showId, this.language);
+    const listed = Array.isArray(show?.seasons)
+      ? show.seasons.filter(isRecord).find((s) => s.season_number === season)
+      : undefined;
+    if (!listed) return undefined;
 
     const key = `${showId}:${language}`;
     let batch = this.seasonBatches.get(key);
     if (!batch) {
-      const seasons: number[] = [];
+      const seasons: SeasonBatch["seasons"] = new Map();
       batch = { seasons, response: this.sendSeasonBatch(key, showId, seasons, language) };
       this.seasonBatches.set(key, batch);
     }
-    batch.seasons.push(season);
+    batch.seasons.set(season, optionalNumber(listed.episode_count) ?? 0);
     // A full request goes out without waiting for more; the next season starts another.
-    if (batch.seasons.length >= TMDB_MAX_APPENDED) this.seasonBatches.delete(key);
+    if (batch.seasons.size >= TMDB_MAX_APPENDED) this.seasonBatches.delete(key);
 
-    this.appendedOnce.add(request);
-    const data = (await batch.response)?.[`season/${season}`];
-    if (!isSeason(data, season)) return undefined;
-    this.cache?.set(TMDBClient.PROVIDER_NAME, endpoint, query, data);
+    const data = (await batch.response)?.get(season);
+    if (data) this.cache?.set(TMDBClient.PROVIDER_NAME, endpoint, query, data);
     return data;
   }
 
-  /** Request the seasons collected by the end of this turn; `undefined` for fewer than two, or on failure. */
+  /** Request the seasons collected by the end of this turn; `undefined` for fewer than two, or when batches are off. */
   private async sendSeasonBatch(
     key: string,
     showId: number,
-    seasons: number[],
+    seasons: SeasonBatch["seasons"],
     language: string,
-  ): Promise<JsonObject | undefined> {
+  ): Promise<Map<number, JsonObject> | undefined> {
     // The files of a show continue together once its details arrive.
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (this.seasonBatches.get(key)?.seasons === seasons) this.seasonBatches.delete(key);
-    if (seasons.length < 2) return undefined;
+    if (seasons.size < 2) return undefined;
 
-    const append = seasons.map((n) => `season/${n}`).join(",");
+    const proven = this.batchesProven.get(language);
+    if (!proven) {
+      const first = this.provenBatch(showId, seasons, language);
+      this.batchesProven.set(language, first.then(() => this.appendSeasons, () => false));
+      return first;
+    }
+    return (await proven) && this.appendSeasons ? this.requestSeasons(showId, seasons, language) : undefined;
+  }
+
+  /**
+   * The first batch in a language, checked against one of its seasons
+   * requested alone. Other batches wait for the outcome. If they differ,
+   * only the season requested alone is used.
+   */
+  private async provenBatch(
+    showId: number,
+    seasons: SeasonBatch["seasons"],
+    language: string,
+  ): Promise<Map<number, JsonObject> | undefined> {
+    const season = [...seasons.keys()][0]!;
+    const [batch, alone] = await Promise.all([
+      this.requestSeasons(showId, seasons, language),
+      this.request(`/tv/${showId}/season/${season}`, {}, language).catch((error: unknown) => {
+        if (error instanceof ProviderError) return undefined;
+        throw error;
+      }),
+    ]);
+    if (batch && alone && usedFields(batch.get(season)!) === usedFields(alone)) return batch;
+    this.appendSeasons = false;
+    return alone && new Map([[season, alone]]);
+  }
+
+  /** Request the show with `seasons` appended. Unless every one is complete, `undefined`, and no more batches. */
+  private async requestSeasons(
+    showId: number,
+    seasons: SeasonBatch["seasons"],
+    language: string,
+  ): Promise<Map<number, JsonObject> | undefined> {
+    const append = [...seasons.keys()].map((n) => `season/${n}`).join(",");
     try {
       const data = await throughRequestGate(() =>
         this.fetchJson(`/tv/${showId}`, this.queryFor({ append_to_response: append }, language)),
       );
-      if (!seasons.some((n) => isSeason(data[`season/${n}`], n))) this.appendSeasons = false;
-      return data;
+      const found = new Map<number, JsonObject>();
+      for (const [season, episodeCount] of seasons) {
+        const part = data[`season/${season}`];
+        if (isCompleteSeason(part, season, episodeCount)) found.set(season, part);
+      }
+      if (data.id === showId && found.size === seasons.size) return found;
     } catch (error) {
-      if (error instanceof ProviderError) return undefined;
-      throw error;
+      if (!(error instanceof ProviderError)) throw error;
     }
+    this.appendSeasons = false;
+    return undefined;
   }
 
   private showDetails(showId: number, language: string): Promise<JsonObject | undefined> {
@@ -602,8 +651,9 @@ const ENGLISH = "en-US";
 
 /** Seasons of one show for one request; seasons may be added until it is sent. */
 interface SeasonBatch {
-  seasons: number[];
-  response: Promise<JsonObject | undefined>;
+  /** Season numbers, each with the episode count the show lists for it. */
+  seasons: Map<number, number>;
+  response: Promise<Map<number, JsonObject> | undefined>;
 }
 
 /** One episode of a flattened episode group: its numbers there and in aired order. */
@@ -619,12 +669,27 @@ function byOrder(a: JsonObject, b: JsonObject): number {
 }
 
 /** True for an appended season that can stand in for a request of its own. */
-function isSeason(value: unknown, season: number): value is JsonObject {
+function isCompleteSeason(value: unknown, season: number, episodeCount: number): value is JsonObject {
   return (
     isRecord(value) &&
     value.season_number === season &&
     Array.isArray(value.episodes) &&
-    value.episodes.every(isRecord)
+    value.episodes.length >= episodeCount &&
+    value.episodes.every(
+      (ep) =>
+        isRecord(ep) &&
+        ep.season_number === season &&
+        typeof ep.episode_number === "number" &&
+        (ep.name === null || typeof ep.name === "string"),
+    )
+  );
+}
+
+/** What this client reads from a season, for comparing two copies of it. */
+function usedFields(data: JsonObject): string {
+  const episodes = Array.isArray(data.episodes) ? data.episodes.filter(isRecord) : [];
+  return JSON.stringify(
+    episodes.map((ep) => [ep.season_number, ep.episode_number, ep.name, ep.air_date, ep.overview]),
   );
 }
 

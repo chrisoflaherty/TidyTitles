@@ -6,28 +6,28 @@ import { TMDBClient, TMDB_MAX_APPENDED } from "../../src/providers/tmdb";
 import type { QueryParams, ResponseCache } from "../../src/providers/util";
 import { mockFetch, type MockReply } from "./mock-fetch";
 
-const season = (n: number) => ({
-  season_number: n,
-  episodes: [{ season_number: n, episode_number: 1, name: `Title ${n}x1` }],
-});
+const episode = (n: number, title = `Title ${n}x1`) => ({ season_number: n, episode_number: 1, name: title });
+const season = (n: number) => ({ season_number: n, episodes: [episode(n)] });
+/** Seasons 1 to 50 exist, and the show also lists season 80, which does not. */
+const listed = [...Array.from({ length: 50 }, (_, i) => i + 1), 80].map((n) => ({ season_number: n, episode_count: 1 }));
 
 /** A show whose seasons can be requested alone or appended; `appended` edits the batched ones. */
-function server(appended: (n: number) => unknown = season, batchReply?: MockReply) {
+function server(appended: (n: number, language: string) => unknown = season, batchReply?: MockReply) {
   return mockFetch([
     {
       path: "/3/tv/7",
       reply: ({ url }) => {
         const keys = (url.searchParams.get("append_to_response") ?? "").split(",").filter(Boolean);
         if (keys.length > 0 && batchReply) return batchReply;
-        const parts = keys.map((key) => [key, appended(Number(key.slice("season/".length)))]);
-        return { json: { id: 7, name: "Show", ...Object.fromEntries(parts) } };
+        const parts = keys.map((key) => [key, appended(Number(key.slice("season/".length)), url.searchParams.get("language")!)]);
+        return { json: { id: 7, name: "Show", seasons: listed, ...Object.fromEntries(parts) } };
       },
     },
     {
       path: /^\/3\/tv\/7\/season\/\d+$/,
       reply: ({ url }) => {
         const n = Number(url.pathname.split("/").pop());
-        return n < 90 ? { json: season(n) } : { status: 404 };
+        return n <= 50 ? { json: season(n) } : { status: 404 };
       },
     },
   ]);
@@ -51,10 +51,18 @@ const sent = (requests: Array<{ url: URL }>) =>
   requests.map((r) => r.url.searchParams.get("append_to_response") ?? r.url.pathname.replace("/3/tv/7", "show"));
 
 describe("TMDB season batches", () => {
-  it("fetches exactly the seasons asked for in one request", async () => {
+  it("fetches exactly the seasons asked for in one request, and one of them alone to compare", async () => {
     const { fetch, requests } = server();
     expect(await titles(client(fetch), [1, 1, 3, 5])).toEqual(["Title 1x1", "Title 1x1", "Title 3x1", "Title 5x1"]);
-    expect(sent(requests)).toEqual(["show", "season/1,season/3,season/5"]);
+    expect(sent(requests)).toEqual(["show", "season/1,season/3,season/5", "show/season/1"]);
+  });
+
+  it("compares once per run", async () => {
+    const { fetch, requests } = server();
+    const tmdb = client(fetch);
+    await titles(tmdb, [1, 2]);
+    expect(await titles(tmdb, [3, 4])).toEqual(["Title 3x1", "Title 4x1"]);
+    expect(sent(requests).slice(3)).toEqual(["season/3,season/4"]);
   });
 
   it("requests a single season as before", async () => {
@@ -63,55 +71,100 @@ describe("TMDB season batches", () => {
     expect(sent(requests)).toEqual(["show", "show/season/2"]);
   });
 
-  it("appends at most 20 seasons per request", async () => {
+  it("splits many seasons over several requests, which wait for the comparison", async () => {
     const { fetch, requests } = server();
-    const seasons = Array.from({ length: 45 }, (_, i) => i + 1);
+    const seasons = Array.from({ length: 25 }, (_, i) => i + 1);
     expect(await titles(client(fetch), seasons)).toEqual(seasons.map((n) => `Title ${n}x1`));
-    expect(sent(requests).slice(1).map((s) => s.split(",").length)).toEqual([TMDB_MAX_APPENDED, TMDB_MAX_APPENDED, 5]);
+    expect(sent(requests).slice(1).map((s) => s.split(",").length)).toEqual([TMDB_MAX_APPENDED, 1, TMDB_MAX_APPENDED, 5]);
+    expect(sent(requests)[2]).toBe("show/season/1");
   });
 
-  it.each([
+  const alone = (...seasons: number[]) => seasons.map((n) => `show/season/${n}`);
+
+  it.each<[string, unknown]>([
     ["missing", undefined],
     ["an error object", { success: false, status_code: 34 }],
     ["another season", season(9)],
     ["without episodes", { season_number: 2 }],
+    ["short of episodes", { season_number: 2, episodes: [] }],
     ["with malformed episodes", { season_number: 2, episodes: [null] }],
-  ])("requests a season by itself when the appended one is %s", async (_name, bad) => {
-    const { fetch, requests } = server((n) => (n === 2 ? bad : season(n)));
-    expect(await titles(client(fetch), [1, 2, 3])).toEqual(["Title 1x1", "Title 2x1", "Title 3x1"]);
-    expect(sent(requests)).toEqual(["show", "season/1,season/2,season/3", "show/season/2"]);
+    ["with an unnumbered episode", { season_number: 2, episodes: [{ season_number: 2, name: "x" }] }],
+    ["with another season's episodes", { season_number: 2, episodes: [episode(3)] }],
+  ])("uses no part of a batch and sends no more when one season is %s", async (_name, bad) => {
+    // In the first batch, and in a later one.
+    for (const badSeason of [2, 12]) {
+      const edited = (n: number) =>
+        n === badSeason ? (bad && JSON.parse(JSON.stringify(bad).replace(/:2/g, `:${n}`))) : season(n);
+      const { fetch, requests } = server(edited);
+      const tmdb = client(fetch);
+      const first = badSeason === 2 ? [1, 2, 3] : [1, 3];
+      expect(await titles(tmdb, first)).toEqual(first.map((n) => `Title ${n}x1`));
+      if (badSeason === 12) {
+        expect(await titles(tmdb, [11, 12])).toEqual(["Title 11x1", "Title 12x1"]);
+        expect(sent(requests).slice(3)).toEqual(["season/11,season/12", ...alone(11, 12)]);
+      }
+      const before = requests.length;
+      expect(await titles(tmdb, [21, 22])).toEqual(["Title 21x1", "Title 22x1"]);
+      expect(sent(requests).slice(before)).toEqual(alone(21, 22));
+    }
+  });
+
+  it("drops the batch and sends no more when the season requested alone differs", async () => {
+    const cache = new MapCache();
+    const { fetch, requests } = server((n) => ({ season_number: n, episodes: [episode(n, "Other title")] }));
+    const tmdb = client(fetch, cache);
+    expect(await titles(tmdb, [1, 2])).toEqual(["Title 1x1", "Title 2x1"]);
+    expect(await titles(tmdb, [3, 4])).toEqual(["Title 3x1", "Title 4x1"]);
+    expect(sent(requests)).toEqual(["show", "season/1,season/2", ...alone(1, 2, 3, 4)]);
+    expect(JSON.stringify([...cache.entries])).not.toContain("Other title");
+  });
+
+  it("compares in each language", async () => {
+    // Placeholder names in German send the client to the English season, whose batch is wrong.
+    const { fetch, requests } = mockFetch([
+      {
+        path: /.*/,
+        reply: ({ url }) => {
+          const german = url.searchParams.get("language") === "de-DE";
+          const make = (n: number, appended: boolean) => ({
+            season_number: n,
+            episodes: [episode(n, german ? "Folge 1" : appended ? "Wrong" : `Title ${n}x1`)],
+          });
+          const single = /season\/(\d+)$/.exec(url.pathname);
+          if (single) return { json: make(Number(single[1]), false) };
+          const keys = (url.searchParams.get("append_to_response") ?? "").split(",").filter(Boolean);
+          const parts = keys.map((key) => [key, make(Number(key.slice("season/".length)), true)]);
+          return { json: { id: 7, name: "Show", seasons: listed, ...Object.fromEntries(parts) } };
+        },
+      },
+    ]);
+    const tmdb = new TMDBClient({ apiKey: "k", fetch, language: "de-DE" });
+    expect(await titles(tmdb, [1, 2])).toEqual(["Title 1x1", "Title 2x1"]);
+    expect(sent(requests).filter((r) => r.includes(","))).toHaveLength(2);
   });
 
   it.each<[string, MockReply]>([
     ["an HTTP error", { status: 500 }],
     ["a dropped connection", new TypeError("fetch failed")],
     ["invalid JSON", { body: "<html>" }],
+    ["another show", { json: { id: 8, name: "Other", "season/1": season(1), "season/2": season(2) } }],
   ])("requests every season by itself after %s", async (_name, batchReply) => {
     const { fetch, requests } = server(season, batchReply);
-    expect(await titles(client(fetch), [1, 2])).toEqual(["Title 1x1", "Title 2x1"]);
-    expect(sent(requests)).toEqual(["show", "season/1,season/2", "show/season/1", "show/season/2"]);
-  });
-
-  it("stops appending once a response carries none of the seasons", async () => {
-    const { fetch, requests } = server(() => undefined);
     const tmdb = client(fetch);
-    await titles(tmdb, [1, 2]);
+    expect(await titles(tmdb, [1, 2])).toEqual(["Title 1x1", "Title 2x1"]);
     expect(await titles(tmdb, [3, 4])).toEqual(["Title 3x1", "Title 4x1"]);
-    expect(sent(requests).slice(-2)).toEqual(["show/season/3", "show/season/4"]);
+    expect(sent(requests)).toEqual(["show", "season/1,season/2", ...alone(1, 2, 3, 4)]);
   });
 
-  it("asks again for a failed season by itself, not in another batch", async () => {
-    const { fetch, requests } = server((n) => (n < 90 ? season(n) : undefined));
-    const tmdb = client(fetch);
-    await titles(tmdb, [1, 98, 99]);
-    await titles(tmdb, [98, 99]);
-    const failed = ["show/season/98", "show/season/99"];
-    expect(sent(requests)).toEqual(["show", "season/1,season/98,season/99", ...failed, ...failed]);
+  it("never appends a season the show does not list, and finds no episode in it, as before", async () => {
+    const { fetch, requests } = server();
+    expect(await titles(client(fetch), [1, 2, 99])).toEqual(["Title 1x1", "Title 2x1", undefined]);
+    expect(sent(requests).sort()).toEqual(["season/1,season/2", "show", ...alone(1, 99)].sort());
   });
 
-  it("finds no episode in a season that does not exist, as before", async () => {
-    const { fetch } = server((n) => (n < 90 ? season(n) : undefined));
-    expect(await titles(client(fetch), [1, 99])).toEqual(["Title 1x1", undefined]);
+  it("finds the other seasons when a listed one does not exist", async () => {
+    const { fetch } = server((n) => (n <= 50 ? season(n) : undefined));
+    expect(await titles(client(fetch), [1, 80])).toEqual(["Title 1x1", undefined]);
   });
 
   it("reads and writes the cache entries of single season requests", async () => {
