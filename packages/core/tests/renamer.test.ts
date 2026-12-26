@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -12,11 +12,16 @@ import {
   createRenameOperation,
   type RenameOperation,
 } from "../src/models";
-import { FileRenamer, isCaseOnlyRename } from "../src/renamer";
+import { BATCH_OVERWRITE_MESSAGE, FileRenamer, isCaseOnlyRename } from "../src/renamer";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, link: vi.fn(actual.link) };
+  return { ...actual, link: vi.fn(actual.link), lstat: vi.fn(actual.lstat) };
+});
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, lstatSync: vi.fn(actual.lstatSync) };
 });
 
 let tmpdir: string;
@@ -322,6 +327,87 @@ describe("FileRenamer.execute", () => {
     expect(ops[0]!.status).toBe("completed");
     expect(existsSync(src)).toBe(true);
     expect(existsSync(p("b.mkv"))).toBe(false);
+  });
+});
+
+describe("FileRenamer.execute before the first file", () => {
+  // On a network share every one of these questions can take a request.
+  const batch = async (count: number) =>
+    Promise.all(
+      Array.from({ length: count }, async (_, i) =>
+        op(await touch(`old${i}.mkv`, `video ${i}`), p(`new${i}.mkv`), {
+          associatedFiles: [
+            { source: await touch(`old${i}.srt`, `subtitle ${i}`), destination: p(`new${i}.srt`), fileType: "subtitle" },
+          ],
+        }),
+      ),
+    );
+
+  /** Run the batch; what was asked about files when the first one came up. */
+  const askedBeforeFirst = async (renamer: FileRenamer, ops: RenameOperation[]) => {
+    vi.mocked(lstatSync).mockClear();
+    vi.mocked(fsp.lstat).mockClear();
+    let asked: { blocking: number; other: number } | undefined;
+    await renamer.execute(ops, () => {
+      asked ??= { blocking: vi.mocked(lstatSync).mock.calls.length, other: vi.mocked(fsp.lstat).mock.calls.length };
+    });
+    return asked;
+  };
+
+  it("asks nothing about the files when it does not overwrite", async () => {
+    const ops = await batch(10);
+    expect(await askedBeforeFirst(new FileRenamer(), ops)).toEqual({ blocking: 0, other: 0 });
+    expect(ops.every((o) => o.status === "completed" && o.associatedFiles.length === 1)).toBe(true);
+  });
+
+  it("asks about every file once, without blocking, when it overwrites", async () => {
+    const ops = await batch(10);
+    expect(await askedBeforeFirst(new FileRenamer({ overwrite: true }), ops)).toEqual({ blocking: 0, other: 20 });
+    expect(ops.every((o) => o.status === "completed" && o.associatedFiles.length === 1)).toBe(true);
+  });
+
+  it.each([
+    { transferMode: "move", dryRun: false },
+    { transferMode: "copy", dryRun: false },
+    { transferMode: "hardlink", dryRun: false },
+    { transferMode: "move", dryRun: true },
+  ] as const)("knows the slowest file of the batch before it overwrites ($transferMode, dry run $dryRun)", async (options) => {
+    const { lstat } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    const video = await touch("video.mkv", "video");
+    const kept = await touch("kept.mkv", "kept");
+    const subtitle = await touch("video.srt", "subtitle");
+    const keptSubtitle = await touch("kept.srt", "kept subtitle");
+    const other = await touch("other.mkv", "other");
+    const ops = [
+      op(video, kept),
+      op(other, p("free.mkv"), { associatedFiles: [{ source: subtitle, destination: keptSubtitle, fileType: "subtitle" }] }),
+      op(kept, kept, {
+        status: "skipped",
+        associatedFiles: [{ source: keptSubtitle, destination: keptSubtitle, fileType: "subtitle" }],
+      }),
+    ];
+    let reading = 0;
+    let most = 0;
+    vi.mocked(fsp.lstat).mockImplementation((async (file: string, opts: { bigint: true }) => {
+      most = Math.max(most, ++reading);
+      if (path.basename(file).startsWith("kept")) await new Promise((resolve) => setTimeout(resolve, 30));
+      reading -= 1;
+      return lstat(file, opts);
+    }) as typeof fsp.lstat);
+    try {
+      await new FileRenamer({ overwrite: true, ...options }).execute(ops);
+    } finally {
+      vi.mocked(fsp.lstat).mockImplementation(lstat);
+    }
+    expect(ops.map((o) => o.status)).toEqual(["skipped", "completed", "skipped"]);
+    expect(ops[0]!.errorMessage).toBe(BATCH_OVERWRITE_MESSAGE);
+    expect(ops[1]!.errorMessage).toBe(`Associated files: video.srt: ${BATCH_OVERWRITE_MESSAGE}`);
+    expect(await readFile(kept, "utf8")).toBe("kept");
+    expect(await readFile(keptSubtitle, "utf8")).toBe("kept subtitle");
+    expect(await readFile(video, "utf8")).toBe("video");
+    expect(await readFile(subtitle, "utf8")).toBe("subtitle");
+    // More would use up Node's four file threads when a share hangs.
+    expect(most).toBe(2);
   });
 });
 
