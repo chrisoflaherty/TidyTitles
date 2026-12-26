@@ -6,7 +6,8 @@
  * mode renames only what is unambiguous.
  */
 
-import { appendFile, link, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
+import { renameSync } from "node:fs";
+import { appendFile, link, mkdir, mkdtemp, open, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -36,9 +37,14 @@ import {
 } from "./fakes";
 import { FakeClock } from "./watchFakes";
 
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+});
+
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, link: vi.fn(actual.link) };
+  return { ...actual, link: vi.fn(actual.link), open: vi.fn(actual.open) };
 });
 
 const SETTLE = 10_000;
@@ -63,6 +69,7 @@ beforeEach(async () => {
   config = new ConfigService({ configDir: path.join(dir, "config"), cacheDir: path.join(dir, "cache"), env: {} });
   services = [];
   vi.mocked(link).mockReset();
+  vi.mocked(renameSync).mockReset();
 });
 
 afterEach(async () => {
@@ -170,12 +177,15 @@ describe("automatic mode", () => {
     expect(await names()).toEqual(["Inception.2010.mkv"]);
   });
 
-  it("does not reprocess a copy-based undo by another process on a drive without links", async () => {
+  it("does not reprocess a copy-based undo by another process on a drive without links or renames", async () => {
     const watcher = service();
     await watcher.start();
     const file = path.join(inbox, "Inception.2010.mkv");
     const noLinks = Object.assign(new Error("No hard links"), { code: "ENOTSUP" });
     vi.mocked(link).mockRejectedValue(noLinks);
+    vi.mocked(renameSync).mockImplementation(() => {
+      throw Object.assign(new Error("Cannot rename"), { code: "ENOTSUP" });
+    });
     await writeFile(file, "original");
     await run(watcher, SETTLE * 3);
     expect(ofType("renamed")).toHaveLength(1);
@@ -194,6 +204,36 @@ describe("automatic mode", () => {
     await writeFile(file, "replacement");
     await run(watcher, SETTLE * 3);
     expect(ofType("renamed")).toHaveLength(2);
+  });
+
+  it("does not take the empty file that claims a name on a drive without links for an arrival", async () => {
+    const watcher = service();
+    const other = service({ mode: "review" }); // another process watching the same folder
+    await watcher.start();
+    await other.start();
+    vi.mocked(link).mockRejectedValue(Object.assign(new Error("No hard links"), { code: "ENOTSUP" }));
+    const renamed = path.join(inbox, "Inception (2010).mkv");
+    const { open: realOpen } = await vi.importActual<typeof import("node:fs/promises")>("node:fs/promises");
+    let claims = 0;
+    vi.mocked(open).mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (args[0] === renamed) {
+        claims += 1;
+        await Promise.all([watcher.watcher.rescanNow(), other.watcher.rescanNow()]);
+      }
+      return handle;
+    });
+    await writeFile(path.join(inbox, "Inception.2010.mkv"), "original");
+    await run(watcher, SETTLE * 3);
+    await other.idle();
+    vi.mocked(open).mockImplementation(realOpen);
+    await run(other, SETTLE * 3);
+    expect(claims).toBe(1);
+    expect(ofType("arriving").map((e) => e.path)).toContain(renamed); // both watchers did see the claim
+    expect(ofType("renamed")).toHaveLength(1);
+    expect(ofType("ready").flatMap((e) => e.paths)).not.toContain(renamed);
+    expect(await names()).toEqual(["Inception (2010).mkv"]);
+    expect(await readFile(renamed, "utf8")).toBe("original");
   });
 
   it("reports completed renames separately when saving undo history fails", async () => {
