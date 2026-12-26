@@ -30,7 +30,7 @@ import {
   type Settings,
 } from "./config";
 import { isConflictStrategy, type ConflictStrategy } from "./conflictResolution";
-import { CoverArtDownloader } from "./coverArt";
+import { CoverArtDownloader, type CoverArtDownloaderOptions } from "./coverArt";
 import type { EpisodeOrder } from "./episodeOrder";
 import { ConfigError, HistoryChangedError } from "./errors";
 import { PlanCorrector } from "./matchCorrection";
@@ -360,7 +360,7 @@ export function buildFileRenamer(
 /** A CoverArtDownloader for the `[cover_art]` settings. */
 export function buildCoverArtDownloader(
   settings: Settings,
-  options: { fetch?: FetchFn } = {},
+  options: Pick<CoverArtDownloaderOptions, "fetch" | "mayWrite"> = {},
 ): CoverArtDownloader {
   return new CoverArtDownloader({
     filename: settings.coverArt.filename,
@@ -368,6 +368,7 @@ export function buildCoverArtDownloader(
     overwrite: settings.coverArt.overwrite,
     size: settings.coverArt.size,
     ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(options.mayWrite ? { mayWrite: options.mayWrite } : {}),
   });
 }
 
@@ -888,6 +889,7 @@ export class RenameSession {
   readonly providers: ProviderSet;
   readonly service: RenameService;
   readonly coverArt: CoverArtDownloader;
+  private readonly fetchFn: FetchFn | undefined;
   /** Where renamed files go: the `[output]` folders, or `outputDir` for all. */
   readonly output: OutputPlan;
   /** What `execute` writes after renaming: `[write_metadata]` with the session's overrides. */
@@ -944,6 +946,7 @@ export class RenameSession {
       parser: options.parser,
       musicParser: options.musicParser,
     });
+    this.fetchFn = options.fetch;
     this.coverArt = buildCoverArtDownloader(settings, { fetch: options.fetch });
   }
 
@@ -1156,13 +1159,30 @@ export class RenameSession {
     });
   }
 
-  /** Download cover art next to completed operations. Returns [] in a dry run. */
+  /**
+   * Download cover art next to completed operations. Returns [] in a dry run.
+   * `background` is for downloads that go on while the files can change:
+   * aborting `signal` ends the requests at once, `mayWrite` is asked right
+   * before each file is written, and no folder is created. A file being
+   * written is finished before this resolves.
+   */
   async downloadCoverArt(
     operations: RenameOperation[],
     progressCallback?: ProgressCallback,
+    background?: { signal: AbortSignal; mayWrite: (file: string) => boolean },
   ): Promise<string[]> {
-    if (this.dryRun) return [];
-    return this.coverArt.downloadForOperations(operations, progressCallback);
+    if (this.dryRun || background?.signal.aborted) return [];
+    if (!background) return this.coverArt.downloadForOperations(operations, progressCallback);
+    const { signal, mayWrite } = background;
+    const fetchFn = this.fetchFn ?? globalThis.fetch;
+    const downloader = buildCoverArtDownloader(this.settings, {
+      fetch: async (input, init) => {
+        signal.throwIfAborted();
+        return fetchFn(input, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+      },
+      mayWrite: (file) => !signal.aborted && mayWrite(file),
+    });
+    return downloader.downloadForOperations(operations, progressCallback);
   }
 
   /**

@@ -20,6 +20,7 @@ import {
   dialog,
   ipcMain,
   nativeTheme,
+  powerMonitor,
   screen,
   session,
   shell,
@@ -412,7 +413,11 @@ function startMain(
   handle(IPC.checkForUpdates, () => {
     void updates?.check({ manual: true });
   });
-  handle(IPC.restartToUpdate, () => updates?.restartToUpdate() ?? "notReady");
+  handle(IPC.restartToUpdate, async () => {
+    // Before the installer starts: it must not find the app still quitting.
+    if (updates?.getState().status.kind === "ready" && !controller.isBusy) await controller.stopCoverArt();
+    return updates?.restartToUpdate() ?? "notReady";
+  });
   handle(IPC.openReleasePage, async () => {
     const url = updates?.releasePageUrl();
     if (url && isSafeExternalUrl(url)) await shell.openExternal(url);
@@ -626,6 +631,12 @@ function startMain(
         });
         return;
       }
+      // Without a window the app goes on downloading on macOS, but quits elsewhere.
+      if (!mac && controller.isDownloadingCoverArt) {
+        event.preventDefault();
+        void askToQuit();
+        return;
+      }
       if (busy === "fetching") controller.cancelFetch();
       // The Dock's progress belongs to the app, not the window: clear it now.
       win.setProgressBar(-1);
@@ -636,6 +647,8 @@ function startMain(
         // Losing the saved window position is harmless; never block closing on it.
       }
     });
+    // Windows: the session ends without asking the app to quit.
+    win.on("session-end", () => void controller.stopCoverArt());
     win.on("closed", () => {
       if (mainWindow === win) mainWindow = null;
     });
@@ -719,6 +732,8 @@ function startMain(
       website: REPO_URL,
     });
     installMenu();
+    // Never hold up a shutdown or logout with a question.
+    powerMonitor.on("shutdown", () => void controller.stopCoverArt());
     await controller.init();
     await watch.applyWithin().catch((error: unknown) => console.error("[watch] could not start:", error));
     updates = await createUpdates();
@@ -727,6 +742,36 @@ function startMain(
     // Anything that arrived while the window was loading.
     if (opened.size > 0) announceOpened();
     updates.start();
+  });
+
+  /** Quitting gives up on covers that have not arrived: ask first, once at a time. */
+  let askingToQuit = false;
+  const askToQuit = async () => {
+    if (askingToQuit) return;
+    askingToQuit = true;
+    // On macOS a question without a window would stop the downloads until it is answered.
+    await ensureWindow();
+    bringForward();
+    const { response } = await messageBox({
+      type: "warning",
+      message: "Cover art is still downloading",
+      detail: "Covers that haven’t arrived yet will be missing if you quit now.",
+      buttons: ["Keep Downloading", "Quit Anyway"],
+      defaultId: 0,
+      cancelId: 0,
+    }).finally(() => {
+      askingToQuit = false;
+    });
+    if (response !== 1) return;
+    // Waits only for a cover being written to disk, not for the network.
+    await controller.stopCoverArt();
+    app.quit();
+  };
+
+  app.on("before-quit", (event) => {
+    if (!controller.isDownloadingCoverArt) return;
+    event.preventDefault();
+    void askToQuit();
   });
 
   app.on("will-quit", () => {

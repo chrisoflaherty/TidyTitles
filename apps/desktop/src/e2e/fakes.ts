@@ -165,11 +165,24 @@ const TINY_JPEG = Buffer.from(
   "base64",
 );
 
+declare global {
+  /** Set by a test to keep cover art from arriving until it resolves. */
+  var __tidytitlesE2eHoldCovers: Promise<void> | undefined;
+}
+
 /** No network in the e2e build: image URLs get a tiny JPEG, everything else fails. */
-export const fakeFetch: FetchFn = async (input) => {
+export const fakeFetch: FetchFn = async (input, init) => {
   const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
   const host = new URL(url).hostname;
   if (host === "image.tmdb.org" || host === "coverartarchive.org") {
+    const hold = globalThis.__tidytitlesE2eHoldCovers;
+    if (hold) {
+      const signal = init?.signal;
+      await new Promise<void>((resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason));
+        void hold.then(resolve);
+      });
+    }
     return new Response(TINY_JPEG, { status: 200, headers: { "content-type": "image/jpeg" } });
   }
   throw new Error(`${E2E_FAKE_MARKER}: network access is disabled (${host})`);

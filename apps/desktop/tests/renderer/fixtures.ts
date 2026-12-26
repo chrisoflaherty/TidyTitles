@@ -58,6 +58,7 @@ export function appState(over: Partial<AppState> = {}): AppState {
     apiKeys: { tmdb: true, tvdb: true },
     lastRename: null,
     status: { text: "Ready", tone: "info" },
+    coverArt: null,
     configError: null,
     configFile: "/config/config.toml",
     platform: "darwin",

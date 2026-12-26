@@ -261,6 +261,8 @@ export class WatchManager {
         void this.apply(); // A listing that hangs must not block later arrivals.
         return { kind: "nothing" };
       }
+      // The window asks again when the covers are done.
+      if (this.settings.watch.mode === "automatic" && this.controller.isDownloadingCoverArt) return { kind: "busy" };
       return this.settings.watch.mode === "automatic" ? await this.takeAutomatic() : await this.takeForReview(this.queue.take(MAX_WATCH_ADD));
     } finally {
       this.taking = false;

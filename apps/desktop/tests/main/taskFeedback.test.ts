@@ -50,7 +50,6 @@ function renameDone(over: Partial<OperationSummary> = {}, associatedRenamed = 0)
     kind: "done",
     summary: summary(over),
     associatedRenamed,
-    coverArtDownloaded: 0,
     coverArtAttempted: false,
     transferMode: "move",
     failures: [],
@@ -81,7 +80,6 @@ describe("iconProgress", () => {
     expect(iconProgress("renaming", progress("rename", 1, 4))).toEqual({ kind: "fraction", value: 0 });
     expect(iconProgress("renaming", progress("rename", 3, 4))).toEqual({ kind: "fraction", value: 0.5 });
     expect(iconProgress("undoing", progress("undo", 4, 4))).toEqual({ kind: "fraction", value: 0.75 });
-    expect(iconProgress("renaming", progress("coverArt", 2, 2))).toEqual({ kind: "fraction", value: 0.5 });
   });
 
   it("gives reading a tenth of a fetch and looking up the rest", () => {

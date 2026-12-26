@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { UndoKeptReason } from "@tidytitles/core";
-import type { RenameOutcome, UndoOutcome } from "../../../shared/ipc";
+import type { CoverArtState, RenameOutcome, UndoOutcome } from "../../../shared/ipc";
 import { plural } from "../format";
 import { Dialog } from "./Dialog";
 import { Icon } from "./Icon";
@@ -60,9 +60,11 @@ function OkFooter() {
 
 export function RenameResultDialog({
   outcome,
+  coverArt,
   onClose,
 }: {
   outcome: Extract<RenameOutcome, { kind: "done" }>;
+  coverArt: CoverArtState | null;
   onClose: () => void;
 }) {
   const { summary, associatedFailures = [], historyError } = outcome;
@@ -85,7 +87,9 @@ export function RenameResultDialog({
         {outcome.associatedRenamed > 0 && <SummaryRow label={`Associated files ${assocVerb}`} value={outcome.associatedRenamed} />}
         {summary.failed > 0 && <SummaryRow label="Failed" value={summary.failed} tone="error" />}
         {summary.skipped > 0 && <SummaryRow label="Skipped" value={summary.skipped} />}
-        {outcome.coverArtAttempted && <SummaryRow label="Cover art downloaded" value={outcome.coverArtDownloaded} />}
+        {outcome.coverArtAttempted && coverArt && (
+          <SummaryRow label="Cover art downloaded" value={coverArt.downloading ? "Downloading…" : coverArt.downloaded} />
+        )}
       </dl>
       {historyError !== undefined && (
         <p className="notice tone-danger" role="alert">

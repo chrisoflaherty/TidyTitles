@@ -8,7 +8,6 @@ const PHASE_LABEL: Record<ProgressPhase, string> = {
   parse: "Reading",
   fetch: "Fetching",
   rename: "Renaming",
-  coverArt: "Downloading cover art",
   undo: "Undoing",
 };
 

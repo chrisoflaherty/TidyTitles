@@ -144,6 +144,7 @@ describe("TidyTitles desktop app", () => {
     const result = page.getByTestId("rename-result");
     await result.waitFor();
     await expect(result.textContent()).resolves.toContain("Renamed 6 files");
+    await result.filter({ hasText: /Cover art downloaded\d/ }).waitFor();
     await shoot("04-rename-results");
 
     expect(existsSync(media("The Matrix (1999).mkv"))).toBe(true);
