@@ -404,7 +404,7 @@ export interface EditableSettings {
   history: Settings["history"];
   /** `[tv]`: the episode order. */
   tv: Settings["tv"];
-  /** `[metadata]`: the metadata language code. */
+  /** `[metadata]`: the metadata language code, and whether an exact movie match is taken without asking. */
   metadata: Settings["metadata"];
   /** `[write_metadata]`: tags into music files, NFO files. */
   writeMetadata: Settings["writeMetadata"];

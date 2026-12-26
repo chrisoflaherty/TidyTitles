@@ -20,7 +20,7 @@ function settings(fields: Partial<Settings> = {}): Settings {
 
 describe("episode order and language reach the providers", () => {
   it("passes [tv] and [metadata] to both clients", async () => {
-    const s = settings({ tv: { episodeOrder: "dvd" }, metadata: { language: "pt-BR" } });
+    const s = settings({ tv: { episodeOrder: "dvd" }, metadata: { language: "pt-BR", pickExactMatch: false } });
     const { fetch, requests } = mockFetch([{ path: "/3/search/movie", reply: { json: { results: [] } } }]);
     const set = buildProviders(s, { fetch });
     expect(set.clients.tvdb?.episodeOrder).toBe("dvd");

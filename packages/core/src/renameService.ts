@@ -30,6 +30,7 @@ import { abortable, Limiter, mapConcurrent, OrderedProgress } from "./concurrenc
 import type { AssociatedFilesSettings } from "./config";
 import type { ConflictStrategy } from "./conflictResolution";
 import { episodeTarget, lookupEpisode } from "./episodeLookup";
+import { findExactMatch } from "./exactMatch";
 import {
   AuthenticationError,
   EpisodeOrderUnavailableError,
@@ -223,6 +224,12 @@ export interface RenameServiceOptions {
    * same folder reuse the album already chosen.
    */
   selectionCallback?: SelectionCallback;
+  /**
+   * Before asking about several movies, take the only one with the file's
+   * title and year ("exact_match", see `findExactMatch`). An earlier answer
+   * to the same question still wins. Default false.
+   */
+  pickExactMatch?: boolean;
   /**
    * Metadata requests in flight at once during `fetchMetadata`. Default
    * `DEFAULT_FETCH_CONCURRENCY` (6).
@@ -533,6 +540,7 @@ export class RenameService {
   readonly conflictStrategy: ConflictStrategy;
   /** May be replaced between runs. */
   selectionCallback: SelectionCallback | undefined;
+  readonly pickExactMatch: boolean;
   readonly fetchConcurrency: number;
   readonly parseConcurrency: number;
 
@@ -552,6 +560,7 @@ export class RenameService {
     };
     this.conflictStrategy = options.conflictStrategy ?? "skip";
     this.selectionCallback = options.selectionCallback;
+    this.pickExactMatch = options.pickExactMatch ?? false;
     this.fetchConcurrency = options.fetchConcurrency ?? DEFAULT_FETCH_CONCURRENCY;
     this.parseConcurrency = options.parseConcurrency ?? DEFAULT_PARSE_CONCURRENCY;
   }
@@ -752,7 +761,17 @@ export class RenameService {
       return;
     }
 
-    const choice = await run.decide(index, () => this.select(movies, mediaFile, run));
+    const choice = await run.decide(index, async () => {
+      if (this.pickExactMatch && !run.memory.recall(movies)) {
+        const exact = findExactMatch(parsed, movies);
+        if (exact !== -1) {
+          out.matchedMetadata = { ...movies[exact]!, verificationStatus: "exact_match" };
+          return undefined;
+        }
+      }
+      return this.select(movies, mediaFile, run);
+    });
+    if (out.matchedMetadata) return;
     if (isValidIndex(choice, movies.length)) {
       out.matchedMetadata = { ...movies[choice]!, verificationStatus: "manual_selection" };
     } else {
