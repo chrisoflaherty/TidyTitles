@@ -10,12 +10,16 @@
  *
  * Every change is followed by a re-plan of the whole list with
  * `RenameService.generatePreview`, so names, associated files, and
- * conflicts follow exactly the rules of a normal plan. One difference in
- * order: corrected files are planned after the files the user did not
- * touch, in the order they were corrected. So a correction never takes a
- * name away from a file the user did not correct (the corrected file is the
- * one marked "Duplicate name" or versioned), and the most recent correction
- * yields to earlier ones.
+ * conflicts follow exactly the rules of a normal plan. Two differences:
+ *
+ * - With the conflict strategy "skip", only the corrected files' folders are
+ *   read again (`PreviewOptions.corrected`). The other files keep the
+ *   associated files the plan found, as they do when nothing is corrected.
+ * - Corrected files are planned after the files the user did not touch, in
+ *   the order they were corrected. So a correction never takes a name away
+ *   from a file the user did not correct (the corrected file is the one
+ *   marked "Duplicate name" or versioned), and the most recent correction
+ *   yields to earlier ones.
  *
  * A corrector changes the media files of the plan in place (as
  * `fetchMetadata` does) and holds the current operations; nothing it does
@@ -582,16 +586,17 @@ export class PlanCorrector {
   /** The destination the template gives `file` on its own (no typed name, no batch conflicts). */
   private async templateDestination(file: PlannedMediaFile): Promise<string | undefined> {
     const { correction: _ignored, ...plain } = file;
-    const [op] = await this.service.generatePreview([plain], this.options.destinationDir);
+    const [op] = await this.service.generatePreview([plain], this.options.destinationDir, { nameOnly: true });
     return op && op.status === "pending" ? op.destination : undefined;
   }
 
   /** Change files, then re-plan; on an error the files are put back as they were. */
   private async commit(indexes: readonly number[], change: () => void): Promise<PlannedOperation[]> {
     const saved = indexes.map((i) => snapshot(this.file(i)));
+    const corrected = indexes.map((i) => this.ops[i]!);
     try {
       change();
-      return await this.replan();
+      return await this.replan(corrected);
     } catch (error) {
       for (const s of saved) restore(s);
       throw error;
@@ -601,9 +606,11 @@ export class PlanCorrector {
   /**
    * Plan every file again with the current matches and names: files the
    * user did not correct first, in list order, then corrected files in the
-   * order they were corrected.
+   * order they were corrected. With `corrected`, the current operations of
+   * the only files that changed, the disk is read again just for those (see
+   * `PreviewOptions.corrected`); without it, for every file.
    */
-  async replan(): Promise<PlannedOperation[]> {
+  async replan(corrected?: readonly PlannedOperation[]): Promise<PlannedOperation[]> {
     const files = this.ops.map((op) => op.mediaFile);
     const order = files.map((_, i) => i);
     const seq = (i: number) => files[i]!.correction?.sequence ?? 0;
@@ -612,6 +619,7 @@ export class PlanCorrector {
     const planned = await this.service.generatePreview(
       order.map((i) => files[i]!),
       this.options.destinationDir,
+      corrected ? { corrected } : {},
     );
     const operations = new Array<PlannedOperation>(files.length);
     order.forEach((i, k) => {
