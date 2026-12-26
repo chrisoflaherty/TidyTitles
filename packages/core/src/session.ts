@@ -986,7 +986,7 @@ export class RenameSession {
     return operation.outputOverride ?? outputDirFor(this.output, outputKindFor(operation.mediaFile.matchedMetadata));
   }
 
-  private planningOptions(destinationDir?: string) {
+  private planningOptions(destinationDir?: string, signal?: AbortSignal) {
     const override = destinationDir === undefined ? undefined : path.resolve(destinationDir);
     const resolveFolder: DestinationDirResolver = (file) => outputDirFor(this.output, outputKindFor(file.matchedMetadata));
     return {
@@ -996,7 +996,7 @@ export class RenameSession {
         if (override !== undefined) {
           for (const operation of operations) operation.outputOverride = override;
         }
-        return applyTransferChecks(operations, this.transferMode);
+        return applyTransferChecks(operations, this.transferMode, { signal });
       },
     };
   }
@@ -1019,7 +1019,7 @@ export class RenameSession {
     options: PlanOptions,
     answered?: readonly PlannedMediaFile[],
   ): Promise<PlannedOperation[]> {
-    const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
+    const { afterPlan, ...planning } = this.planningOptions(options.destinationDir, options.signal);
     // Before the tags are read, so a later change is always noticed.
     const sources = await abortable(
       mapConcurrent(paths, IDENTITY_CONCURRENCY, async (file) => (isMusicFile(file) ? tagSource(file) : undefined)),
@@ -1030,7 +1030,7 @@ export class RenameSession {
     for (const key of keys) key?.startRun();
     let operations: PlannedOperation[];
     try {
-      operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning, answered }));
+      operations = await afterPlan(await this.service.processFiles(paths, { ...options, ...planning, answered }));
     } finally {
       for (const key of keys) key?.endRun();
     }
@@ -1135,7 +1135,7 @@ export class RenameSession {
     progressCallback?: ProgressCallback,
   ): Promise<T[]> {
     if (!this.dryRun) await checkOutputFolders(this.output, operations);
-    applyTransferChecks(operations as unknown as PlannedOperation[], this.transferMode);
+    await applyTransferChecks(operations as unknown as PlannedOperation[], this.transferMode);
     const done = await this.service.executeRename(operations, progressCallback);
     await this.writeMetadataFor(done, { progressCallback });
     return done;

@@ -1,7 +1,7 @@
 /** Output folders: settings, per-kind destinations, and the checks before anything moves. */
 
-import type { PathLike, StatOptions } from "node:fs";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, rmdir } from "node:fs/promises";
+import type { BigIntStats, PathLike, Stats, StatOptions } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, rmdir, symlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,21 +15,52 @@ import {
   OutputFolderError,
 } from "../src/output";
 import { createSession } from "../src/session";
+import { crossesVolumes, crossesVolumesAsync } from "../src/transfer";
 import { FakeMovieProvider, FakeMusicParser, FakeTVProvider, breakingBad, matrix, pilot, touch } from "./fakes";
 
-const folders = vi.hoisted(() => ({ errors: new Map<string, string>(), otherVolume: "" }));
+const folders = vi.hoisted(() => {
+  const state = {
+    errors: new Map<string, string>(),
+    otherVolume: "",
+    /** Held back by `stat` until it resolves (a slow network share). */
+    gate: undefined as Promise<void> | undefined,
+    waiting: 0,
+    mostWaiting: 0,
+    refuse(file: PathLike): void {
+      const code = state.errors.get(String(file));
+      if (code) throw Object.assign(new Error(code), { code });
+    },
+    onVolume<T extends Stats | BigIntStats | undefined>(file: PathLike, info: T): T {
+      if (file === state.otherVolume && info) {
+        info.dev = typeof info.dev === "bigint" ? info.dev + 1n : info.dev + 1;
+      }
+      return info;
+    },
+  };
+  return state;
+});
 vi.mock("node:fs", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return {
     ...fs,
     statSync(file: PathLike, options?: StatOptions) {
-      const code = folders.errors.get(String(file));
-      if (code) throw Object.assign(new Error(code), { code });
-      const info = fs.statSync(file, options);
-      if (file === folders.otherVolume && info) {
-        info.dev = typeof info.dev === "bigint" ? info.dev + 1n : info.dev + 1;
+      folders.refuse(file);
+      return folders.onVolume(file, fs.statSync(file, options));
+    },
+  };
+});
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...fs,
+    async stat(file: PathLike, options?: StatOptions) {
+      folders.refuse(file);
+      if (folders.gate) {
+        folders.mostWaiting = Math.max(folders.mostWaiting, ++folders.waiting);
+        await folders.gate;
+        folders.waiting -= 1;
       }
-      return info;
+      return folders.onVolume(file, await fs.stat(file, options));
     },
   };
 });
@@ -48,6 +79,8 @@ beforeEach(async () => {
 afterEach(async () => {
   folders.errors.clear();
   folders.otherVolume = "";
+  folders.gate = undefined;
+  folders.waiting = folders.mostWaiting = 0;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -290,13 +323,99 @@ describe("applyTransferChecks", () => {
     folders.otherVolume = path.join(dir, "elsewhere");
     await mkdir(folders.otherVolume);
     ops[0]!.destination = path.join(folders.otherVolume, "x.mkv");
-    applyTransferChecks(ops, "copy");
+    await applyTransferChecks(ops, "copy");
     expect(ops[0]!.status).toBe("pending");
-    applyTransferChecks(ops, "hardlink");
+    await applyTransferChecks(ops, "hardlink");
     expect(ops[0]).toMatchObject({ status: "skipped", skipReason: "cross_device_link" });
-    applyTransferChecks(ops, "move");
+    await applyTransferChecks(ops, "move");
     expect(ops[0]).toMatchObject({ status: "pending" });
     expect(ops[0]!.skipReason).toBeUndefined();
     expect(ops[0]!.errorMessage).toBeUndefined();
+  });
+
+  /** Six planned movies whose new names are on another volume, and a disk that does not answer yet. */
+  async function slowPlan() {
+    const paths = await Promise.all([..."abcdef"].map((n) => touch(media, `${n}/The.Matrix.1999.mkv`, n)));
+    const s = await session(() => {}, { transferMode: "hardlink" });
+    const ops = await s.plan(paths);
+    folders.otherVolume = path.join(dir, "elsewhere");
+    await mkdir(folders.otherVolume);
+    ops.forEach((op, i) => (op.destination = path.join(folders.otherVolume, `${i}.mkv`)));
+    let answer!: () => void;
+    folders.gate = new Promise((resolve) => (answer = resolve));
+    return { s, ops, answer };
+  }
+  const statuses = (ops: { status: string }[]) => [...new Set(ops.map((op) => op.status))];
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+  it("asks about two files at a time, even for several checks, and marks them all together", async () => {
+    const { ops, answer } = await slowPlan();
+    const checks = [applyTransferChecks(ops, "hardlink"), applyTransferChecks([...ops], "hardlink")];
+    await settle();
+    expect(folders.waiting).toBe(2);
+    expect(statuses(ops)).toEqual(["pending"]);
+    answer();
+    await Promise.all(checks);
+    expect(folders.mostWaiting).toBe(2);
+    expect(statuses(ops)).toEqual(["skipped"]);
+  });
+
+  it("stops at once when aborted, and never marks anything afterwards", async () => {
+    const { ops, answer } = await slowPlan();
+    const abort = new AbortController();
+    const check = applyTransferChecks(ops, "hardlink", { signal: abort.signal });
+    await settle();
+    abort.abort(new Error("stopped"));
+    await expect(check).rejects.toThrow("stopped");
+    answer();
+    await settle();
+    expect(statuses(ops)).toEqual(["pending"]);
+    expect(folders.mostWaiting).toBe(2);
+  });
+
+  it("moves nothing before every file has been checked", async () => {
+    const { s, ops, answer } = await slowPlan();
+    ops[0]!.destination = path.join(media, "a", "The Matrix (1999).mkv");
+    const progress = vi.fn();
+    const run = s.execute(ops, progress);
+    await settle();
+    expect(progress).not.toHaveBeenCalled();
+    expect(await names(path.join(media, "a"))).toEqual(["The.Matrix.1999.mkv"]);
+    answer();
+    await run;
+    expect(ops.map((op) => op.status)).toEqual(["completed", ...Array(5).fill("skipped")]);
+    expect(await names(folders.otherVolume)).toEqual([]);
+  });
+
+  it("cancels a plan whose checks get no answer", async () => {
+    const movie = await touch(media, "The.Matrix.1999.mkv", "M");
+    const s = await session(() => {}, { transferMode: "hardlink" });
+    folders.gate = new Promise(() => {});
+    const abort = new AbortController();
+    const plan = s.plan([movie], { signal: abort.signal });
+    await vi.waitFor(() => expect(folders.waiting).toBe(1));
+    abort.abort(new Error("canceled"));
+    await expect(plan).rejects.toThrow("canceled");
+  });
+
+  it("gives the same answers as the blocking check", async () => {
+    const file = await touch(media, "file.mkv", "M");
+    const other = path.join(dir, "elsewhere");
+    await mkdir(other);
+    await symlink(other, path.join(dir, "link"));
+    await symlink(path.join(dir, "gone"), path.join(dir, "broken"));
+    folders.otherVolume = other;
+    folders.errors.set(path.join(other, "locked"), "EACCES");
+    const sources = [file, path.join(media, "missing.mkv"), path.join(other, "x.mkv"), path.join(dir, "broken")];
+    const targets = ["media/a.mkv", "elsewhere/a.mkv", "elsewhere/new/deep/a.mkv", "elsewhere/locked/a.mkv", "link/a.mkv", "broken/a.mkv", "media/file.mkv/a.mkv"];
+    const answers: boolean[] = [];
+    for (const source of sources) {
+      for (const target of [...targets.map((t) => path.join(dir, t)), "/a.mkv", "relative.mkv"]) {
+        const answer = await crossesVolumesAsync(source, target);
+        expect(answer, `${source} -> ${target}`).toBe(crossesVolumes(source, target));
+        answers.push(answer);
+      }
+    }
+    expect(new Set(answers)).toEqual(new Set([true, false]));
   });
 });
