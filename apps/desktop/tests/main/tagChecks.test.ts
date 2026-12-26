@@ -102,18 +102,29 @@ describe("AppController: background tag checks", () => {
 
   it("stops asking, and changes nothing, once the plan is dropped", async () => {
     await controller.fetch();
-    controller.removeFiles([controller.getState().files[0]!.id]);
+    controller.setOptions({ mediaType: "music" });
     const pushed = states.length;
     await answer("One", found("One"));
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(asked).toEqual(["One"]);
     expect(states).toHaveLength(pushed);
 
-    // A new fetch checks the files that are left.
+    // A new fetch checks them again.
     await controller.fetch();
+    await answer("One", found("One"));
     await answer("Three", found("Three"));
     await answer("Two", found("Two"));
+    await vi.waitFor(() => expect(statuses(states.at(-1))).toEqual(["verified", "verified", "verified"]));
+  });
+
+  it("goes on with the files left when one is removed", async () => {
+    await controller.fetch();
+    await controller.removeFiles([controller.getState().files.find((f) => f.name === "Two.mp3")!.id]);
+    expect(controller.getState().plan).toBe("planned");
+    await answer("One", found("One"));
+    await answer("Three", found("Three"));
     await vi.waitFor(() => expect(statuses(states.at(-1))).toEqual(["verified", "verified"]));
+    expect(asked).not.toContain("Two");
   });
 
   it("keeps a cleared match cleared", async () => {

@@ -81,7 +81,7 @@ describe("AppController: state and files", () => {
     expect((await h.controller.addPaths([txt], { filterExplicitFiles: false })).added).toBe(1);
   });
 
-  it("removes and clears files, dropping the plan", async () => {
+  it("removes files, keeping the plan, and clears them, dropping it", async () => {
     h = await createHarness(KEYS_TOML);
     await h.touch("Inception.2010.mkv");
     await h.touch("Unknown.Film.2021.mkv");
@@ -89,11 +89,13 @@ describe("AppController: state and files", () => {
     await h.controller.fetch();
     expect(h.controller.getState().plan).toBe("planned");
     const [first] = h.controller.getState().files;
-    h.controller.removeFiles([first!.id]);
+    await h.controller.removeFiles([first!.id]);
     expect(h.controller.getState().files).toHaveLength(1);
-    expect(h.controller.getState().plan).toBe("none");
+    expect(h.controller.getState().operations).toHaveLength(1);
+    expect(h.controller.getState().plan).toBe("planned");
     h.controller.clearFiles();
     expect(h.controller.getState().files).toEqual([]);
+    expect(h.controller.getState().plan).toBe("none");
   });
 
   it("drops the plan when the media type or provider changes", async () => {

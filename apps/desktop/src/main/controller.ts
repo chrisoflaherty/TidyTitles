@@ -417,16 +417,41 @@ export class AppController {
     );
   }
 
-  removeFiles(ids: readonly number[]): void {
+  /** Take files off the list. The others keep their matches, answers, and typed names. */
+  async removeFiles(ids: readonly number[]): Promise<void> {
     if (this.busy) return;
     const remove = new Set(ids);
-    const before = this.files.length;
+    const indexes = this.files.flatMap((f, i) => (remove.has(f.id) ? [i] : []));
+    if (indexes.length === 0) return;
+    const { corrector, session } = this;
+    // A rename that stopped partway leaves files that cannot be planned again.
+    const keep =
+      this.plan === "planned" &&
+      indexes.length < this.files.length &&
+      this.operations?.every((op) => op.status === "pending" || op.status === "skipped");
     this.files = this.files.filter((f) => !remove.has(f.id));
-    const removed = before - this.files.length;
-    if (removed === 0) return;
-    this.resetPlan();
-    this.setStatus(`Removed ${plural(removed, "file")} from the list`);
-    this.emitState();
+    this.setStatus(`Removed ${plural(indexes.length, "file")} from the list`);
+    if (!corrector || !session || !keep) {
+      this.resetPlan();
+      this.emitState();
+      return;
+    }
+    const contested = corrector.remove(indexes);
+    this.operations = corrector.operations;
+    // Go on with the tag checks of the files that are left.
+    this.tagChecks?.abort();
+    this.startTagChecks(session, corrector.operations);
+    if (!contested) {
+      this.emitState();
+      return;
+    }
+    try {
+      await this.correct(corrector, () => corrector.replan([]));
+    } catch (error) {
+      this.resetPlan();
+      this.setStatus(`Could not update the new names: ${errorMessage(error)}. Fetch metadata again.`, "error");
+      this.emitState();
+    }
   }
 
   clearFiles(): void {

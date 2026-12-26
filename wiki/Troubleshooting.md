@@ -385,7 +385,7 @@ No TMDB or TVDB key is set. Add one in **Settings** → **API Keys**.
 
 ### Rename is grayed out
 
-Fetch metadata first, and make sure at least one file is ready (not all skipped). Changing **Type**, **Provider**, the list, or settings that affect lookups (such as the language) after fetching clears the new names; fetch again.
+Fetch metadata first, and make sure at least one file is ready (not all skipped). Changing **Type** or **Provider**, adding files, clearing the list, or changing settings that affect lookups (such as the language) after fetching clears the new names; fetch again.
 
 ### The window will not close
 

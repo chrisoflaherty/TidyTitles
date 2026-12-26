@@ -46,7 +46,7 @@ Recognized extensions:
 - Video: `.mkv`, `.mp4`, `.avi`, `.mov`, `.wmv`, `.flv`, `.webm`, `.m4v`, `.mpg`, `.mpeg`, `.ts`, `.m2ts`
 - Audio: `.mp3`, `.flac`, `.m4a`, `.ogg`, `.opus`, `.wav`, `.aiff`, `.wma`, `.aac`, `.ape`
 
-To **remove** a file from the list, click its row and press Delete or Backspace. To empty the list, click **Clear** (Shift+Cmd+Backspace / Ctrl+Shift+Backspace). Removing files from the list never touches them on disk.
+To **remove** a file from the list, click its row and press Delete or Backspace. To empty the list, click **Clear** (Shift+Cmd+Backspace / Ctrl+Shift+Backspace). Removing files from the list never touches them on disk. After a fetch, the other files keep their matches, your answers, and the names you typed; a file marked **Duplicate name** gets the name if the file that had it is removed.
 
 ## 2. Choose the options
 
