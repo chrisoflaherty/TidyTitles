@@ -13,7 +13,7 @@
  */
 
 import { constants, statSync } from "node:fs";
-import { access, readdir } from "node:fs/promises";
+import { access, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { getFileType, pathStem, pathSuffix, type AssociatedFile } from "./associatedFiles";
 
@@ -41,13 +41,25 @@ interface FolderIndex {
   keys: ReadonlySet<string> | undefined;
 }
 
+/**
+ * Rejects when the names in `dir` cannot be reached. Its mode usually tells,
+ * and is known once the folder is listed; an access check asks an SMB server
+ * again for every folder.
+ */
+async function mustBeEnterable(dir: string): Promise<void> {
+  const { mode, uid } = await stat(dir);
+  const mine = uid === process.getuid?.();
+  if (mine ? mode & 0o100 : (mode & 0o111) === 0o111) return;
+  await access(dir, constants.X_OK);
+}
+
 async function indexFolder(dir: string): Promise<FolderIndex> {
   let names: string[] = [];
   let keys: Set<string> | undefined;
   try {
     names = await readdir(dir);
     // A folder that can be listed but not entered fails every question; let it.
-    await access(dir, constants.X_OK);
+    await mustBeEnterable(dir);
     keys = new Set(names.map(coarseNameKey));
   } catch {
     // Missing or unreadable: ask the disk about every companion.
