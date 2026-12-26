@@ -16,6 +16,7 @@ import { createMovie } from "../src/models";
 import type { MovieProvider } from "../src/providers/base";
 import { MEDIA_EXTENSIONS } from "../src/scan";
 import { RenameSession, undoLastRename } from "../src/session";
+import { fingerprintOf } from "../src/transfer";
 import { automaticBlocker, processWatchBatch, watchSessionSettings } from "../src/watchBatch";
 import type { WatchMode } from "../src/watchConfig";
 import type { WatchEvent } from "../src/watchEvents";
@@ -152,6 +153,21 @@ describe("automatic mode", () => {
     await run(s, SETTLE * 3);
     expect(ofType("ready")).toHaveLength(1);
     expect(await names()).toEqual(["Inception.2010.1080p.mkv"]);
+  });
+
+  it("leaves a same-drive undo alone when the watcher never saw the original move", async () => {
+    const source = path.join(inbox, "Inception.2010.mkv");
+    const destination = path.join(dir, "Inception (2010).mkv");
+    await writeFile(destination, "movie");
+    const fingerprint = fingerprintOf(destination)!;
+    await config.saveHistory([{ source, destination, fingerprint, associatedFiles: [] }]);
+    const watcher = service();
+    await watcher.start();
+    expect(await undoLastRename(config)).toMatchObject({ undone: 1 });
+    expect(fingerprintOf(source)).toEqual(fingerprint);
+    await run(watcher, SETTLE * 3);
+    expect(ofType("ready")).toEqual([]);
+    expect(await names()).toEqual(["Inception.2010.mkv"]);
   });
 
   it("does not reprocess a copy-based undo by another process on a drive without links", async () => {

@@ -581,7 +581,7 @@ async function undoItems(
     const mainDone = tagUndo.outcome?.reason === "failed" ? false : await undoOne(mainRecord);
     if (mainRestored && !op.transfer && config) {
       const restored = fingerprintOf(op.source);
-      if (restored && (!op.fingerprint || fileIdentity(restored) !== fileIdentity(op.fingerprint))) {
+      if (restored) {
         try {
           // Publish before moving the next file, which can take longer than the settle period.
           await config.rememberRestored(fileIdentity(restored));

@@ -1060,7 +1060,7 @@ export class ConfigService {
   }
 
   /** Undo removes the history entry. A running watcher in another process
-   * still needs to recognize restored files that acquired a new identity. */
+   * may never have seen the original move, even on the same drive. */
   get restoredFile(): string {
     return path.join(this.configDir, "watch-restored.json");
   }
