@@ -179,6 +179,21 @@ export function crossesVolumes(source: string, destination: string): boolean {
   return destDev !== undefined && destDev !== sourceDev;
 }
 
+/**
+ * `crossesVolumes` without blocking: the same questions in the same order.
+ * On a network share, each answer can take a request.
+ */
+export async function crossesVolumesAsync(source: string, destination: string): Promise<boolean> {
+  const deviceOf = (p: string) => stat(p, { bigint: true }).then((info) => info.dev, () => undefined);
+  const sourceDev = await deviceOf(source);
+  if (sourceDev === undefined) return false;
+  for (let current = path.resolve(path.dirname(destination)); ; current = path.dirname(current)) {
+    const destDev = await deviceOf(current);
+    if (destDev !== undefined) return destDev !== sourceDev;
+    if (path.dirname(current) === current) return false;
+  }
+}
+
 async function preserveTimes(source: string, destination: string): Promise<void> {
   try {
     const st = await stat(source);

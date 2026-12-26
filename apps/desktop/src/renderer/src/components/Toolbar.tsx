@@ -186,7 +186,8 @@ export function OptionsBar({
         <span>Transfer</span>
         <select
           value={options.transferMode}
-          disabled={disabled}
+          // Choosing another mode ends a check that a slow share holds up.
+          disabled={disabled && app.busy !== "checking"}
           onChange={(e) => change({ transferMode: e.target.value as TransferMode })}
           data-testid="transfer-mode"
         >

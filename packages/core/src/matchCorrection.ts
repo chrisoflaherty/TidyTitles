@@ -142,7 +142,7 @@ export interface PlanCorrectorOptions {
    */
   destinationDir?: string | DestinationDirResolver;
   /** Applied to every new plan (for example to mark hard links that cannot work). */
-  afterPlan?: (operations: PlannedOperation[]) => PlannedOperation[];
+  afterPlan?: (operations: PlannedOperation[]) => Promise<PlannedOperation[]>;
 }
 
 export interface ChooseMatchOptions {
@@ -646,7 +646,7 @@ export class PlanCorrector {
       }
       operations[i] = op;
     });
-    this.ops = this.options.afterPlan ? this.options.afterPlan(operations) : operations;
+    this.ops = this.options.afterPlan ? await this.options.afterPlan(operations) : operations;
     return this.ops;
   }
 }

@@ -129,7 +129,7 @@ describe("AppController: transfer modes", () => {
   it("switches the transfer mode of a plan without fetching again", async () => {
     h = await createHarness(KEYS_TOML);
     await plan(h, ["Inception.2010.720p.mkv"]);
-    h.controller.setOptions({ transferMode: "hardlink" });
+    await h.controller.setOptions({ transferMode: "hardlink" });
     const state = h.controller.getState();
     expect(state.plan).toBe("planned");
     expect(state.options.transferMode).toBe("hardlink");

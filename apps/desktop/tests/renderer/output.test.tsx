@@ -79,6 +79,15 @@ describe("main window", () => {
     expect(await screen.findByTestId("output-movie")).toBeTruthy();
   });
 
+  it("keeps only the transfer mode open while a new one is checked", async () => {
+    createFakeApi({ ...planned, busy: "checking" });
+    render(<App />);
+    expect((await screen.findByTestId("transfer-mode") as HTMLSelectElement).disabled).toBe(false);
+    for (const id of ["media-type", "provider", "rename", "fetch"]) {
+      expect((screen.getByTestId(id) as HTMLButtonElement).disabled, id).toBe(true);
+    }
+  });
+
   it("says so when files stay in their folders", async () => {
     createFakeApi(appState({ files }));
     render(<App />);
