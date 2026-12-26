@@ -33,7 +33,7 @@ describe("AppController: real paths of listed files", () => {
     vi.mocked(realpathSync).mockClear();
     expect(await h.controller.addPaths([path.join(root, "One More.mkv")])).toEqual({ added: 1, total: 11 });
     // The new file only: once in core's collectMediaFiles, once for the list.
-    expect(realpathSync).toHaveBeenCalledTimes(2);
+    expect(realpathSync).toHaveBeenCalledTimes(0);
     expect(await h.controller.addPaths([root])).toEqual({ added: 0, total: 11 });
   });
 

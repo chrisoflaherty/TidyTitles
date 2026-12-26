@@ -23,7 +23,7 @@ import {
   getTemplateFieldDocs,
   applyTransferChecks,
   availableProviderChoices,
-  collectMediaFiles,
+  collectMediaFilesWithRealPaths,
   createDefaultSettings,
   forceTypeForChoice,
   getApiKeyStatus,
@@ -328,17 +328,18 @@ export class AppController {
     this.busy = "adding";
     this.emitState();
     try {
-      const found = await collectMediaFiles(paths, {
+      const found = await collectMediaFilesWithRealPaths(paths, {
         recursive: this.options.recursive,
         mediaType: forceTypeForChoice(this.options.mediaType),
         filterExplicitFiles,
       });
       const seen = new Set(this.files.map((f) => (this.linkFree.has(f.path) ? f.path : this.realKey(f.path))));
       let added = 0;
-      for (const file of found) {
-        const key = this.realKey(file);
-        if (seen.has(key)) continue;
-        seen.add(key);
+      for (const { path: file, realPath } of found) {
+        if (realPath === file) this.linkFree.add(file);
+        else this.linkFree.delete(file);
+        if (seen.has(realPath)) continue;
+        seen.add(realPath);
         this.files.push(this.makeEntry(file));
         onAdded?.(file);
         added += 1;
