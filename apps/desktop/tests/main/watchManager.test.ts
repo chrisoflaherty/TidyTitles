@@ -323,6 +323,23 @@ describe("WatchManager while the folders are still being listed", () => {
     expect(manager.processExisting()).toBe(2);
   });
 
+  it("waits for a quick listing, but not for a slow one", async () => {
+    const slow = slowFs("slow");
+    const { manager, applied } = await setup({ existing: ["Inception.2010.mkv", "slow/Alien.1979.mkv"], fs: slow.fs, listing: true });
+    slow.release();
+    await applied;
+    await saveWatch({ settleSeconds: 4 });
+    await manager.applyWithin(60_000); // resolves as soon as the folders are listed
+    expect(manager.getState()).toMatchObject({ existing: 2 });
+    slow.hold();
+    await saveWatch({ settleSeconds: 5 });
+    await manager.applyWithin(20);
+    expect(manager.getState()).toMatchObject({ existing: 0, folders: [{ scanning: true }] });
+    slow.release();
+    await tick();
+    expect(manager.getState()).toMatchObject({ existing: 2 });
+  });
+
   it("ends in the last settings when they change during the listing", async () => {
     const slow = slowFs("slow");
     const { manager, clock } = await setup({ existing: ["slow/Alien.1979.mkv", "fast/Inception.2010.mkv"], fs: slow.fs, listing: true });

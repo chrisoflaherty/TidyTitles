@@ -283,11 +283,6 @@ function startMain(
     ...(options.watchTimings ? { timings: options.watchTimings } : {}),
   });
 
-  /** Watch what the settings say. Never awaited: listing the folders can take minutes on a slow share. */
-  const applyWatch = () => {
-    void watch.apply().catch((error: unknown) => console.error("[watch] could not start:", error));
-  };
-
   // -------------------------------------------------------------------------
   // Security policy for every web contents
   // -------------------------------------------------------------------------
@@ -386,7 +381,7 @@ function startMain(
   handle(IPC.previewTemplates, (templates) => previewTemplates(parseTemplates(templates)));
   handle(IPC.saveSettings, async (settings) => {
     const result = await controller.saveSettings(parseEditableSettings(settings));
-    if (result.ok) applyWatch();
+    if (result.ok) await watch.applyWithin();
     return result;
   });
   handle(IPC.getMatchContext, (fileId) => controller.getMatchContext(parseFileId(fileId)));
@@ -725,10 +720,9 @@ function startMain(
     });
     installMenu();
     await controller.init();
+    await watch.applyWithin().catch((error: unknown) => console.error("[watch] could not start:", error));
     updates = await createUpdates();
     await ensureWindow();
-    // After the window: loading it must not compete with (or hang behind) the listing.
-    applyWatch();
     started = true;
     // Anything that arrived while the window was loading.
     if (opened.size > 0) announceOpened();

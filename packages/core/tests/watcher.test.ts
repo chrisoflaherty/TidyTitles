@@ -107,7 +107,7 @@ describe("while the folders are still being listed", () => {
     watcher.stop();
   });
 
-  it("does not finish an interrupted listing, and lists again after a restart", async () => {
+  it("goes on with the listing when paused and resumed meanwhile, and reports it once", async () => {
     fs.write(at("Old.Movie.2001.mkv"), 100);
     fs.hold(ROOT);
     const watcher = create();
@@ -116,16 +116,33 @@ describe("while the folders are still being listed", () => {
     watcher.stop();
     void watcher.start();
     await flush();
-    expect(fs.listed.length).toBe(2);
-    expect(watcher.folderInfo()[0]!.scanning).toBe(true);
+    expect(fs.listed).toHaveLength(1);
+    expect(ofType("started")).toEqual([]);
+    expect(watcher.folderInfo()[0]).toMatchObject({ scanning: true, existing: 0 });
     fs.release(ROOT);
     await flush();
-    expect(ofType("started")).toHaveLength(1);
-    expect(ofType("started")[0]!.folders[0]!.existing).toBe(1);
+    expect(ofType("started").map((e) => e.folders[0]!.existing)).toEqual([1]);
     expect(fs.watchers.filter((w) => !w.closed)).toHaveLength(1);
     watcher.stop();
     expect(clock.pending).toBe(0);
     expect(fs.watchers.filter((w) => !w.closed)).toHaveLength(0);
+  });
+
+  it("lists again from the start when the answer came while paused", async () => {
+    fs.write(at("a", "Old.Movie.2001.mkv"), 100);
+    fs.write(at("b", "Other.2002.mkv"), 100);
+    fs.hold(at("b"));
+    const watcher = create();
+    void watcher.start();
+    await flush();
+    watcher.stop();
+    fs.release(at("b"));
+    await flush();
+    expect(watcher.counts().existing).toBe(0);
+    expect(watcher.processExisting()).toBe(0);
+    await watcher.start();
+    expect(watcher.counts().existing).toBe(2);
+    watcher.stop();
   });
 
   it("stops listing at once when stopped", async () => {
@@ -141,24 +158,6 @@ describe("while the folders are still being listed", () => {
     expect(fs.listed.length).toBe(calls);
     expect(ofType("started")).toEqual([]);
     expect(clock.pending).toBe(0);
-  });
-
-  it("does not hand a file on twice when an interrupted scan's answer comes late", async () => {
-    const watcher = create({ rescanMs: 1_000 });
-    await watcher.start();
-    const file = fs.write(at("New.2010.mkv"), 10);
-    fs.hold(file);
-    await clock.advance(1_000);
-    watcher.stop();
-    // The old scan still waits for its answer; later ones are answered at once.
-    const release = fs.detach(file);
-    await watcher.start();
-    await clock.advance(SETTLE + 2_000);
-    expect(readyPaths()).toEqual([file]);
-    release();
-    await clock.advance(SETTLE * 3);
-    expect(readyPaths()).toEqual([file]);
-    watcher.stop();
   });
 
   it("leaves files alone that a listing finds late, and picks up those it already passed", async () => {

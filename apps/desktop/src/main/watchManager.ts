@@ -47,6 +47,8 @@ type ReviewFile = Extract<WatchFileOutcome, { result: "review" }>;
 export const WATCH_BATCH_SIZE = 100;
 /** At most this many files are added to the list at once (the limit of a drop). */
 export const MAX_WATCH_ADD = 10_000;
+/** How long the window and Save wait for the folders to be listed. */
+export const LISTING_WAIT_MS = 250;
 /** Activity entries kept. */
 export const MAX_ACTIVITY = 2_000;
 
@@ -103,11 +105,16 @@ export class WatchManager {
   }
 
   /**
-   * Start, restart, or stop watching to match the settings. Resolves once the
-   * folders have been listed, which can take minutes on a slow share or never
-   * end on one that hangs: the window and Save do not wait for it. A later
-   * call takes over at once.
+   * `apply`, waiting for the folders to be listed only up to `ms`: a slow or
+   * dead share must not hold back the window or Save. The listing goes on.
    */
+  async applyWithin(ms = LISTING_WAIT_MS): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)));
+    await Promise.race([this.apply(), timeout]).finally(() => clearTimeout(timer));
+  }
+
+  /** Start, restart, or stop watching to match the settings. Resolves once the folders are listed. */
   async apply(): Promise<void> {
     if (this.disposed) return;
     const watch = this.settings.watch;
@@ -127,7 +134,7 @@ export class WatchManager {
         this.changed();
         return;
       }
-      const watcher: FolderWatcher = new FolderWatcher({
+      this.watcher = new FolderWatcher({
         folders: watch.folders,
         recursive: watch.recursive,
         extensions: extensionsForMediaType(undefined),
@@ -139,16 +146,10 @@ export class WatchManager {
         ...(this.options.clock ? { clock: this.options.clock } : {}),
         ...(this.options.platform ? { platform: this.options.platform } : {}),
         ...this.options.timings,
-        // A replaced watcher may still be waiting for the disk: what it finds then is stale.
-        onEvent: (event) => {
-          if (watcher === this.watcher) this.onEvent(event);
-        },
-        onReady: (files) => {
-          if (watcher === this.watcher) this.queue.add(files);
-        },
+        onEvent: (event) => this.onEvent(event),
+        onReady: (files) => this.queue.add(files),
         onListed: () => this.changed(),
       });
-      this.watcher = watcher;
       if (!this.paused) await this.startWatcher();
     }
     this.changed();
@@ -183,7 +184,7 @@ export class WatchManager {
     this.changed();
   }
 
-  /** Treat the files already in the folders as new arrivals (folders still being listed are left out). */
+  /** Treat the files already in the folders as new arrivals. */
   processExisting(): number {
     const n = this.watcher?.processExisting() ?? 0;
     if (n > 0) this.log({ kind: "info", path: "", text: `Processing ${plural(n, "file")} that ${n === 1 ? "was" : "were"} already in the watch folders` });
@@ -256,7 +257,7 @@ export class WatchManager {
     this.taking = true;
     try {
       if (watcherKey(this.settings.watch) !== this.key) {
-        void this.apply(); // Takes over at once; the listing can go on for long.
+        void this.apply(); // A listing that hangs must not block later arrivals.
         return { kind: "nothing" };
       }
       return this.settings.watch.mode === "automatic" ? await this.takeAutomatic() : await this.takeForReview(this.queue.take(MAX_WATCH_ADD));

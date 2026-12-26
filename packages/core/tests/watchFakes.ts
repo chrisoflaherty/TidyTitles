@@ -183,13 +183,6 @@ export class MemoryFs implements WatchFileSystem {
     this.held.delete(this.norm(p));
   }
 
-  /** Calls already waiting stay on hold; later ones are answered at once. */
-  detach(p: string): () => void {
-    const release = this.held.get(this.norm(p))?.release ?? (() => {});
-    this.held.delete(this.norm(p));
-    return release;
-  }
-
   async readdir(dir: string): Promise<WatchDirEntry[]> {
     const d = this.norm(dir);
     this.listed.push(d);
