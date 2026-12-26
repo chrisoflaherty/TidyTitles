@@ -16,6 +16,8 @@ import { FileRenamer } from "../src/renamer";
 
 describe.skipIf(process.platform !== "win32")("exFAT on Windows", () => {
   let dir = "";
+  /** Where the volume is mounted, and the folder on it that the tests use. */
+  let mount = "";
   let volume = "";
   let unavailable: string | undefined;
 
@@ -36,8 +38,8 @@ describe.skipIf(process.platform !== "win32")("exFAT on Windows", () => {
 
   beforeAll(() => {
     dir = mkdtempSync(path.join(realpathSync.native(os.tmpdir()), "tidytitles-exfat-"));
-    volume = path.join(dir, "volume");
-    mkdirSync(volume);
+    mount = path.join(dir, "mount");
+    mkdirSync(mount);
     try {
       diskpart(
         `create vdisk file="${disk()}" maximum=64 type=expandable`,
@@ -45,18 +47,22 @@ describe.skipIf(process.platform !== "win32")("exFAT on Windows", () => {
         "attach vdisk",
         "create partition primary",
         "format fs=exfat label=TTTEST quick",
-        `assign mount="${volume}"`,
+        `assign mount="${mount}"`,
       );
     } catch (error) {
       const { stdout, message } = error as { stdout?: string; message: string };
       unavailable = `No exFAT test disk: ${stdout || message}`;
       console.warn(unavailable);
+      return;
     }
+    // Not the root: Windows answers "not found" when asked to list an empty one.
+    volume = path.join(mount, "media");
+    mkdirSync(volume);
   }, 120_000);
 
   afterAll(() => {
     for (const cleanUp of [
-      () => execFileSync("mountvol", [volume, "/D"], { stdio: "pipe" }),
+      () => execFileSync("mountvol", [mount, "/D"], { stdio: "pipe" }),
       () => diskpart(`select vdisk file="${disk()}"`, "detach vdisk"),
       () => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }),
     ]) {
