@@ -480,6 +480,53 @@ describe("parseFiles concurrency", () => {
     await expect(service({ musicParser: parser, parseConcurrency: 2 }).parseFiles(files)).rejects.toThrow("unreadable");
     expect(calls).toBeLessThanOrEqual(2);
   });
+
+  /** Tag reads that wait until `finish` is called. */
+  function heldParser() {
+    const waiting: Array<() => void> = [];
+    const parser: MusicParser = {
+      canRead: () => true,
+      parse: vi.fn(async (filePath: string) => {
+        await new Promise<void>((resolve) => waiting.push(resolve));
+        return createParsedMusicInfo({ rawFilename: path.basename(filePath), source: "tags", title: "T" });
+      }),
+    };
+    return { parser, finish: () => waiting.splice(0).forEach((resolve) => resolve()) };
+  }
+
+  it("rejects at once on abort, reads no further file, and drops late results", async () => {
+    const files = Array.from({ length: 30 }, (_, i) => path.join(dir, `${i}.mp3`));
+    const { parser, finish } = heldParser();
+    const controller = new AbortController();
+    const progress = vi.fn();
+    const parsing = service({ musicParser: parser, parseConcurrency: 4 }).parseFiles(files, progress, controller.signal);
+    await tick();
+    finish();
+    await tick();
+    expect(parser.parse).toHaveBeenCalledTimes(8);
+    expect(progress).toHaveBeenCalledTimes(4);
+
+    controller.abort(new Error("stop"));
+    // Rejects although four reads are still pending.
+    await expect(parsing).rejects.toThrow("stop");
+    finish();
+    await tick();
+    expect(parser.parse).toHaveBeenCalledTimes(8);
+    expect(progress).toHaveBeenCalledTimes(4);
+  });
+
+  it("passes the signal of processFiles to the tag reads", async () => {
+    const files = Array.from({ length: 30 }, (_, i) => path.join(dir, `${i}.mp3`));
+    const { parser, finish } = heldParser();
+    const controller = new AbortController();
+    const planning = service({ musicParser: parser }).processFiles(files, { signal: controller.signal });
+    await tick();
+    controller.abort(new Error("stop"));
+    await expect(planning).rejects.toThrow("stop");
+    finish();
+    await tick();
+    expect(parser.parse).toHaveBeenCalledTimes(8);
+  });
 });
 
 const artist = bohemian.artist;
