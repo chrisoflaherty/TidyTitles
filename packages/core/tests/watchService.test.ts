@@ -10,11 +10,12 @@ import { appendFile, link, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeF
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ConfigService, createDefaultSettings, type Settings } from "../src/config";
+import { ConfigService, createDefaultSettings, type HistoryOperation, type Settings } from "../src/config";
 import { ProviderError } from "../src/errors";
 import { createMovie } from "../src/models";
 import type { MovieProvider } from "../src/providers/base";
 import { MEDIA_EXTENSIONS } from "../src/scan";
+import { FileRenamer } from "../src/renamer";
 import { RenameSession, undoLastRename } from "../src/session";
 import { fingerprintOf } from "../src/transfer";
 import { automaticBlocker, processWatchBatch, watchSessionSettings } from "../src/watchBatch";
@@ -596,5 +597,171 @@ describe("automaticBlocker", () => {
     expect(automaticBlocker(withStatus("manual_selection") as never)).toBe("not_renamable");
     expect(automaticBlocker(withStatus("unverified") as never)).toBe("unverified");
     expect(automaticBlocker({ ...withStatus("auto_matched"), mediaFile: { ...withStatus("auto_matched").mediaFile, selectionSkipped: true } } as never)).toBe("several_matches");
+  });
+});
+
+describe("undo while a watcher runs in another process", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  /** Files "renamed" from the inbox to `dir/renamed`, recorded in the history. */
+  async function renamed(count: number): Promise<HistoryOperation[]> {
+    await mkdir(path.join(dir, "renamed"));
+    const operations: HistoryOperation[] = [];
+    for (let i = 0; i < count; i++) {
+      const destination = path.join(dir, "renamed", `Movie ${i}.mkv`);
+      await writeFile(destination, `movie ${i}`);
+      operations.push({ source: path.join(inbox, `movie.${i}.mkv`), destination, fingerprint: fingerprintOf(destination)!, associatedFiles: [] });
+    }
+    await config.saveHistory(operations);
+    return operations;
+  }
+
+  /** The other process: its own ConfigService, reading only what is on disk. */
+  function otherProcess() {
+    const other = new ConfigService({ configDir: config.configDir, cacheDir: config.cacheDir, env: {} });
+    const known = new HistoryIdentities(other);
+    const unknown = async (): Promise<string[]> => {
+      await known.refresh();
+      return (await names()).filter((n) => !known.has(fileIdentity(fingerprintOf(path.join(inbox, n))!)));
+    };
+    return { other, unknown };
+  }
+
+  /** Runs `after` when a file was just moved back, before anything else happens. */
+  class SteppedRenamer extends FileRenamer {
+    constructor(private readonly after: (moved: number) => Promise<void>) {
+      super();
+    }
+    private moved = 0;
+    override async rename(...args: Parameters<FileRenamer["rename"]>): Promise<void> {
+      await super.rename(...args);
+      await this.after(++this.moved);
+    }
+  }
+
+  it("knows every file the moment it is back, even when the entry leaves the history meanwhile", async () => {
+    await renamed(8);
+    const { other, unknown } = otherProcess();
+    const settings = await other.load();
+    settings.history.maxEntries = 1;
+    const remember = vi.spyOn(config, "rememberRestored");
+    const seen: string[][] = [];
+    const renamer = new SteppedRenamer(async (moved) => {
+      if (moved === 3) await other.saveHistory([]);
+      seen.push(await unknown());
+    });
+    expect(await undoLastRename(config, { renamer })).toMatchObject({ undone: 8, failed: 0 });
+    expect(seen).toEqual(Array.from({ length: 8 }, () => []));
+    expect(await unknown()).toEqual([]);
+    // One write for all of them.
+    expect(remember).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the restored files known when another undo fills the list mid-move", async () => {
+    await renamed(4);
+    const { other, unknown } = otherProcess();
+    const renamer = new SteppedRenamer(async (moved) => {
+      if (moved !== 1) return;
+      // The other client undoes a full batch followed by a single file.
+      const ids = Array.from({ length: 4096 }, (_, i) => `other-${i}`);
+      await other.rememberRestored(ids, ids.length);
+      await other.rememberRestored(["latest"], 1);
+      expect(await config.restoredIdentities()).not.toContain(fileIdentity(fingerprintOf(path.join(inbox, "movie.3.mkv"))!));
+      expect(await unknown()).toEqual([]); // still covered by history
+    });
+    expect(await undoLastRename(config, { renamer })).toMatchObject({ undone: 4, failed: 0 });
+    expect(await config.loadHistory()).toEqual([]);
+    expect(await unknown()).toEqual([]);
+    expect(await other.restoredIdentities()).toContain("latest");
+  });
+
+  it("leaves file workers available while inspecting a slow share", async () => {
+    await renamed(12);
+    const stat = nodeWatchFileSystem.stat;
+    let active = 0;
+    let peak = 0;
+    vi.spyOn(nodeWatchFileSystem, "stat").mockImplementation(async (p) => {
+      peak = Math.max(peak, ++active);
+      try {
+        return await stat(p);
+      } finally {
+        active--;
+      }
+    });
+    expect(await undoLastRename(config)).toMatchObject({ undone: 12 });
+    expect(peak).toBe(2);
+  });
+
+  it("knows every file after a crash and a repeated undo", async () => {
+    await renamed(6);
+    const { unknown } = otherProcess();
+    const crash = new SteppedRenamer(async (moved) => {
+      if (moved === 3) throw new Error("killed");
+    });
+    await expect(undoLastRename(config, { renamer: crash })).rejects.toThrow("killed");
+    expect(await names()).toHaveLength(3);
+    expect(await unknown()).toEqual([]);
+    expect(await undoLastRename(config)).toMatchObject({ undone: 3, missing: 3 });
+    expect(await config.loadHistory()).toEqual([]);
+    expect(await names()).toHaveLength(6);
+    expect(await unknown()).toEqual([]);
+    expect(await config.restoredIdentities()).toHaveLength(6);
+  });
+
+  it("writes a file on its own when it is not what the history recorded", async () => {
+    const operations = await renamed(5);
+    const [edited, editedAndBlocked, old] = operations as [HistoryOperation, HistoryOperation, HistoryOperation];
+    await appendFile(edited.destination, " edited");
+    await appendFile(editedAndBlocked.destination, " edited");
+    await writeFile(editedAndBlocked.source, "in the way");
+    delete old.fingerprint; // recorded by an older version
+    await config.clearLastHistory();
+    await config.saveHistory(operations);
+    const blocked = fileIdentity(fingerprintOf(editedAndBlocked.destination)!);
+    const { unknown } = otherProcess();
+    const remember = vi.spyOn(config, "rememberRestored");
+    expect(await undoLastRename(config)).toMatchObject({ undone: 4, failed: 1 });
+    expect(remember.mock.calls.map(([ids]) => ids.length)).toEqual([2, 1, 1]);
+    expect(await unknown()).toEqual([path.basename(editedAndBlocked.source)]);
+    // Still a new file to watchers: it was changed and undo did not move it.
+    expect(await config.restoredIdentities()).not.toContain(blocked);
+  });
+
+  it("writes each file on its own when the write for all of them fails", async () => {
+    await renamed(3);
+    const { unknown } = otherProcess();
+    const remember = vi.spyOn(config, "rememberRestored").mockRejectedValueOnce(new Error("in use"));
+    expect(await undoLastRename(config)).toMatchObject({ undone: 3, failed: 0 });
+    expect(remember).toHaveBeenCalledTimes(4);
+    expect(await unknown()).toEqual([]);
+  });
+
+  it("still reports each file watchers could not be told about", async () => {
+    await renamed(2);
+    vi.spyOn(config, "rememberRestored").mockRejectedValue(new Error("in use"));
+    const result = await undoLastRename(config);
+    expect(result).toMatchObject({ undone: 0, failed: 2 });
+    expect(result.items.map((i) => i.errors)).toEqual([
+      ["Restored movie.1.mkv but could not notify watch folders: Error: in use"],
+      ["Restored movie.0.mkv but could not notify watch folders: Error: in use"],
+    ]);
+    expect(await names()).toHaveLength(2);
+  });
+
+  it("leaves a file that came back on another drive to its own write", async () => {
+    const [operation] = await renamed(1);
+    const stat = nodeWatchFileSystem.stat;
+    vi.spyOn(nodeWatchFileSystem, "stat").mockImplementation(async (p) => {
+      const s = await stat(p);
+      return p === inbox ? { ...s, dev: "another drive" } : s;
+    });
+    const remember = vi.spyOn(config, "rememberRestored");
+    const calls: number[] = [];
+    const renamer = new SteppedRenamer(async () => void calls.push(remember.mock.calls.length));
+    expect(await undoLastRename(config, { renamer })).toMatchObject({ undone: 1 });
+    expect(calls).toEqual([0]);
+    expect(remember.mock.calls).toEqual([[[fileIdentity(operation!.fingerprint!)], 1]]);
   });
 });

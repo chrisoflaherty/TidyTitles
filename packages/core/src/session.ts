@@ -19,7 +19,8 @@
  */
 
 import path from "node:path";
-import { fileIdentity } from "./watcher";
+import { mapConcurrent } from "./concurrency";
+import { fileIdentity, nodeWatchFileSystem } from "./watcher";
 import {
   toHistoryOperation,
   type ConfigService,
@@ -518,7 +519,48 @@ export interface UndoOptions {
 interface UndoItemInternal extends UndoItemResult {
   /** What is still to undo after the attempt (for rewriting history). */
   remaining?: HistoryOperation;
+  /** Actual identity successfully announced to other watch processes. */
+  notifiedIdentity?: string;
   moved: boolean;
+}
+
+/** Leave two of Node's four file workers free if a network share stalls. */
+const EXAMINE_CONCURRENCY = 2;
+
+/**
+ * Tell watch folders, before any file moves, about the files a move within
+ * one drive puts back as they are: one write instead of one per file.
+ * Returns the identities written; every other restored file needs its own
+ * write. Only files that still are what the history recorded count, so a
+ * file that is then not restored was known to watchers anyway.
+ */
+async function rememberUnchanged(operations: readonly HistoryOperation[], config: ConfigService): Promise<Set<string>> {
+  const devices = new Map<string, Promise<string | undefined>>();
+  const deviceOf = (folder: string) => {
+    let device = devices.get(folder);
+    if (!device) {
+      device = nodeWatchFileSystem.stat(folder).then((s) => s.dev, () => undefined);
+      devices.set(folder, device);
+    }
+    return device;
+  };
+  const identities = await mapConcurrent(operations, EXAMINE_CONCURRENCY, async (op) => {
+    // Restoring tags changes the file; copies and links leave the original alone.
+    if (!op.fingerprint || op.transfer || op.tags) return undefined;
+    const identity = fileIdentity(op.fingerprint);
+    const current = await nodeWatchFileSystem.stat(op.destination).catch(() => undefined);
+    if (current?.kind !== "file" || fileIdentity(current) !== identity) return undefined;
+    return (await deviceOf(path.dirname(op.source))) === current.dev ? identity : undefined;
+  });
+  const unchanged = new Set(identities.filter((id) => id !== undefined));
+  if (unchanged.size === 0) return unchanged;
+  try {
+    await config.rememberRestored([...unchanged], operations.length);
+    return unchanged;
+  } catch {
+    // Each restored file is then written, and a failure reported, on its own.
+    return new Set();
+  }
 }
 
 /** Undo one history operation's files: associated files first, then the main file. */
@@ -533,6 +575,7 @@ async function undoItems(
   }
   const ordered = [...operations].reverse();
   const results: UndoItemInternal[] = [];
+  const remembered = config ? await rememberUnchanged(ordered, config) : new Set<string>();
 
   for (const [i, op] of ordered.entries()) {
     options.progressCallback?.(i + 1, ordered.length, `Undoing: ${path.basename(op.destination)}`);
@@ -579,12 +622,15 @@ async function undoItems(
       errors.push(`${path.basename(op.destination)}: tags not restored: ${tagUndo.outcome.message ?? "unknown error"}`);
     }
     const mainDone = tagUndo.outcome?.reason === "failed" ? false : await undoOne(mainRecord);
+    let notifiedIdentity: string | undefined;
     if (mainRestored && !op.transfer && config) {
       const restored = fingerprintOf(op.source);
       if (restored) {
+        const identity = fileIdentity(restored);
         try {
           // Publish before moving the next file, which can take longer than the settle period.
-          await config.rememberRestored(fileIdentity(restored));
+          if (!remembered.has(identity)) await config.rememberRestored([identity], ordered.length);
+          notifiedIdentity = identity;
         } catch (error) {
           errors.push(`Restored ${path.basename(op.source)} but could not notify watch folders: ${String(error)}`);
         }
@@ -593,7 +639,7 @@ async function undoItems(
 
     const status: UndoItemStatus =
       errors.length > 0 ? "failed" : kept.length > 0 ? "kept" : moved ? "undone" : "missing";
-    const item: UndoItemInternal = { operation: op, status, errors, kept, moved, mainRestored };
+    const item: UndoItemInternal = { operation: op, status, errors, kept, moved, mainRestored, notifiedIdentity };
     if (tagUndo.outcome) item.tags = tagUndo.outcome;
     if (!mainDone || remainingAssoc.length > 0) {
       const remaining: HistoryOperation = { ...mainRecord, associatedFiles: remainingAssoc };
@@ -661,12 +707,11 @@ async function undoEntry(
 ): Promise<UndoResult> {
   const items = await undoItems(entry.operations, options, config);
   const left = items.filter((i) => i.remaining);
-  if (left.length === 0) {
-    await config.replaceHistoryEntry(entry, []);
-  } else if (items.some((i) => i.moved || i.tags?.status === "restored" || i.kept.some((k) => k.reason === "changed"))) {
+  if (left.length === 0 || items.some((i) => i.moved || i.tags?.status === "restored" || i.kept.some((k) => k.reason === "changed"))) {
     // History is undone last-first; store the remainder in the original order.
     const remaining = left.map((i) => i.remaining!).reverse();
-    await config.replaceHistoryEntry(entry, remaining);
+    const restored = items.map((i) => i.notifiedIdentity).filter((id) => id !== undefined);
+    await config.replaceHistoryEntry(entry, remaining, restored);
   }
   return toUndoResult(items);
 }
