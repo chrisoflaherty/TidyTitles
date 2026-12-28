@@ -9,6 +9,7 @@ import { statSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathStem, pathSuffix } from "./associatedFiles";
+import { mapConcurrent, OrderedProgress } from "./concurrency";
 import type {
   Album,
   Episode,
@@ -45,9 +46,49 @@ export interface CoverArtDownloaderOptions {
   timeoutMs?: number;
 }
 
+/**
+ * Folders whose TMDB posters download at once, while nothing goes wrong.
+ * TMDB staff say its image CDN only limits simultaneous connections, to 20:
+ * https://www.themoviedb.org/talk/62edd3ca46aed400917de201
+ */
+const TMDB_CONCURRENCY = 6;
+
+/** Where an item's art is saved, and the URLs to try in order. */
+interface ArtRequest {
+  filename: string;
+  urls: string[];
+}
+
+interface DownloadResult {
+  /** The saved or existing file. Absent when there is no art. */
+  path?: string;
+  /**
+   * Why there is no answer to share. "failed": no response, or an error other
+   * than a 404. "slow": the image was arriving when the time ran out.
+   */
+  trouble?: "failed" | "slow";
+}
+
+/** Shared by the folders downloading at once, so that all stop at the first trouble. */
+interface ParallelRun {
+  stopped: boolean;
+  /** Operations whose request failed. */
+  failed: number[];
+}
+
 /** Replace a path's final extension, like Python's `Path.with_suffix`. */
 function withSuffix(filePath: string, suffix: string): string {
   return path.join(path.dirname(filePath), pathStem(filePath) + suffix);
+}
+
+/** What is already at `destPath`: art if it is a file, undefined when nothing is there. */
+function existingArt(destPath: string): DownloadResult | undefined {
+  try {
+    const existing = statSync(destPath, { throwIfNoEntry: false });
+    return existing && (existing.isFile() ? { path: destPath } : {});
+  } catch {
+    return {};
+  }
 }
 
 /** Service for downloading cover art for media files. */
@@ -85,11 +126,7 @@ export class CoverArtDownloader {
 
   /** Download a movie poster. Returns the saved path, or undefined. */
   async downloadForMovie(movie: Movie, destinationDir: string): Promise<string | undefined> {
-    if (!movie.posterPath) return undefined;
-    return this.download(
-      this.tmdbImageUrl(movie.posterPath),
-      path.join(destinationDir, this.filename),
-    );
+    return this.downloadForMetadata(movie, destinationDir);
   }
 
   /** Download the show poster for a TV episode. */
@@ -97,17 +134,12 @@ export class CoverArtDownloader {
     episode: Episode,
     destinationDir: string,
   ): Promise<string | undefined> {
-    if (!episode.show.posterPath) return undefined;
-    return this.download(
-      this.tmdbImageUrl(episode.show.posterPath),
-      path.join(destinationDir, this.filename),
-    );
+    return this.downloadForMetadata(episode, destinationDir);
   }
 
   /** Download album art for a track (undefined when the track has no album). */
   async downloadForTrack(track: Track, destinationDir: string): Promise<string | undefined> {
-    if (!track.album) return undefined;
-    return this.downloadForAlbum(track.album, destinationDir);
+    return this.downloadForMetadata(track, destinationDir);
   }
 
   /**
@@ -115,40 +147,71 @@ export class CoverArtDownloader {
    * Archive for MusicBrainz releases.
    */
   async downloadForAlbum(album: Album, destinationDir: string): Promise<string | undefined> {
-    const destPath = path.join(destinationDir, this.musicFilename);
+    return (await this.downloadArt(this.albumArt(album), destinationDir)).path;
+  }
 
-    if (album.coverArtUrl) {
-      const result = await this.download(album.coverArtUrl, destPath);
-      if (result) return result;
+  private posterArt(posterPath: string | undefined): ArtRequest {
+    return { filename: this.filename, urls: posterPath ? [this.tmdbImageUrl(posterPath)] : [] };
+  }
+
+  private albumArt(album: Album | undefined): ArtRequest {
+    const urls: string[] = [];
+    if (album?.coverArtUrl) urls.push(album.coverArtUrl);
+    if (album?.id && album.provider === "musicbrainz") {
+      urls.push(CoverArtDownloader.coverArtArchiveUrl(album.id));
     }
+    return { filename: this.musicFilename, urls };
+  }
 
-    if (album.id && album.provider === "musicbrainz") {
-      return this.download(CoverArtDownloader.coverArtArchiveUrl(album.id), destPath);
+  private artFor(metadata: MatchedMetadata): ArtRequest | undefined {
+    switch (metadata.kind) {
+      case "movie":
+        return this.posterArt(metadata.posterPath);
+      case "episode":
+        return this.posterArt(metadata.show.posterPath);
+      case "track":
+        return this.albumArt(metadata.album);
+      default:
+        return undefined;
     }
+  }
 
-    return undefined;
+  /** Try each URL in order until one gives a file. */
+  private async downloadArt(art: ArtRequest, destinationDir: string): Promise<DownloadResult> {
+    const destPath = path.join(destinationDir, art.filename);
+    let trouble: DownloadResult["trouble"];
+    for (const url of art.urls) {
+      const result = await this.download(url, destPath);
+      if (result.path) return result;
+      trouble ??= result.trouble;
+    }
+    return { trouble };
   }
 
   /**
    * Download an image to `destPath`. If the file already exists and overwrite
    * is off, nothing is downloaded and the existing path is returned. The
    * extension is adjusted to match the response's content type. Any failure
-   * (network, non-200 status, filesystem) returns undefined.
+   * (network, non-200 status, filesystem) gives no path.
    */
-  private async download(url: string, destPath: string): Promise<string | undefined> {
-    try {
-      if (!this.overwrite) {
-        const existing = statSync(destPath, { throwIfNoEntry: false });
-        if (existing) return existing.isFile() ? destPath : undefined;
-      }
+  private async download(url: string, destPath: string): Promise<DownloadResult> {
+    const existing = this.overwrite ? undefined : existingArt(destPath);
+    if (existing) return existing;
 
-      const response = await this.fetchFn(url, {
+    let response: Response | undefined;
+    let body: Buffer | undefined;
+    try {
+      response = await this.fetchFn(url, {
         redirect: "follow",
         signal: AbortSignal.timeout(this.timeoutMs),
       });
-      if (response.status !== 200) return undefined;
+      if (response.status !== 200) {
+        // Left unread, an error page keeps its connection open.
+        await response.arrayBuffer().catch(() => undefined);
+        return response.status === 404 ? {} : { trouble: "failed" };
+      }
 
-      const body = Buffer.from(await response.arrayBuffer());
+      body = Buffer.from(await response.arrayBuffer());
       await mkdir(path.dirname(destPath), { recursive: true });
 
       const contentType = response.headers.get("content-type") ?? "";
@@ -162,12 +225,14 @@ export class CoverArtDownloader {
       try {
         await writeFile(finalPath, body, { flag: this.overwrite ? "w" : "wx" });
       } catch (error) {
-        if (this.overwrite || (error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
-        return statSync(finalPath).isFile() ? finalPath : undefined;
+        if (this.overwrite || (error as NodeJS.ErrnoException).code !== "EEXIST") return {};
+        return existingArt(finalPath) ?? {};
       }
-      return finalPath;
-    } catch {
-      return undefined;
+      return { path: finalPath };
+    } catch (error) {
+      if (body) return {};
+      const timedOut = error instanceof Error && error.name === "TimeoutError";
+      return { trouble: response && timedOut ? "slow" : "failed" };
     }
   }
 
@@ -176,46 +241,124 @@ export class CoverArtDownloader {
     metadata: MatchedMetadata,
     destinationDir: string,
   ): Promise<string | undefined> {
-    switch (metadata.kind) {
-      case "movie":
-        return this.downloadForMovie(metadata, destinationDir);
-      case "episode":
-        return this.downloadForEpisode(metadata, destinationDir);
-      case "track":
-        return this.downloadForTrack(metadata, destinationDir);
-      default:
-        return undefined;
-    }
+    const art = this.artFor(metadata);
+    return art && (await this.downloadArt(art, destinationDir)).path;
   }
 
   /**
    * Download cover art for completed rename operations, into each
-   * destination's directory. Progress counts only completed operations.
+   * destination's directory. Progress counts only completed operations, in
+   * order: each is reported once all before it are done.
    *
-   * There is no explicit de-duplication: several files in one directory share
-   * one poster/cover filename, so with overwrite off only the first download
-   * happens and later ones return the existing path. The returned list has
-   * one entry per completed operation that produced or found art, so the same
-   * path can appear more than once (as in the Python).
+   * Operations that want the same image in the same place share one request
+   * and its result, a missing image (404) included. Any other failure is not
+   * shared: the next such operation asks again.
+   *
+   * TMDB posters download a few folders at a time until the first failure.
+   * From then on, and for every other host, downloads run one by one, so a
+   * lost connection or a busy host is met by one request at a time.
+   *
+   * The returned list has one entry per completed operation that produced or
+   * found art, in operation order, so the same path can appear more than once
+   * (as in the Python).
    */
   async downloadForOperations(
     operations: RenameOperation[],
     progressCallback?: ProgressCallback,
   ): Promise<string[]> {
-    const downloaded: string[] = [];
     const completed = operations.filter((op) => op.status === "completed");
-    const total = completed.length;
+    const results = new Array<string | undefined>(completed.length);
 
+    const progress = new OrderedProgress(completed.length, progressCallback);
+    const start = (index: number): void => {
+      const op = completed[index];
+      if (op) progress.complete(index, `Downloading art: ${path.basename(op.destination)}`);
+    };
+    start(0);
+
+    const byFolder = new Map<string, number[]>();
     for (const [i, op] of completed.entries()) {
-      progressCallback?.(i + 1, total, `Downloading art: ${path.basename(op.destination)}`);
+      // Spellings that may be one folder on disk are never worked on at once.
+      const key = path.dirname(op.destination).normalize("NFC").toLowerCase();
+      const indexes = byFolder.get(key);
+      if (indexes) indexes.push(i);
+      else byFolder.set(key, [i]);
+    }
+    const folders = [...byFolder.values()];
+    const download = (indexes: readonly number[], run?: ParallelRun) =>
+      this.downloadFolder(completed, indexes, results, (i) => start(i + 1), run);
 
-      const metadata = op.mediaFile.matchedMetadata;
-      if (!metadata) continue;
+    const run: ParallelRun = { stopped: false, failed: [] };
+    const rest = await mapConcurrent(folders, TMDB_CONCURRENCY, async (indexes) =>
+      run.stopped || !this.canRunInParallel(completed, indexes) ? indexes : download(indexes, run),
+    );
 
-      const result = await this.downloadForMetadata(metadata, path.dirname(op.destination));
-      if (result) downloaded.push(result);
+    // One by one, only the first failed request would have been made by now:
+    // it counts, and the others that failed beside it are asked for again.
+    const failed = run.failed.length > 0 ? Math.min(...run.failed) : undefined;
+    if (failed !== undefined) start(failed + 1);
+    for (const indexes of rest) await download(indexes.filter((i) => i !== failed));
+
+    return results.filter((result) => result !== undefined);
+  }
+
+  /** Full-size posters are large enough to slow each other down past the timeout. */
+  private canRunInParallel(
+    operations: readonly RenameOperation[],
+    indexes: readonly number[],
+  ): boolean {
+    if (this.size === CoverArtDownloader.TMDB_ORIGINAL_SIZE) return false;
+    return indexes.every((i) => operations[i]!.mediaFile.matchedMetadata?.kind !== "track");
+  }
+
+  /**
+   * Download the art for the operations at `indexes`, all in one folder, into
+   * `results`. In a parallel run, returns the operations left when it stopped.
+   */
+  private async downloadFolder(
+    operations: readonly RenameOperation[],
+    indexes: readonly number[],
+    results: Array<string | undefined>,
+    onDone: (index: number) => void,
+    run?: ParallelRun,
+  ): Promise<readonly number[]> {
+    const wanted = new Map<number, { key: string; art: ArtRequest; directory: string }>();
+    const lastUse = new Map<string, number>();
+    for (const i of indexes) {
+      const { mediaFile, destination } = operations[i]!;
+      const art = mediaFile.matchedMetadata && this.artFor(mediaFile.matchedMetadata);
+      if (!art?.urls.length) continue;
+      const directory = path.dirname(destination);
+      const key = JSON.stringify([directory, art]);
+      wanted.set(i, { key, art, directory });
+      lastUse.set(key, i);
     }
 
-    return downloaded;
+    // When replacing files, the last operation's image is the one that
+    // stays, so each image takes its turn where it is wanted last.
+    const turn = (i: number): number => lastUse.get(wanted.get(i)?.key ?? "") ?? i;
+    const ordered = this.overwrite ? [...indexes].sort((a, b) => turn(a) - turn(b)) : indexes;
+
+    const shared = new Map<string, DownloadResult>();
+    for (const [n, i] of ordered.entries()) {
+      if (run?.stopped) return ordered.slice(n);
+      const want = wanted.get(i);
+      if (want) {
+        const { key, art, directory } = want;
+        const existing = this.overwrite
+          ? undefined
+          : existingArt(path.join(directory, art.filename));
+        const result = existing ?? shared.get(key) ?? (await this.downloadArt(art, directory));
+        if (result.trouble && run) {
+          run.stopped = true;
+          if (result.trouble === "failed") run.failed.push(i);
+          return ordered.slice(n);
+        }
+        if (!existing && !result.trouble) shared.set(key, result);
+        results[i] = result.path;
+      }
+      onDone(i);
+    }
+    return [];
   }
 }
