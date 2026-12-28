@@ -520,6 +520,36 @@ function isValidIndex(index: SelectionResult, length: number): index is number {
   return typeof index === "number" && Number.isInteger(index) && index >= 0 && index < length;
 }
 
+/** Operations whose names no other file of their plan asked for (kept beside them: plans are sent to a window). */
+const uncontested = new WeakSet<PlannedOperation>();
+
+/**
+ * True when the rest of a plan is certain to stay the same without
+ * `operation`: files affect each other only by asking for a name that an
+ * earlier one has, and nobody asked for this one's names.
+ */
+export function canLeavePlan(operation: PlannedOperation): boolean {
+  return uncontested.has(operation);
+}
+
+/** The names a plan has given out so far, and to which file. */
+class ReservedNames {
+  private readonly owners = new Map<string, PlannedMediaFile>();
+  /** Files with a name that another file asked for as well. */
+  readonly contested = new Set<PlannedMediaFile>();
+
+  /** True when `name` is given out; `file` is the one asking. */
+  taken(name: string, file: PlannedMediaFile): boolean {
+    const owner = this.owners.get(path.normalize(name));
+    if (owner && owner !== file) this.contested.add(owner);
+    return owner !== undefined;
+  }
+
+  add(name: string, file: PlannedMediaFile): void {
+    this.owners.set(path.normalize(name), file);
+  }
+}
+
 function samePath(a: string, b: string): boolean {
   return path.normalize(a) === path.normalize(b);
 }
@@ -973,7 +1003,8 @@ export class RenameService {
   }
 
   /**
-   * Pick the destination for `source`, applying the conflict strategy
+   * Pick the destination for `source` (`mediaFile`'s own path or an
+   * associated file's), applying the conflict strategy
    * against both the disk and destinations already planned in this batch.
    * Returns undefined when the destination duplicates an earlier one and
    * the strategy cannot version it.
@@ -981,9 +1012,10 @@ export class RenameService {
   private resolveDestination(
     source: string,
     desired: string,
-    reserved: Set<string>,
+    reserved: ReservedNames,
+    mediaFile: PlannedMediaFile,
   ): string | undefined {
-    const taken = (p: string) => reserved.has(path.normalize(p));
+    const taken = (p: string) => reserved.taken(p, mediaFile);
     let result = desired;
 
     // A file that already has its target name (exactly, or differing only in
@@ -1010,7 +1042,7 @@ export class RenameService {
       return undefined;
     }
 
-    reserved.add(path.normalize(result));
+    reserved.add(result, mediaFile);
     return result;
   }
 
@@ -1028,7 +1060,7 @@ export class RenameService {
     destinationDir?: string | DestinationDirResolver,
   ): Promise<PlannedOperation[]> {
     const operations: PlannedOperation[] = [];
-    const reserved = new Set<string>();
+    const reserved = new ReservedNames();
     // Lists each folder once for the whole plan (same results as findAssociatedFiles).
     const associatedFinder = new AssociatedFileFinder();
 
@@ -1121,7 +1153,7 @@ export class RenameService {
         (typeof destinationDir === "function" ? destinationDir(mediaFile) : destinationDir) ??
         path.dirname(mediaFile.path);
       const desired = path.join(destDir, newName);
-      const newPath = this.resolveDestination(mediaFile.path, desired, reserved);
+      const newPath = this.resolveDestination(mediaFile.path, desired, reserved, mediaFile);
       if (newPath === undefined) {
         operations.push(
           skipped(mediaFile, "duplicate_destination", DUPLICATE_DESTINATION_MESSAGE, desired),
@@ -1151,6 +1183,7 @@ export class RenameService {
               assoc.path,
               path.join(path.dirname(newPath), path.basename(generated)),
               reserved,
+              mediaFile,
             );
             if (assocDest === undefined) continue;
             associatedFiles.push({
@@ -1172,6 +1205,7 @@ export class RenameService {
       );
     }
 
+    for (const op of operations) if (!reserved.contested.has(op.mediaFile)) uncontested.add(op);
     return operations;
   }
 
