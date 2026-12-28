@@ -95,6 +95,8 @@ export class TVDBClient implements TVProvider {
   readonly episodeOrder: EpisodeOrder;
   /** Air date lookups per show in this run (see `getEpisodeByAirDate`). */
   private readonly dateLookups = new Map<number, number>();
+  /** Episodes by air date, for each listing the memo holds (see `episodesByAirDate`). */
+  private readonly airDateIndexes = new WeakMap<JsonObject[], Map<string, JsonObject>>();
 
   constructor(options: TVDBClientOptions) {
     this.apiKey = options.apiKey;
@@ -176,15 +178,14 @@ export class TVDBClient implements TVProvider {
   }
 
   private async request(endpoint: string, params: QueryParams = {}): Promise<JsonObject> {
-    const token = await this.ensureToken();
-
     const cached = this.cache?.get(TVDBClient.PROVIDER_NAME, endpoint, params);
     if (cached !== undefined && cached !== null) {
       return requireObject(cached, LABEL, "cached response");
     }
 
-    return this.inflight.run(requestKey(endpoint, params), () =>
-      this.fetchJson(endpoint, params, token),
+    // Log in only when a request goes out: cached responses need no token.
+    return this.inflight.run(requestKey(endpoint, params), async () =>
+      this.fetchJson(endpoint, params, await this.ensureToken().catch(loginFailure)),
     );
   }
 
@@ -329,9 +330,28 @@ export class TVDBClient implements TVProvider {
     const listing = await this.listEpisodes(showId, type, filter);
     if (listing === undefined) return undefined;
     // The filter is applied here too, in case the server ignores it.
-    const sameDay = listing.filter((ep) => parseIsoDate(ep.aired) === airDate);
-    const raw = sameDay.find((ep) => ep.seasonNumber !== 0) ?? sameDay[0];
+    const raw = this.episodesByAirDate(listing).get(airDate);
     return raw ? this.toEpisode(show, type, raw) : undefined;
+  }
+
+  /**
+   * The episode of each air date in a listing: the first regular one, else
+   * the first special. Built once per listing: a daily show has thousands of
+   * episodes, and every date-named file asks for one.
+   */
+  private episodesByAirDate(listing: JsonObject[]): Map<string, JsonObject> {
+    let index = this.airDateIndexes.get(listing);
+    if (!index) {
+      index = new Map();
+      for (const ep of listing) {
+        const date = parseIsoDate(ep.aired);
+        if (date === undefined) continue;
+        const found = index.get(date);
+        if (!found || (found.seasonNumber === 0 && ep.seasonNumber !== 0)) index.set(date, ep);
+      }
+      this.airDateIndexes.set(listing, index);
+    }
+    return index;
   }
 
   /** The episode with an absolute number, numbered in the configured order. */
@@ -429,7 +449,7 @@ export class TVDBClient implements TVProvider {
   /** The `/series/{id}` record, once per run. Only request failures count as a miss. */
   private async seriesRecord(showId: number): Promise<JsonObject | undefined> {
     const data = await this.memo.run(`series:${showId}`, () => this.request(`/series/${showId}`)).catch((error) => {
-      if (error instanceof ProviderError) return undefined;
+      if (error instanceof ProviderError && !loginFailures.has(error)) return undefined;
       throw error;
     });
     if (!data) return undefined;
@@ -560,11 +580,24 @@ function isEpisodeId(id: unknown): id is number | string {
   return typeof id === "string" && /^[1-9]\d*$/.test(id);
 }
 
+/**
+ * Errors from a login that a request needed. With part of a show cached, any
+ * request can be the first to log in, so optional lookups must not take a
+ * failed login for a missing show, episode, or translation.
+ */
+const loginFailures = new WeakSet<Error>();
+
+function loginFailure(error: unknown): never {
+  if (error instanceof Error) loginFailures.add(error);
+  throw error;
+}
+
 /** Preserve optional lookups' fallback behavior after the memo has evicted a failed request. */
 function optionalLookupFailure(error: unknown): undefined {
   if (error instanceof AuthenticationError || error instanceof RateLimitError || !(error instanceof ProviderError)) {
     throw error;
   }
+  if (loginFailures.has(error)) throw error;
   return undefined;
 }
 
