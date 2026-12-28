@@ -186,6 +186,19 @@ describe("isCaseOnlyRename", () => {
     expect(isCaseOnlyRename(a, p("b.mkv"))).toBe(false);
   });
 
+  it("distinguishes two directory entries even when the file has multiple links", async () => {
+    const src = await touch("probe.mkv", "original");
+    const dest = p("Probe.mkv");
+    const aliases = existsSync(dest);
+    await fsp.link(src, aliases ? p("other.mkv") : dest);
+    expect(isCaseOnlyRename(src, dest)).toBe(aliases);
+    if (!aliases) {
+      await expect(new FileRenamer().rename(src, dest)).rejects.toThrow(/already exists/);
+      expect(await readFile(src, "utf8")).toBe("original");
+      expect(await readFile(dest, "utf8")).toBe("original");
+    }
+  });
+
   it("matches the filesystem's case sensitivity", async () => {
     const a = await touch("probe.mkv");
     const caseInsensitive = existsSync(p("PROBE.mkv"));

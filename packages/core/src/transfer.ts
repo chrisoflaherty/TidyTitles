@@ -4,7 +4,8 @@
  *
  * Safety rules, shared by every mode:
  * - Stage copies under a hidden name. Publish with a hard link when
- *   possible. Volumes without links require an exclusive copy instead.
+ *   possible. On volumes without links, create the destination exclusively
+ *   and verify its contents before removing the source.
  * - Never use a check followed by a replacing rename for an unoccupied
  *   destination. Another process can claim the name in between.
  * - Every file the app moves or creates is recorded with a fingerprint
@@ -12,7 +13,7 @@
  *   file at the destination is still the one the app put there.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
 import {
   copyFile,
@@ -138,8 +139,11 @@ function errnoCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null ? (error as NodeJS.ErrnoException).code : undefined;
 }
 
-/** Error codes meaning "this filesystem cannot make hard links". */
-const NO_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EINVAL"]);
+/**
+ * Error codes meaning "this filesystem cannot make hard links". EISDIR is what
+ * libuv makes of ERROR_INVALID_FUNCTION, Windows' answer on FAT and exFAT.
+ */
+const NO_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EINVAL", "EISDIR"]);
 
 /** A hidden temporary name next to `destination`. */
 export function temporaryNameFor(destination: string): string {
@@ -196,28 +200,49 @@ export async function publishExclusive(temp: string, destination: string, staged
   return copyExclusive(temp, destination, staged);
 }
 
+/**
+ * No hard links and no portable no-replace rename. Never rename over a
+ * placeholder: another process can replace it even after the last check.
+ * Write only through the handle we created. Append mode prevents our next
+ * write from overwriting bytes another writer put there first.
+ */
 async function copyExclusive(source: string, destination: string, expected: FileFingerprint): Promise<FileFingerprint> {
-  // No atomic no-replace rename in Node. On FAT the destination is visible
-  // during the copy. Keep the handle so a replacement cannot inherit our timestamps or identity.
   const info = await lstat(source, { bigint: true });
   if (!info.isFile() || !unchangedSince(fingerprint(info), expected)) {
     throw new RenameError(`Cannot verify regular file for copy: ${source}`);
   }
-  const file = await open(destination, "wx", Number(info.mode));
-  try {
-    await file.writeFile(createReadStream(source));
-    await file.utimes(info.atime, info.mtime).catch(() => undefined);
-    return fingerprint(await file.stat({ bigint: true }));
-  } catch (error) {
-    const partial = await file.stat({ bigint: true }).catch(() => undefined);
-    const current = fingerprintOf(destination);
-    if (partial && current && unchangedSince(current, fingerprint(partial))) {
-      await unlink(destination).catch(() => undefined);
+  const changed = () => new RenameError(`File changed while copying: ${destination}`);
+  const sent = createHash("sha256");
+  async function* chunks() {
+    for await (const chunk of createReadStream(source)) {
+      sent.update(chunk);
+      yield chunk;
     }
-    throw error;
+  }
+
+  const file = await open(destination, "ax", Number(info.mode));
+  let written: FileFingerprint;
+  try {
+    if ((await file.stat({ bigint: true })).size !== 0n) throw changed();
+    await file.writeFile(chunks());
+    await file.utimes(info.atime, info.mtime).catch(() => undefined);
+    await file.sync();
+    written = fingerprint(await file.stat({ bigint: true }));
   } finally {
     await file.close();
   }
+
+  // Some mounts finalize timestamps on close. Check the identity, then
+  // verify the bytes under the final name, even for a same-size edit.
+  // On failure leave both paths alone: the output may belong to a writer.
+  const landed = await lstat(destination, { bigint: true });
+  const created = fingerprint(landed);
+  if (!landed.isFile() || !sameFileIdentity(written, created) || created.size !== expected.size) throw changed();
+  const received = createHash("sha256");
+  for await (const chunk of createReadStream(destination)) received.update(chunk);
+  const current = fingerprintOf(destination);
+  if (!current || !unchangedSince(current, created) || !received.digest().equals(sent.digest())) throw changed();
+  return created;
 }
 
 /** Publish a staged file. Return its identity for rollback if removing the source fails. */
@@ -354,7 +379,6 @@ export async function moveFile(source: string, destination: string, overwrite = 
       const code = errnoCode(error);
       if (code === "EXDEV") return moveAcrossVolumes(source, destination, false, original);
       if (!NO_LINK_CODES.has(code ?? "")) throw error;
-      // We already know the volume cannot publish a staged copy by linking.
       created = await copyExclusive(source, destination, original);
     }
     await finishMove(source, destination, original, created);
