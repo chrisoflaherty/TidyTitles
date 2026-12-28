@@ -340,6 +340,35 @@ describe("WatchManager while the folders are still being listed", () => {
     expect(manager.getState()).toMatchObject({ existing: 2 });
   });
 
+  it("leaves room for local disk access across overlapping scans and settings changes", async () => {
+    const folders = ["a", "b", "c", "d", "e"];
+    let release!: () => void;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    const reads: string[] = [];
+    const fs: WatchFileSystem = {
+      ...noEvents,
+      async readdir(dir) {
+        reads.push(dir);
+        await wait;
+        return nodeWatchFileSystem.readdir(dir);
+      },
+    };
+    const { manager } = await setup({ enabled: false, existing: folders.map((f) => f + "/Movie.mkv"), fs });
+    const paths = folders.map((name) => path.join(h.media, name));
+    await saveWatch({ enabled: true, folders: paths });
+    const first = manager.apply();
+    await vi.waitFor(() => expect(reads.length).toBeGreaterThanOrEqual(3));
+    await saveWatch({ folders: [paths[4]!] });
+    const second = manager.apply();
+    await tick();
+    const blocked = reads.length;
+    release();
+    await Promise.all([first, second]);
+    expect(blocked).toBe(3);
+    expect(reads).toHaveLength(4); // three already in flight, then only the new settings
+    expect(manager.getState()).toMatchObject({ existing: 1, folders: [{ folder: paths[4] }] });
+  });
+
   it("ends in the last settings when they change during the listing", async () => {
     const slow = slowFs("slow");
     const { manager, clock } = await setup({ existing: ["slow/Alien.1979.mkv", "fast/Inception.2010.mkv"], fs: slow.fs, listing: true });

@@ -26,6 +26,7 @@ import {
   HistoryIdentities,
   WATCH_REVIEW_TEXT,
   WatchQueue,
+  createWatchScanLimiter,
   extensionsForMediaType,
   handledPaths,
   type PlannedOperation,
@@ -79,6 +80,9 @@ export class WatchManager {
   private readonly options: WatchManagerOptions;
   private readonly queue: WatchQueue;
   private readonly history: HistoryIdentities;
+  // Node normally has four filesystem workers. Keep one free for loading the
+  // window and saving settings even if several shares stop answering.
+  private readonly scanLimiter = createWatchScanLimiter(3);
   private watcher: FolderWatcher | null = null;
   private key = "";
   private paused = false;
@@ -136,6 +140,7 @@ export class WatchManager {
       }
       this.watcher = new FolderWatcher({
         folders: watch.folders,
+        scanLimiter: this.scanLimiter,
         recursive: watch.recursive,
         extensions: extensionsForMediaType(undefined),
         settleMs: watch.settleSeconds * 1_000,

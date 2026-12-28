@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { MEDIA_EXTENSIONS } from "../src/scan";
 import type { WatchEvent } from "../src/watchEvents";
 import { FINDER_BUSY_BIRTHTIME_MS } from "../src/watchNames";
-import { FolderWatcher, normalizeWatchFolders, type FolderWatcherOptions, type ReadyFile } from "../src/watcher";
+import { FolderWatcher, createWatchScanLimiter, normalizeWatchFolders, type FolderWatcherOptions, type ReadyFile } from "../src/watcher";
 import { FakeClock, MemoryFs, flush } from "./watchFakes";
 
 const ROOT = path.resolve("/watch/downloads");
@@ -104,6 +104,84 @@ describe("while the folders are still being listed", () => {
     await clock.advance(SETTLE * 2);
     expect(readyPaths().sort()).toEqual([at("New.2010.mkv"), at("Old.Movie.2001.mkv")]);
     expect(ofType("started")).toEqual([]);
+    watcher.stop();
+  });
+
+  it("honors new output folders even for files read before or during a settings change", async () => {
+    fs.write(at("finished", "First.mkv"), 100);
+    fs.write(at("slow", "Second.mkv"), 100);
+    const third = fs.write(at("Third.mkv"), 100);
+    const fourth = fs.write(at("previous-output", "Fourth.mkv"), 100);
+    fs.hold(at("slow"));
+    const watcher = create({ excludedFolders: [at("previous-output")] });
+    const started = watcher.start();
+    await flush();
+    expect(fs.listed).toContain(at("slow"));
+    watcher.setExcludedFolders([at("finished"), at("slow")]);
+    fs.release(at("slow"));
+    await started;
+    expect(watcher.counts().existing).toBe(2);
+    expect(watcher.processExisting()).toBe(2);
+    await clock.advance(SETTLE * 2);
+    expect(readyPaths()).toEqual([third, fourth].sort());
+    watcher.stop();
+  });
+
+  it("discards a partial listing when the drive disconnects inside a subfolder", async () => {
+    const movie = fs.write(at("Movie.mkv"), 100);
+    const other = fs.write(at("sub", "Other.mkv"), 100);
+    fs.hold(at("sub"));
+    const watcher = create({ pollingRescanMs: 1_000 });
+    const started = watcher.start();
+    await flush();
+    expect(fs.listed).toContain(at("sub"));
+    fs.removeDir(ROOT);
+    fs.release(at("sub"));
+    await started;
+    expect(watcher.folderInfo()[0]).toMatchObject({ status: "missing", existing: 0 });
+    expect(watcher.processExisting()).toBe(0);
+
+    fs.write(movie, 100);
+    fs.write(other, 100);
+    await clock.advance(SETTLE * 2);
+    expect(readyPaths()).toEqual([]);
+    expect(watcher.processExisting()).toBe(2);
+    await clock.advance(SETTLE * 2);
+    expect(readyPaths()).toEqual([movie, other].sort());
+    watcher.stop();
+  });
+
+  it("reports one start when two listings finish in opposite order across a pause", async () => {
+    fs.mkdir(OTHER);
+    fs.hold(OTHER);
+    const watcher = create({ folders: [ROOT, OTHER] });
+    const first = watcher.start();
+    await flush();
+    watcher.stop();
+    fs.hold(ROOT);
+    const resumed = watcher.start();
+    await flush();
+    fs.release(OTHER);
+    await first;
+    fs.release(ROOT);
+    await resumed;
+    expect(ofType("started")).toHaveLength(1);
+    watcher.stop();
+  });
+
+  it("finishes queued reads if watching resumes immediately after a pause", async () => {
+    fs.mkdir(OTHER);
+    fs.hold(ROOT);
+    const watcher = create({ folders: [ROOT, OTHER], scanLimiter: createWatchScanLimiter(1) });
+    const first = watcher.start();
+    await flush();
+    expect(fs.listed).toEqual([ROOT]);
+    watcher.stop();
+    const resumed = watcher.start();
+    fs.release(ROOT);
+    await Promise.all([first, resumed]);
+    expect(fs.listed).toEqual([ROOT, OTHER]);
+    expect(ofType("started")).toHaveLength(1);
     watcher.stop();
   });
 
