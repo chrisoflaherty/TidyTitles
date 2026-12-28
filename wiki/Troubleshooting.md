@@ -238,9 +238,15 @@ The file was moved, renamed, or deleted after it was added to the list (or after
 
 You do not have permission to change the file or its folder, or the file is in use (on Windows, close any program playing it). Check the permissions on the folder. Running TidyTitles as an administrator or with `sudo` is not recommended; fix the folder's permissions instead.
 
+### Windows kept the old capitalization or left a `TidyTitles-recovery-` file
+
+On some exFAT drives Windows reports success while keeping the old spelling. TidyTitles checks the name and retries through Windows PowerShell if needed. If PowerShell is unavailable, check the original name and try renaming the file manually.
+
+If the retry was interrupted, look for a file starting with `TidyTitles-recovery-` in the same folder. It may be your complete original. Check its contents before renaming it back to an unused name. Keep any other file that appeared under the intended name until you know which is which.
+
 ### Renaming across disks is slow
 
-When the output folder (`--output`, or an `[output]` folder) is on another disk, each file is copied and then the original is deleted, which takes as long as copying the file. If it is interrupted, at most a hidden `.…tidytitles-tmp` file is left in the destination folder; delete it. The original is deleted only after the copy is complete.
+When the output folder (`--output`, or an `[output]` folder) is on another disk, each file is copied and then the original is deleted, which takes as long as copying the file. TidyTitles removes the original only after verifying the copy. An interrupted transfer can leave a hidden `.…tidytitles-tmp` file or an incomplete file under the new name on drives without hard links. Check that you have a complete original before removing any partial copy.
 
 ### "The movie output folder doesn't exist (is the drive connected?)"
 
@@ -275,7 +281,7 @@ A `/` in the template creates folders, but a `/` inside a title or artist name i
 
 ### A hidden `.…tidytitles-tmp` file is left in a music folder
 
-Tags are written to a hidden temporary file that replaces the original only when it is complete. A crash or power cut during that leaves the temporary file; the original is intact. Delete the `.tidytitles-tmp` file.
+Tags are written to a hidden temporary file that replaces the original only when it is complete. After an interruption, confirm that the original is intact before deleting the `.tidytitles-tmp` file.
 
 ### No `tvshow.nfo` was written
 

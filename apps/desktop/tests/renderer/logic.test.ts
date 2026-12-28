@@ -66,10 +66,13 @@ describe("status presentation", () => {
       const s = operationStatus(op(f, { metadata, newName: "y.mkv" }), "planned");
       expect([s.label, s.rowTone]).toEqual([label, tone]);
     }
-    const track = (verificationStatus: "verified" | "unverified" | "from_provider") =>
+    const track = (verificationStatus: "verified" | "unverified" | "checking" | "from_provider") =>
       createTrack({ id: "t", title: "T", artist: createArtist({ id: "a", name: "A" }), verificationStatus });
     expect(operationStatus(op(f, { metadata: track("verified") }), "planned")).toMatchObject({ label: "Verified", rowTone: "success" });
     expect(operationStatus(op(f, { metadata: track("unverified") }), "planned")).toMatchObject({ label: "Unverified", rowTone: "warning", tone: "warning" });
+    const checking = operationStatus(op(f, { metadata: track("checking") }), "planned");
+    expect(checking).toMatchObject({ label: "Checking…", tone: "neutral" });
+    expect(checking.rowTone).toBeUndefined();
     const fromProvider = operationStatus(op(f, { metadata: track("from_provider") }), "planned");
     expect(fromProvider.label).toBe("From MusicBrainz");
     expect(fromProvider.rowTone).toBeUndefined();

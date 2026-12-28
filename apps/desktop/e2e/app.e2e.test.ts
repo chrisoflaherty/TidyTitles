@@ -112,6 +112,8 @@ describe("TidyTitles desktop app", () => {
     await selection.getByTestId("selection-select").click();
 
     await page.getByTestId("status-message").filter({ hasText: "ready to rename" }).waitFor();
+    // Complete music tags are checked in the background.
+    await page.getByTestId("status-badge").filter({ hasText: "Checking" }).first().waitFor({ state: "detached" });
     const expected: Record<string, string> = {
       "The.Matrix": "Selected",
       "Inception.2010": "Auto-matched",

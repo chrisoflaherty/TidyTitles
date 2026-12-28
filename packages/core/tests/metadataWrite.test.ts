@@ -35,9 +35,27 @@ import * as transfer from "../src/transfer";
 import type { TransferMode } from "../src/transfer";
 import { FakeMusicParser, FakeMusicProvider } from "./fakes";
 
+// Network mounts may report a different modification time once a write closes.
+let afterClose: ((temp: string) => Promise<void>) | undefined;
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...fs, link: vi.fn(fs.link), readdir: vi.fn(fs.readdir) };
+  return {
+    ...fs,
+    link: vi.fn(fs.link),
+    readdir: vi.fn(fs.readdir),
+    open: async (...args: Parameters<typeof fs.open>) => {
+      const handle = await fs.open(...args);
+      const [file, flags] = args;
+      if (typeof file === "string" && file.endsWith(".tidytitles-tmp") && (flags === "wx" || flags === "r+")) {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          await afterClose?.(file);
+        };
+      }
+      return handle;
+    },
+  };
 });
 
 const FIXTURES = path.join(__dirname, "fixtures", "audio");
@@ -49,6 +67,7 @@ beforeEach(async () => {
   config = new ConfigService({ configDir: path.join(dir, "config"), cacheDir: path.join(dir, "cache"), env: {} });
 });
 afterEach(async () => {
+  afterClose = undefined;
   vi.restoreAllMocks();
   await rm(dir, { recursive: true, force: true });
 });
@@ -100,6 +119,115 @@ async function fixture(name: string, as = name): Promise<string> {
 async function files(): Promise<string[]> {
   return (await readdir(dir, { recursive: true })).filter((n) => !n.startsWith("config") && !n.startsWith("cache")).sort();
 }
+
+describe("metadata on network drives", () => {
+  const retime = (temp: string) => utimes(temp, 1_700_000_000, 1_700_000_000);
+
+  it("publishes new and replacement NFO files using the final timestamp", async () => {
+    afterClose = retime;
+    const target = path.join(dir, "film.nfo");
+    for (const replace of [false, true]) {
+      const text = replace ? "updated ✓" : "original";
+      expect(await writeNfoFile(target, text, replace)).toEqual(transfer.fingerprintOf(target));
+      expect(await readFile(target, "utf8")).toBe(text);
+    }
+    expect(await readdir(dir)).toEqual(["film.nfo"]);
+  });
+
+  it.each(["tagged.mp3", "tagged.flac", "tagged.m4a", "tagged.ogg", "tagged.opus"])(
+    "writes and restores %s when the server sets the final timestamp",
+    async (name) => {
+      const file = await fixture(name);
+      const original = await readFile(file);
+      afterClose = retime;
+      const { result, restore } = await writeTrackTags(file, match);
+      expect(result.status).toBe("written");
+      expect(restore!.fingerprint).toEqual(transfer.fingerprintOf(file));
+      expect((await readTags(file)).values.title).toBe(match.title);
+      expect(await restoreTrackTags(file, restore!)).toEqual(transfer.fingerprintOf(file));
+      expect((await readFile(file)).equals(original)).toBe(true);
+      expect(await readdir(dir)).toEqual([name]);
+    },
+  );
+
+  it("protects an edit to the original NFO within the same timestamp second", async () => {
+    const target = path.join(dir, "film.nfo");
+    await writeFile(target, "theirs");
+    await retime(target);
+    afterClose = async () => {
+      await writeFile(target, "edited");
+      await retime(target);
+    };
+    await expect(writeNfoFile(target, "ours", true)).rejects.toThrow(/changed/);
+    expect(await readFile(target, "utf8")).toBe("edited");
+    expect(await readdir(dir)).toEqual(["film.nfo"]);
+  });
+
+  it("protects an edit to the original audio within the same timestamp second", async () => {
+    const file = await fixture("tagged.flac");
+    await retime(file);
+    const edited = await readFile(file);
+    edited[edited.length - 1] = edited[edited.length - 1]! ^ 1;
+    const { result } = await writeTrackTags(file, match, {
+      hooks: {
+        beforeReplace: async () => {
+          await writeFile(file, edited);
+          await retime(file);
+        },
+      },
+    });
+    expect(result).toMatchObject({ status: "failed", reason: "changed_during_write" });
+    expect((await readFile(file)).equals(edited)).toBe(true);
+    expect(await readdir(dir)).toEqual(["tagged.flac"]);
+  });
+
+  it("does not publish tags if the server reports a write failure on close", async () => {
+    const file = await fixture("tagged.mp3");
+    const original = await readFile(file);
+    afterClose = async () => { throw new Error("delayed I/O failure"); };
+    const { result } = await writeTrackTags(file, match);
+    expect(result).toMatchObject({ status: "failed", reason: "write_failed", message: expect.stringContaining("delayed I/O failure") });
+    expect((await readFile(file)).equals(original)).toBe(true);
+    expect(await readdir(dir)).toEqual(["tagged.mp3"]);
+  });
+
+  it("rejects a replacement even when its NFO contents match exactly", async () => {
+    const target = path.join(dir, "film.nfo");
+    let replacement = "";
+    afterClose = async (temp) => {
+      replacement = temp;
+      const moved = path.join(dir, "moved");
+      await rename(temp, moved);
+      await copyFile(moved, temp);
+      await retime(temp);
+    };
+    await expect(writeNfoFile(target, "ours", false)).rejects.toThrow(/changed/);
+    expect(existsSync(target)).toBe(false);
+    expect(await readFile(replacement, "utf8")).toBe("ours");
+  });
+
+  it.each(["film.nfo", "tagged.flac"])("protects same-size edits to the staged %s at close", async (name) => {
+    const nfo = name.endsWith(".nfo");
+    const target = nfo ? path.join(dir, name) : await fixture(name);
+    if (nfo) await writeFile(target, "original");
+    const original = await readFile(target);
+    let staged = "";
+    let edited: Buffer | undefined;
+    afterClose = async (temp) => {
+      staged = temp;
+      edited = await readFile(temp);
+      // For FLAC this is audio, outside the fields verified by the tag parser.
+      edited[edited.length - 1] = edited[edited.length - 1]! ^ 1;
+      await writeFile(temp, edited);
+      await retime(temp);
+    };
+    if (nfo) await expect(writeNfoFile(target, "ours", true)).rejects.toThrow(/changed/);
+    else await expect(applyTagChanges(target, () => ({ title: { kind: "value", values: { title: "New" } } })))
+      .rejects.toMatchObject({ reason: "changed_during_write" });
+    expect((await readFile(target)).equals(original)).toBe(true);
+    expect((await readFile(staged)).equals(edited!)).toBe(true);
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Which values are written

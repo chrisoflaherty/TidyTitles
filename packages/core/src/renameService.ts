@@ -255,6 +255,19 @@ export interface FetchOptions {
   progressCallback?: ProgressCallback;
   /** Aborting stops new requests and rejects with the signal's reason. */
   signal?: AbortSignal;
+  /**
+   * Do not wait for MusicBrainz to confirm complete music tags. The check
+   * never changes a file's new name, only "verified" or "unverified", so
+   * these files are returned as "checking"; `checkTags` finishes them.
+   */
+  deferTagChecks?: boolean;
+}
+
+export interface CheckTagsOptions {
+  /** Called after each file gets its final status. */
+  onChecked?: (mediaFile: PlannedMediaFile) => void;
+  /** Aborting stops new requests and rejects with the signal's reason. */
+  signal?: AbortSignal;
 }
 
 export interface ProcessOptions {
@@ -264,6 +277,8 @@ export interface ProcessOptions {
   destinationDir?: string | DestinationDirResolver;
   progressCallback?: ProcessProgressCallback;
   signal?: AbortSignal;
+  /** See `FetchOptions.deferTagChecks`. */
+  deferTagChecks?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +431,13 @@ interface FetchRun {
   progress: OrderedProgress;
   /** Run a network step when a slot is free (never starts after abort). */
   net<T>(task: () => Promise<T>): Promise<T>;
+  /**
+   * `net` for a step whose requests files with the same `key` share: the
+   * first file goes ahead, and the others ask for a slot only once it is
+   * done (or failed), when the answer is in memory or in the cache. Files
+   * that only wait then leave the slots to files that need other requests.
+   */
+  netAfterFirst<T>(key: string, task: () => Promise<T>): Promise<T>;
   /** Run `step` in file order (see above). Every file must call it, or `pass`, exactly once. */
   decide<T>(index: number, step: () => Promise<T>): Promise<T>;
   /** Mark that file `index` will not decide, so later files need not wait for it. */
@@ -424,7 +446,11 @@ interface FetchRun {
   albumChecks: Map<string, Promise<AlbumCheck>>;
   /** How many files with complete tags share each album key. */
   albumSizes: Map<string, number>;
+  /** Leave complete tags "checking" (see `FetchOptions.deferTagChecks`). */
+  deferTagChecks: boolean;
 }
+
+type TagCheckRun = Pick<FetchRun, "signal" | "net" | "albumChecks" | "albumSizes">;
 
 /** Tracks of the album found for a group of files, or why there are none. */
 type AlbumCheck =
@@ -565,14 +591,21 @@ export class RenameService {
    * Parse filenames (and, for music files, tags). Music files by extension
    * are always given media type "music", whatever the filename parser says
    * (it often reads "01 - Title" as a TV episode).
+   *
+   * On abort this rejects at once. Tag reads already started finish in the
+   * background; their results and progress are dropped.
    */
   async parseFiles(
     paths: readonly string[],
     progressCallback?: ProgressCallback,
+    signal?: AbortSignal,
   ): Promise<PlannedMediaFile[]> {
-    const progress = new OrderedProgress(paths.length, progressCallback);
+    const progress = new OrderedProgress(paths.length, (current, total, message) => {
+      if (!signal?.aborted) progressCallback?.(current, total, message);
+    });
     // Tags are read concurrently; the result and the progress keep input order.
-    return mapConcurrent(paths, this.parseConcurrency, async (filePath, i) => {
+    const parsing = mapConcurrent(paths, this.parseConcurrency, async (filePath, i) => {
+      signal?.throwIfAborted();
       const name = path.basename(filePath);
       let parsedInfo = this.parser.parse(name);
       let parsedMusicInfo: ParsedMusicInfo | undefined;
@@ -586,6 +619,7 @@ export class RenameService {
       progress.complete(i, `Parsing: ${name}`);
       return file;
     });
+    return abortable(parsing, signal);
   }
 
   /**
@@ -607,7 +641,7 @@ export class RenameService {
     mediaFiles: T[],
     options: FetchOptions = {},
   ): Promise<T[]> {
-    const { forceType, progressCallback, signal } = options;
+    const { forceType, progressCallback, signal, deferTagChecks } = options;
     signal?.throwIfAborted();
 
     // Aborted by the caller's signal, or by a selection callback error.
@@ -615,7 +649,7 @@ export class RenameService {
     const onAbort = (): void => stop.abort(signal!.reason);
     signal?.addEventListener("abort", onAbort, { once: true });
 
-    const run = this.createFetchRun(mediaFiles, stop.signal, progressCallback);
+    const run = this.createFetchRun(mediaFiles, stop.signal, { progressCallback, deferTagChecks });
     const outcomes = new Array<LookupOutcome>(mediaFiles.length);
 
     const lookup = async (mediaFile: T, index: number): Promise<void> => {
@@ -661,10 +695,26 @@ export class RenameService {
     return mediaFiles;
   }
 
+  private albumSizes(mediaFiles: readonly PlannedMediaFile[]): Map<string, number> {
+    const albumSizes = new Map<string, number>();
+    if (this.musicProvider?.getReleaseTracks) {
+      for (const file of mediaFiles) {
+        const parsed = file.parsedMusicInfo;
+        if (!isMusicFile(file.path) || !parsed || !isMusicInfoComplete(parsed)) continue;
+        const key = albumGroupKey(parsed);
+        albumSizes.set(key, (albumSizes.get(key) ?? 0) + 1);
+      }
+    }
+    return albumSizes;
+  }
+
   private createFetchRun(
     mediaFiles: readonly PlannedMediaFile[],
     signal: AbortSignal,
-    progressCallback: ProgressCallback | undefined,
+    {
+      progressCallback,
+      deferTagChecks = false,
+    }: Pick<FetchOptions, "progressCallback" | "deferTagChecks"> = {},
   ): FetchRun {
     const limiter = new Limiter(this.fetchConcurrency);
 
@@ -679,21 +729,23 @@ export class RenameService {
       turnDone.push(previous);
     }
 
-    const albumSizes = new Map<string, number>();
-    if (this.musicProvider?.getReleaseTracks) {
-      for (const file of mediaFiles) {
-        const parsed = file.parsedMusicInfo;
-        if (!isMusicFile(file.path) || !parsed || !isMusicInfoComplete(parsed)) continue;
-        const key = albumGroupKey(parsed);
-        albumSizes.set(key, (albumSizes.get(key) ?? 0) + 1);
-      }
-    }
-
+    const net: FetchRun["net"] = (task) => limiter.run(task, signal);
+    const firsts = new Map<string, Promise<unknown>>();
     return {
       memory: new SelectionMemory(),
       signal,
       progress: new OrderedProgress(mediaFiles.length, progressCallback),
-      net: (task) => limiter.run(task, signal),
+      net,
+      netAfterFirst: async (key, task) => {
+        const first = firsts.get(key);
+        if (first) {
+          await first.catch(() => undefined);
+          return net(task);
+        }
+        const own = net(task);
+        firsts.set(key, own);
+        return own;
+      },
       decide: async (index, step) => {
         try {
           if (index > 0) await abortable(turnDone[index - 1]!, signal);
@@ -705,8 +757,52 @@ export class RenameService {
       },
       pass: (index) => release[index]!(),
       albumChecks: new Map(),
-      albumSizes,
+      albumSizes: deferTagChecks ? new Map() : this.albumSizes(mediaFiles),
+      // Without a music service there is nothing to wait for.
+      deferTagChecks: deferTagChecks && this.musicProvider !== undefined && !isNullProvider(this.musicProvider),
     };
+  }
+
+  /**
+   * Finish the checks `deferTagChecks` left out: every "checking" file
+   * becomes "verified" or "unverified", with the same requests and results
+   * as without it. Pass all files of the plan at once, so the tracks of an
+   * album are checked together. A match the user changed meanwhile is kept.
+   * One check runs at a time, so other music lookups never wait behind a
+   * long line of them.
+   */
+  async checkTags(
+    mediaFiles: readonly PlannedMediaFile[],
+    { onChecked, signal = new AbortController().signal }: CheckTagsOptions = {},
+  ): Promise<void> {
+    signal.throwIfAborted();
+    const pending = mediaFiles.flatMap((file) => {
+      const metadata = file.matchedMetadata;
+      const parsed = file.parsedMusicInfo;
+      return metadata?.verificationStatus === "checking" && parsed ? [{ file, metadata, parsed }] : [];
+    });
+    if (!pending.length) return;
+
+    // Only the active check needs a promise and an abort listener, even for a large library.
+    const run: TagCheckRun = {
+      signal,
+      albumSizes: this.albumSizes(pending.map(({ file }) => file)),
+      albumChecks: new Map(),
+      net: async (task) => {
+        signal.throwIfAborted();
+        return task();
+      },
+    };
+    for (const { file, metadata, parsed } of pending) {
+      signal.throwIfAborted();
+      const status = await abortable(this.verifyTags(parsed, run), signal);
+      signal.throwIfAborted();
+      // A correction can temporarily detach the original match and restore it on failure.
+      // Finish that match without touching a replacement or reporting it as checked.
+      if (metadata.verificationStatus !== "checking") continue;
+      metadata.verificationStatus = status;
+      if (file.matchedMetadata === metadata) onChecked?.(file);
+    }
   }
 
   /**
@@ -773,7 +869,9 @@ export class RenameService {
     const target = episodeTarget(parsed);
     if (!target) return;
 
-    const shows = await run.net(() => this.tvProvider.searchShow(parsed.title, parsed.year));
+    const shows = await run.netAfterFirst(JSON.stringify([parsed.title, parsed.year]), () =>
+      this.tvProvider.searchShow(parsed.title, parsed.year),
+    );
     if (shows.length === 0) return;
 
     let selected: TVShow | undefined;
@@ -793,7 +891,10 @@ export class RenameService {
     if (!selected) return;
 
     const showId = selected.id;
-    const episode = await run.net(() => lookupEpisode(this.tvProvider, showId, target, run.signal));
+    const lookup = () => lookupEpisode(this.tvProvider, showId, target, run.signal);
+    const episode = await (target.kind === "numbered"
+      ? run.netAfterFirst(`${showId}:${target.season}`, lookup)
+      : run.net(lookup));
     if (episode) {
       out.matchedMetadata = {
         ...episode,
@@ -810,7 +911,8 @@ export class RenameService {
    *    an album (same artist and album tags), the album is looked up once
    *    (a release search and one release lookup with its tracks) and each
    *    file is checked against its track list; a file the list does not
-   *    confirm falls back to its own recording search.
+   *    confirm falls back to its own recording search. With
+   *    `deferTagChecks` this is left to `checkTags`.
    * 2. Incomplete tags: search MusicBrainz and use the result
    *    ("from_provider"), falling back to the partial tags ("unverified").
    */
@@ -828,13 +930,14 @@ export class RenameService {
       return;
     }
 
-    out.matchedMetadata = trackFromParsedInfo(parsed, await this.verifyTags(parsed, run));
+    const status = run.deferTagChecks ? "checking" : await this.verifyTags(parsed, run);
+    out.matchedMetadata = trackFromParsedInfo(parsed, status);
   }
 
   /** "verified" when MusicBrainz confirms complete tags, else "unverified". */
   private async verifyTags(
     parsed: ParsedMusicInfo,
-    run: FetchRun,
+    run: TagCheckRun,
   ): Promise<"verified" | "unverified"> {
     const provider = this.musicProvider;
     if (!provider) return "unverified";
@@ -863,7 +966,7 @@ export class RenameService {
    * release search, then the track list of the first release whose title
    * and artist match the tags.
    */
-  private checkAlbum(key: string, parsed: ParsedMusicInfo, run: FetchRun): Promise<AlbumCheck> {
+  private checkAlbum(key: string, parsed: ParsedMusicInfo, run: TagCheckRun): Promise<AlbumCheck> {
     const existing = run.albumChecks.get(key);
     if (existing) return existing;
 
@@ -1182,11 +1285,12 @@ export class RenameService {
         progressCallback?.(current, total, message, p);
 
     signal?.throwIfAborted();
-    const mediaFiles = await this.parseFiles(paths, phase("parse"));
+    const mediaFiles = await this.parseFiles(paths, phase("parse"), signal);
     await this.fetchMetadata(mediaFiles, {
       forceType: options.forceType,
       progressCallback: phase("fetch"),
       signal,
+      deferTagChecks: options.deferTagChecks,
     });
     signal?.throwIfAborted();
     return this.generatePreview(mediaFiles, options.destinationDir);
