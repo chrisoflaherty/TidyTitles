@@ -9,8 +9,9 @@ import { ProviderError } from "../src/errors";
 import { createAlbum, createParsedMusicInfo, createTrack, type Album, type Movie, type ParsedMusicInfo, type Track } from "../src/models";
 import type { MusicParser } from "../src/musicParser";
 import type { MovieProvider } from "../src/providers/base";
-import { RenameService, type RenameServiceOptions } from "../src/renameService";
+import { RenameService, type FetchOptions, type PlannedMediaFile, type RenameServiceOptions } from "../src/renameService";
 import {
+  FakeMovieProvider,
   FakeMusicParser,
   FakeMusicProvider,
   FakeTVProvider,
@@ -665,5 +666,86 @@ describe("album verification for complete tags", () => {
     const ops = await service({ musicProvider: music, musicParser: new FakeMusicParser(tags) }).processFiles(files);
     expect(ops.map((op) => op.mediaFile.matchedMetadata?.verificationStatus)).toEqual(["verified", "verified"]);
     expect(music.releaseSearches).toHaveLength(1);
+  });
+});
+
+describe("fetchMetadata onFileFound", () => {
+  /** A service with two answered movies and one ("Film 1") that waits for the test. */
+  async function waiting(options: FetchOptions = {}) {
+    const files = await movieFiles(3);
+    const movies = new ControlledMovieProvider();
+    const svc = service({ movieProvider: movies });
+    const parsed = await svc.parseFiles(files);
+    const fetch = svc.fetchMetadata(parsed, options);
+    await tick();
+    movies.answer("Film 3", [movie(3, "Film 3")]);
+    movies.answer("Film 2", new ProviderError("503"));
+    await tick();
+    return { svc, movies, parsed, fetch };
+  }
+
+  it("reports each file when its own lookup ends, and leaves the files alone until the end", async () => {
+    const found: [number, PlannedMediaFile][] = [];
+    const { movies, parsed, fetch } = await waiting({ onFileFound: (i, file) => found.push([i, file]) });
+    expect(found.map(([i, file]) => [i, (file.matchedMetadata as Movie | undefined)?.id, file.lookupError?.kind])).toEqual([
+      [2, 3, undefined],
+      [1, undefined, "provider"],
+    ]);
+    expect(parsed.every((file) => !file.matchedMetadata && !file.lookupError)).toBe(true);
+
+    movies.answer("Film 1", [movie(1, "Film 1")]);
+    await fetch;
+    expect(found.map(([i]) => i)).toEqual([2, 1, 0]);
+    for (const [i, file] of found) {
+      expect(file).toEqual(parsed[i]);
+      expect(file).not.toBe(parsed[i]);
+    }
+  });
+
+  it("goes on, with the same result, when the callback throws", async () => {
+    const onFileFound = vi.fn(() => {
+      throw new Error("display problem");
+    });
+    const { movies, parsed, fetch } = await waiting({ onFileFound });
+    movies.answer("Film 1", [movie(1, "Film 1")]);
+    await fetch;
+    expect(onFileFound).toHaveBeenCalledTimes(3);
+
+    const plain = await waiting();
+    plain.movies.answer("Film 1", [movie(1, "Film 1")]);
+    await plain.fetch;
+    expect(parsed).toEqual(plain.parsed);
+  });
+
+  it("is not called after an abort", async () => {
+    const abort = new AbortController();
+    const onFileFound = vi.fn();
+    const { movies, fetch } = await waiting({ onFileFound, signal: abort.signal });
+    abort.abort(new Error("stop"));
+    movies.answer("Film 1", [movie(1, "Film 1")]);
+    await expect(fetch).rejects.toThrow("stop");
+    await tick();
+    expect(onFileFound).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("previewDestinations", () => {
+  it("names each file on its own: no conflict checks, nothing for files without a match", async () => {
+    const paths = await movieFiles(3);
+    const movies = new FakeMovieProvider({ "Film 1": [matrix], "Film 2": [matrix] });
+    const svc = service({ movieProvider: movies, conflictStrategy: "auto_version" });
+    const files = await svc.fetchMetadata(await svc.parseFiles(paths));
+    const before = structuredClone(files);
+    const name = path.join(dir, "The Matrix (1999).mkv");
+    await expect(svc.previewDestinations(files)).resolves.toEqual([name, name, undefined]);
+    await expect(svc.previewDestinations(files, "/films")).resolves.toEqual([
+      path.join("/films", "The Matrix (1999).mkv"),
+      path.join("/films", "The Matrix (1999).mkv"),
+      undefined,
+    ]);
+    expect(files).toEqual(before);
+    // The plan still decides about the duplicate.
+    const plan = await svc.generatePreview(files);
+    expect(plan[1]!.destination).toBe(path.join(dir, "The Matrix (1999) (1).mkv"));
   });
 });

@@ -37,6 +37,7 @@ export function App() {
     const offs = [
       api.onState((state) => dispatch({ type: "state", state })),
       api.onProgress((progress) => dispatch({ type: "progress", progress })),
+      api.onEarlyNames((event) => dispatch({ type: "earlyNames", event })),
       api.onSelectionRequest((request) => dispatch({ type: "selectionRequest", request })),
       api.onSelectionClosed(({ id }) => dispatch({ type: "selectionDone", id })),
       api.onUpdateState((state) => dispatch({ type: "updateState", state })),
@@ -295,6 +296,7 @@ export function App() {
         ) : (
           <FileTable
             app={app}
+            earlyNames={ui.earlyNames}
             selectedFileId={ui.selectedFileId}
             onSelect={selectFile}
             onRemove={removeFiles}

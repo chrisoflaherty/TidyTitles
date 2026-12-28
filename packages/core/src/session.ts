@@ -57,6 +57,8 @@ import {
   NullTVProvider,
   RenameService,
   type DestinationDirResolver,
+  type FileFoundCallback,
+  type PlannedMediaFile,
   type PlannedOperation,
   type ProcessProgressCallback,
   type SelectionCallback,
@@ -840,6 +842,8 @@ export interface PlanOptions {
   destinationDir?: string;
   progressCallback?: ProcessProgressCallback;
   signal?: AbortSignal;
+  /** See `FileFoundCallback`; name the files with `previewDestinations`. */
+  onFileFound?: FileFoundCallback;
 }
 
 /** Everything a front end needs for one rename run, built from settings. */
@@ -976,6 +980,11 @@ export class RenameSession {
     const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
     await checkOutputFolders(this.output, operations, { dryRun: true });
     return operations;
+  }
+
+  /** Where files found by a running `plan` would go (see `RenameService.previewDestinations`). */
+  previewDestinations(mediaFiles: readonly PlannedMediaFile[]): Promise<(string | undefined)[]> {
+    return this.service.previewDestinations(mediaFiles, this.planningOptions().destinationDir);
   }
 
   /**

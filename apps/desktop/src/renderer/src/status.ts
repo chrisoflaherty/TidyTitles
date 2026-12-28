@@ -100,6 +100,14 @@ function skippedStatus(op: PlannedOperation): StatusView {
   }
 }
 
+/** A name found while the fetch still runs (see `EarlyName`): neutral, and never a row tint. */
+export const EARLY_STATUS: StatusView = {
+  label: "Found",
+  tone: "neutral",
+  icon: "dot",
+  detail: "Found. Other files are still being looked up, and this name can still change until they are done.",
+};
+
 export function operationStatus(op: PlannedOperation | undefined, plan: PlanState): StatusView {
   if (!op || plan === "none") {
     return { label: "Not fetched", tone: "neutral", icon: "dot", detail: "Fetch metadata to see the new name." };
