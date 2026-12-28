@@ -363,7 +363,15 @@ export function App() {
           initialTab={ui.modal.tab}
           updates={ui.updates}
           onClose={() => dispatch({ type: "closeModal" })}
-          onSaved={() => dispatch({ type: "closeModal" })}
+          onSaved={(planError) => {
+            dispatch({ type: "closeModal" });
+            if (planError !== undefined) {
+              showError(
+                "Couldn’t Update the New Names",
+                `${planError} The settings are saved and your matches are kept. Choose another folder in Settings, or reconnect the drive and click Save in Settings again.`,
+              );
+            }
+          }}
         />
       )}
       {ui.modal?.kind === "updates" && ui.updates && (

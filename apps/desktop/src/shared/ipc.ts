@@ -447,7 +447,8 @@ export interface SettingsPayload {
 }
 
 export type SaveSettingsResult =
-  | { ok: true }
+  /** `planError`: saved, but the fetched files cannot be planned with these settings (an output folder). */
+  | { ok: true; planError?: string }
   | { ok: false; errors: string[]; templateErrors?: Partial<Record<keyof TemplateSet, string[]>> };
 
 export const CONFLICT_CHOICES = ["skip", "overwrite", "auto_version"] as const;

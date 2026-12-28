@@ -209,7 +209,9 @@ Folders created by the rename are not removed by Undo.
 
 ## Settings
 
-Click **Settings** (Cmd+, / Ctrl+,). The footer shows where the settings are saved ("Saved to …/config.toml"). The command-line tool uses the same file. Changes take effect when you click **Save**; if names were already fetched, fetch again to apply them.
+Click **Settings** (Cmd+, / Ctrl+,). The footer shows where the settings are saved ("Saved to …/config.toml"). The command-line tool uses the same file. Changes take effect when you click **Save**.
+
+If names were already fetched, naming templates, associated files, conflicts, output folders, cover art, and tag or NFO settings apply to the list at once: the new names appear, and your matches and typed names stay. Other settings (API keys, providers, episode order, language, history, watch folders) clear the new names; fetch again to apply them. So does any change when a lookup failed or a music file was edited since the fetch. If an output folder is missing, the matches are kept: choose another folder, or reconnect the drive and click **Save** again.
 
 ![The Settings window on the API Keys tab, with fields for the TMDB API key, TVDB API key, and TVDB subscriber PIN](../docs/images/desktop-settings-api-keys.png)
 

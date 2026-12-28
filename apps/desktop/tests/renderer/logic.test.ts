@@ -83,6 +83,9 @@ describe("status presentation", () => {
     expect(skip({ skipReason: "lookup_failed", lookupError: { kind: "provider", name: "ProviderError", message: "503" } })).toMatchObject({ label: "Lookup failed", detail: "503" });
     expect(skip({ skipReason: "duplicate_destination" }).label).toBe("Duplicate name");
     expect(skip({ skipReason: "would_overwrite" }).label).toBe("Name taken");
+    const taken = op(f, { status: "skipped", skipReason: "would_overwrite" });
+    taken.mediaFile.correction = { customName: "Mine", sequence: 1 };
+    expect(operationStatus(taken, "planned").detail).toBe("A file with the name you typed already exists. Choose another name.");
     expect(skip({ skipReason: "template_error", errorMessage: "bad" }).label).toBe("Template error");
     expect(skip({ skipReason: "same_path" })).toMatchObject({ label: "Already named", tone: "neutral" });
   });
