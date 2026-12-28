@@ -9,13 +9,13 @@
  * the real name.
  *
  * The temporary file starts as a copy of the original (a clone where the
- * filesystem supports it), so permissions and, on macOS, extended
- * attributes carry over, and ranges that stay at the same offset need no
- * writing at all.
+ * filesystem supports it), so permissions carry over, and ranges that stay
+ * at the same offset need no writing at all.
  */
 
-import { constants, type BigIntStats } from "node:fs";
-import { copyFile, lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { CLONE_MIN_BYTES_SYNCED, copyToTemporary } from "../cloneCopy";
 import { fingerprintOf, temporaryNameFor, unchangedSince, type FileFingerprint } from "../transfer";
 import { parsePage, sealPage } from "./ogg";
 import { TagLayoutError, type ByteSource, type RewritePlan } from "./types";
@@ -95,7 +95,7 @@ export async function rewriteFile(
   let owned: FileFingerprint | undefined;
   try {
     try {
-      await copyFile(file, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+      await copyToTemporary(file, temp, CLONE_MIN_BYTES_SYNCED);
       owned = await fingerprintFile(temp);
     } catch (error) {
       throw new RewriteError("write_failed", `Could not create a temporary file: ${errorText(error)}`, { cause: error });
