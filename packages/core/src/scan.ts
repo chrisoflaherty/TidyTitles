@@ -178,13 +178,22 @@ export interface CollectOptions extends ScanOptions {
 /** A collected file and the real path that identifies it. */
 export interface CollectedFile {
   path: string;
-  /** The real path, or `path` when it cannot be resolved. */
-  realPath: string;
+  /** Undefined on lookup failure. Never cache a failed lookup as a link-free path. */
+  realPath: string | undefined;
 }
 
 // The JavaScript `fs.realpath`, which gives what `realpathSync` gives.
 // `fs.promises.realpath` asks the system, which can also change the case.
 const resolveLinks = promisify(realpath);
+
+/** Resolve a listed file again if its link may have changed since the scan. */
+export async function resolveMediaPath(file: string): Promise<string | undefined> {
+  try {
+    return await resolveLinks(file);
+  } catch {
+    return undefined;
+  }
+}
 
 const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -209,8 +218,7 @@ export function collectMediaFilesWithRealPaths(
   const extensions = options.extensions ?? extensionsForMediaType(options.mediaType);
 
   return withDiskReads(async (read) => {
-    // Keeps the path as given when it cannot be resolved.
-    const real = (p: string) => read(() => resolveLinks(p)).catch(() => p);
+    const real = (p: string) => read(() => resolveMediaPath(p));
 
     const collect = async (input: string): Promise<CollectedFile[]> => {
       const resolved = path.resolve(input);
@@ -235,8 +243,9 @@ export function collectMediaFilesWithRealPaths(
     const seen = new Set<string>();
     const files: CollectedFile[] = [];
     for (const file of (await inOrder(paths.map(collect))).flat()) {
-      if (seen.has(file.realPath)) continue;
-      seen.add(file.realPath);
+      const key = file.realPath ?? file.path;
+      if (seen.has(key)) continue;
+      seen.add(key);
       files.push(file);
     }
     return files.sort((a, b) => compare(a.path, b.path));

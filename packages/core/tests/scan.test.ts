@@ -101,6 +101,18 @@ describe("collectMediaFiles: same result as one folder at a time", () => {
     expect(await collectMediaFiles([root], { recursive: true })).toEqual(files);
   });
 
+  it.skipIf(process.platform === "win32")("resolves each file if the folder lookup fails", async () => {
+    const file = await touch("library", "Movie.mkv");
+    const alias = path.join(root, "alias");
+    await symlink(path.dirname(file), alias);
+    vi.mocked(nodeFs.realpath).mockImplementationOnce((_file, callback) => {
+      (callback as (err: Error) => void)(new Error("temporary failure"));
+    });
+    expect(await collectMediaFilesWithRealPaths([alias])).toEqual([
+      { path: path.join(alias, "Movie.mkv"), realPath: file },
+    ]);
+  });
+
   it.skipIf(process.platform === "win32")("keeps the first of the names that lead to one file", async () => {
     const file = await touch("lib", "a.mkv");
     const link = path.join(root, "lib", "0.mkv");

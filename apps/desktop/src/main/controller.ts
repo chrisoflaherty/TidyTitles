@@ -8,7 +8,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { COUNT, plural } from "./counts";
@@ -23,6 +22,7 @@ import {
   applyTransferChecks,
   availableProviderChoices,
   collectMediaFilesWithRealPaths,
+  resolveMediaPath,
   createDefaultSettings,
   forceTypeForChoice,
   getApiKeyStatus,
@@ -172,7 +172,7 @@ export class AppController {
    * again (a round trip each on a network share). Paths through a symbolic
    * link stay out, because the link can be pointed elsewhere.
    */
-  private readonly linkFree = new Set<string>();
+  private readonly linkFree = new WeakMap<FileEntry, string>();
   /** Corrects the current plan (set by a successful fetch). */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
@@ -298,14 +298,28 @@ export class AppController {
         mediaType: forceTypeForChoice(this.options.mediaType),
         filterExplicitFiles,
       });
-      const seen = new Set(this.files.map((f) => (this.linkFree.has(f.path) ? f.path : this.realKey(f.path))));
+      // A fresh scan takes precedence if a listed file has become a link.
+      const scanned = new Map(found.map((f) => [f.path, f]));
+      const seen = new Set<string>();
+      for (const entry of this.files) {
+        const fresh = scanned.get(entry.path);
+        if (!fresh && this.linkFree.get(entry) === entry.path) {
+          seen.add(entry.path);
+          continue;
+        }
+        const real = fresh ? fresh.realPath : await resolveMediaPath(entry.path);
+        if (real === entry.path) this.linkFree.set(entry, entry.path);
+        else this.linkFree.delete(entry);
+        seen.add(real ?? entry.path);
+      }
       let added = 0;
       for (const { path: file, realPath } of found) {
-        if (realPath === file) this.linkFree.add(file);
-        else this.linkFree.delete(file);
-        if (seen.has(realPath)) continue;
-        seen.add(realPath);
-        this.files.push(this.makeEntry(file));
+        const key = realPath ?? file;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const entry = this.makeEntry(file);
+        if (realPath === file) this.linkFree.set(entry, file);
+        this.files.push(entry);
         onAdded?.(file);
         added += 1;
       }
@@ -322,18 +336,6 @@ export class AppController {
     } finally {
       this.busy = null;
       this.emitState();
-    }
-  }
-
-  /** The real path of a file, by which the list is kept free of duplicates. */
-  private realKey(file: string): string {
-    try {
-      const real = realpathSync(file);
-      if (real === file) this.linkFree.add(file);
-      else this.linkFree.delete(file);
-      return real;
-    } catch {
-      return path.resolve(file);
     }
   }
 
@@ -368,7 +370,6 @@ export class AppController {
   clearFiles(): void {
     if (this.busy) return;
     this.files = [];
-    this.linkFree.clear();
     this.resetPlan();
     this.setStatus("File list cleared");
     this.emitState();
