@@ -156,6 +156,7 @@ export function UndoResultDialog({
 
 const KEPT_TEXT: Record<UndoKeptReason, string> = {
   changed: "left in place, because it was replaced or changed after the rename.",
+  volume_unavailable: "left in place because the drive could not be verified. Reconnect it at its original location and retry.",
   original_missing: "left in place, because the original is gone, has changed, or could not be verified. This may be the only copy.",
   renamed_later: "left in place, because a later rename touched it. Undo that one first.",
 };

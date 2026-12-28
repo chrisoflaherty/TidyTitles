@@ -51,6 +51,8 @@ export function isTransferMode(value: unknown): value is TransferMode {
  * `mtimeNs` is the modification time in nanoseconds, also a string.
  */
 export interface FileFingerprint {
+  /** Stable filesystem UUID, when available in saved history. */
+  volumeId?: string;
   dev: string;
   ino: string;
   size: string;
@@ -98,6 +100,8 @@ function inodeKnown(f: FileFingerprint): boolean {
  * settle it: macOS rewrites it when a modification time is set earlier.
  */
 export function sameFileIdentity(a: FileFingerprint, b: FileFingerprint): boolean {
+  // A saved volume must never turn a known file ID into a size-only match.
+  if ((a.volumeId || b.volumeId) && a.ino !== b.ino) return false;
   if (!inodeKnown(a) || !inodeKnown(b)) return a.dev === b.dev && a.size === b.size && a.mtimeNs === b.mtimeNs;
   return a.dev === b.dev && a.ino === b.ino;
 }
@@ -437,10 +441,11 @@ export async function moveFile(source: string, destination: string, overwrite = 
  *   (replaced or edited since)
  * - "original_missing": a copy or link whose original cannot be verified, so removing
  *   it could lose the only copy
+ * - "volume_unavailable": reconnect the recorded drive at its original location and retry
  * - "renamed_later": an entry recorded before fingerprints existed whose
  *   file a later rename in the history also touched; undo that one first
  */
-export type UndoKeptReason = "changed" | "original_missing" | "renamed_later";
+export type UndoKeptReason = "changed" | "original_missing" | "renamed_later" | "volume_unavailable";
 
 /** A file that undo left where it is. */
 export interface UndoKeptFile {
@@ -467,6 +472,8 @@ export interface UndoFileRecord {
 }
 
 export interface UndoFileOptions {
+  /** A device number changed. Require size and time as well as the file ID. */
+  remounted?: boolean;
   /** Moves the file back (a FileRenamer with overwrite off, so nothing is replaced). */
   moveBack: (from: string, to: string, current?: FileFingerprint) => Promise<void>;
   /**
@@ -503,11 +510,20 @@ export async function undoTransferredFile(
     if (!s.isFile() && !s.isSymbolicLink()) return { kind: "kept", reason: "changed" };
     current = fingerprint(s);
   } catch (error) {
-    if (errnoCode(error) === "ENOENT") return { kind: "missing" };
+    if (errnoCode(error) === "ENOENT") {
+      if (record.fingerprint?.volumeId && String(deviceOfNearestFolder(path.dirname(destination))) !== record.fingerprint.dev) {
+        return { kind: "kept", reason: "volume_unavailable" };
+      }
+      return { kind: "missing" };
+    }
     return { kind: "failed", message: `Cannot inspect ${path.basename(destination)}: ${errorText(error)}` };
   }
 
   const recorded = record.fingerprint;
+  if (recorded?.volumeId && current.dev !== recorded.dev) return { kind: "kept", reason: "volume_unavailable" };
+  if (options.remounted && (!recorded || !inodeKnown(current) || !inodeKnown(recorded) || !unchangedSince(current, recorded))) {
+    return { kind: "kept", reason: "changed" };
+  }
   if (!recorded && options.touchedLater?.has(historyPathKey(destination))) {
     return { kind: "kept", reason: "renamed_later" };
   }

@@ -113,6 +113,8 @@
  *   "hardlink"; absent means moved). Undo uses them to tell its own files
  *   from files put at the same path later. New copies also record the
  *   original as `source_fingerprint`. Older entries may lack these fields.
+ * - A fingerprint can also carry `volume_id`, a filesystem UUID. It lets
+ *   Undo verify a reconnected drive whose device number has changed.
  * - With `[write_metadata]` on, an operation may also carry `tags` (the
  *   original entries of the tag fields that were rewritten, to put them
  *   back on undo; its `fingerprint` is the file after the tag write) and
@@ -153,6 +155,7 @@ import type { RenameOperation } from "./models";
 import { DEFAULT_WRITE_METADATA, type CreatedFileRecord, type WriteMetadataSettings } from "./metadataWrite";
 import type { TagRestoreRecord } from "./musicTags";
 import { TAG_FIELDS, type TagField, type TagFormat } from "./tags/index";
+import { recordVolumes } from "./historyVolumes";
 import { TRANSFER_MODES, type FileFingerprint, type TransferMode } from "./transfer";
 
 export const APP_NAME = "file-renamer";
@@ -747,11 +750,17 @@ function isUnsignedDecimal(value: unknown): value is string {
 function fingerprintFromDisk(f: unknown): FileFingerprint | undefined {
   if (!isDict(f) || !isMtimeNs(f.mtime_ns)) return undefined;
   if (!isUnsignedDecimal(f.dev) || !isUnsignedDecimal(f.ino) || !isUnsignedDecimal(f.size)) return undefined;
-  return { dev: f.dev, ino: f.ino, size: f.size, mtimeNs: f.mtime_ns };
+  return {
+    dev: f.dev, ino: f.ino, size: f.size, mtimeNs: f.mtime_ns,
+    ...(typeof f.volume_id === "string" ? { volumeId: f.volume_id } : {}),
+  };
 }
 
 function fingerprintToDisk(f: FileFingerprint): Dict {
-  return { dev: f.dev, ino: f.ino, size: f.size, mtime_ns: f.mtimeNs };
+  return {
+    dev: f.dev, ino: f.ino, size: f.size, mtime_ns: f.mtimeNs,
+    ...(f.volumeId !== undefined ? { volume_id: f.volumeId } : {}),
+  };
 }
 
 const TAG_FORMATS: readonly TagFormat[] = ["mp3", "flac", "mp4", "ogg_vorbis", "ogg_opus"];
@@ -1094,12 +1103,13 @@ export class ConfigService {
    */
   async saveHistory(operations: HistoryOperation[]): Promise<void> {
     await this.ensureDirs();
+    const records = await recordVolumes(operations);
     const settings = this._settings ?? (await this.load().catch(() => undefined));
     await withHistoryLock(this.historyFile, async () => {
       const history = await this.readRawHistory();
       history.unshift({
         timestamp: pythonIsoTimestamp(),
-        operations: operations.map(operationToDisk),
+        operations: records.map(operationToDisk),
       });
       const limit = settings ? settings.history.maxEntries : Math.max(DEFAULT_HISTORY_LIMIT, history.length);
       await this.writeRawHistory(history.slice(0, limit));
