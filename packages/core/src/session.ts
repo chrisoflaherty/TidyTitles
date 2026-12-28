@@ -24,6 +24,7 @@ import { fileIdentity, nodeWatchFileSystem } from "./watcher";
 import {
   toHistoryOperation,
   type ConfigService,
+  type HistoryAssociatedFile,
   type HistoryEntry,
   type HistoryOperation,
   type Settings,
@@ -32,6 +33,7 @@ import { isConflictStrategy, type ConflictStrategy } from "./conflictResolution"
 import { CoverArtDownloader } from "./coverArt";
 import type { EpisodeOrder } from "./episodeOrder";
 import { ConfigError, HistoryChangedError } from "./errors";
+import { resolveVolumes } from "./historyVolumes";
 import { PlanCorrector } from "./matchCorrection";
 import type { MediaType, RenameOperation } from "./models";
 import {
@@ -576,18 +578,28 @@ async function undoItems(
   }
   const ordered = [...operations].reverse();
   const results: UndoItemInternal[] = [];
-  const remembered = config ? await rememberUnchanged(ordered, config) : new Set<string>();
+  const resolved = await resolveVolumes(ordered);
+  const remembered = config ? await rememberUnchanged(resolved.filter((op) => op !== undefined), config) : new Set<string>();
 
-  for (const [i, op] of ordered.entries()) {
-    options.progressCallback?.(i + 1, ordered.length, `Undoing: ${path.basename(op.destination)}`);
+  for (const [i, original] of ordered.entries()) {
+    options.progressCallback?.(i + 1, ordered.length, `Undoing: ${path.basename(original.destination)}`);
+    const op = resolved[i];
+    if (!op) {
+      results.push({
+        operation: original, remaining: original, status: "kept", moved: false, mainRestored: false,
+        errors: [], kept: [{ path: original.destination, reason: "volume_unavailable" }],
+      });
+      continue;
+    }
     const errors: string[] = [];
     const kept: UndoKeptFile[] = [];
     let moved = false;
     let mainRestored = false;
 
     /** Undo one file; true when it needs no further undo (done, missing, or changed since). */
-    const undoOne = async (record: HistoryOperation | HistoryOperation["associatedFiles"][number]) => {
+    const undoOne = async (record: HistoryAssociatedFile, previousDev?: string) => {
       const outcome = await undoTransferredFile(record, {
+        remounted: previousDev !== undefined && previousDev !== record.fingerprint?.dev,
         moveBack: (from, to, current) => renamer.rename(from, to, current),
         touchedLater: options.touchedLater,
       });
@@ -611,18 +623,23 @@ async function undoItems(
 
     let mainRecord: HistoryOperation = op;
     const remainingAssoc: HistoryOperation["associatedFiles"] = [];
-    for (const assoc of [...op.associatedFiles].reverse()) {
-      if (!(await undoOne(assoc))) remainingAssoc.unshift(assoc);
+    for (let j = op.associatedFiles.length - 1; j >= 0; j--) {
+      const assoc = op.associatedFiles[j]!;
+      if (!(await undoOne(assoc, original.associatedFiles[j]!.fingerprint?.dev))) remainingAssoc.unshift(assoc);
     }
     // Tags written by the rename go back before the file does (moves only).
     const tagUndo = await restoreTagsForUndo(op, options.tagHooks);
     if (tagUndo.outcome && tagUndo.outcome.status === "restored" && tagUndo.fingerprint) {
-      mainRecord = { ...op, fingerprint: tagUndo.fingerprint };
+      // A blocked move may have to retry after another reconnect.
+      const fingerprint = op.fingerprint?.volumeId
+        ? { ...tagUndo.fingerprint, volumeId: op.fingerprint.volumeId }
+        : tagUndo.fingerprint;
+      mainRecord = { ...op, fingerprint };
       delete mainRecord.tags;
     } else if (tagUndo.outcome?.reason === "failed") {
       errors.push(`${path.basename(op.destination)}: tags not restored: ${tagUndo.outcome.message ?? "unknown error"}`);
     }
-    const mainDone = tagUndo.outcome?.reason === "failed" ? false : await undoOne(mainRecord);
+    const mainDone = tagUndo.outcome?.reason === "failed" ? false : await undoOne(mainRecord, original.fingerprint?.dev);
     let notifiedIdentity: string | undefined;
     if (mainRestored && !op.transfer && config) {
       const restored = fingerprintOf(op.source);
@@ -640,7 +657,7 @@ async function undoItems(
 
     const status: UndoItemStatus =
       errors.length > 0 ? "failed" : kept.length > 0 ? "kept" : moved ? "undone" : "missing";
-    const item: UndoItemInternal = { operation: op, status, errors, kept, moved, mainRestored, notifiedIdentity };
+    const item: UndoItemInternal = { operation: original, status, errors, kept, moved, mainRestored, notifiedIdentity };
     if (tagUndo.outcome) item.tags = tagUndo.outcome;
     if (!mainDone || remainingAssoc.length > 0) {
       const remaining: HistoryOperation = { ...mainRecord, associatedFiles: remainingAssoc };
@@ -653,8 +670,8 @@ async function undoItems(
 
   // NFO files the renames created: after every file of the entry is back,
   // so a tvshow.nfo whose folder is now empty of videos can go too.
-  for (const [i, op] of ordered.entries()) {
-    const created: CreatedFileRecord[] = op.createdFiles ?? [];
+  for (const [i, op] of resolved.entries()) {
+    const created: CreatedFileRecord[] = op?.createdFiles ?? [];
     if (created.length === 0) continue;
     const episodesFirst = [...created.filter((c) => c.kind !== "tvshow"), ...created.filter((c) => c.kind === "tvshow")];
     results[i]!.createdFiles = await undoCreatedFiles(episodesFirst);

@@ -28,6 +28,7 @@ export interface UndoCommandOptions extends GlobalOptions {
 
 const KEPT_TEXT: Record<UndoKeptReason, string> = {
   changed: "it was replaced or changed since the rename",
+  volume_unavailable: "the drive could not be verified. Reconnect it at its original location and retry",
   original_missing: "the original is missing, changed, or could not be verified, so this may be the only copy",
   renamed_later: "a later rename touched it; undo that one first",
 };

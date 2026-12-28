@@ -191,6 +191,8 @@ After the rename, **Rename Complete** adds **Tags written**, **Tags already righ
 
 Undo reads the rename history saved on disk, so it works after restarting the app, and it can undo a rename made with the command-line tool (or the Python version). The history keeps the last 200 renames (change it in **Settings** → **Output**); each Undo reverts the newest one that is left.
 
+If you unplug a drive, reconnect it at the same location before clicking **Undo**. On macOS and Linux, new history entries can identify a reconnected drive by its filesystem ID. If TidyTitles cannot verify a recorded drive, it leaves the files and keeps the entry for another attempt. Older entries without a filesystem ID still require the original device number.
+
 Undo removes a copy only when both it and the original match their recorded fingerprints. It removes a hard link only when both names still point to the same recorded file. The original stays in place.
 
 Undo also puts back the tags a rename wrote into music files, and removes the NFO files it created if they are unchanged (a `tvshow.nfo` only when no episode is left in its folder). **Undo Complete** then shows **Tags put back** and **NFO files removed**, and lists files left as they were: tags of a file changed after the rename, an NFO file you edited, or a `tvshow.nfo` other episodes still use.
