@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, statSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { lstat, mkdir } from "node:fs/promises";
 import path from "node:path";
+import { mapConcurrent } from "./concurrency";
 import { RenameError } from "./errors";
 import {
   CROSS_DEVICE_LINK_MESSAGE,
@@ -71,6 +72,23 @@ export function isCaseOnlyRename(source: string, destination: string): boolean {
 function fileIdentity(p: string): string | undefined {
   try {
     const s = lstatSync(p, { bigint: true });
+    return `${s.dev}:${s.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Files whose identity is read at once before a batch that overwrites. Node
+ * answers file questions on four threads shared by the whole app: when a
+ * network share stops answering, two stay free for everything else.
+ */
+const CONCURRENT_IDENTITY_READS = 2;
+
+/** `fileIdentity` without blocking: on a network share, each answer can take a request. */
+async function readFileIdentity(p: string): Promise<string | undefined> {
+  try {
+    const s = await lstat(p, { bigint: true });
     return `${s.dev}:${s.ino}`;
   } catch {
     return undefined;
@@ -268,11 +286,12 @@ export class FileRenamer {
     // source (a swap or chain of names) or result. That includes files whose
     // own operation is already skipped (for example a correctly named file
     // that another file in the batch also maps onto): the user listed them,
-    // so "overwrite" must not destroy them.
+    // so "overwrite" must not destroy them. Only overwriting needs the set
+    // (see `clobbersBatchFile`), and it is complete before the first move.
     const batchFiles = new Set<string>();
-    for (const op of operations) {
-      for (const p of [op.source, ...op.associatedFiles.map((a) => a.source)]) {
-        const id = fileIdentity(p);
+    if (this.overwrite) {
+      const sources = operations.flatMap((op) => [op.source, ...op.associatedFiles.map((a) => a.source)]);
+      for (const id of await mapConcurrent(sources, CONCURRENT_IDENTITY_READS, readFileIdentity)) {
         if (id !== undefined) batchFiles.add(id);
       }
     }
