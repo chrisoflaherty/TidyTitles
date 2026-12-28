@@ -145,6 +145,44 @@ function errnoCode(error: unknown): string | undefined {
  */
 const NO_LINK_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EMLINK", "EINVAL", "EISDIR"]);
 
+/** WebDAV can hide a same-size edit made within the same second. */
+function wholeSecond(file: FileFingerprint): boolean {
+  return BigInt(file.mtimeNs) % 1_000_000_000n === 0n;
+}
+
+/** Supplement the fingerprint only when a whole-second time could mask an edit. */
+export async function metadataDigest(file: string, expected: FileFingerprint): Promise<string | undefined> {
+  if (!wholeSecond(expected)) return undefined;
+  const info = await lstat(file, { bigint: true });
+  if (!info.isFile() || !unchangedSince(fingerprint(info), expected)) {
+    throw new RenameError(`File changed during metadata write: ${file}`);
+  }
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest("hex");
+}
+
+/**
+ * SMB and WebDAV may finalize the write time on close. Only accept a new
+ * timestamp for the same regular file, after checking all its bytes and
+ * checking again that it stayed unchanged during readback.
+ */
+export async function verifiedAfterClose(
+  temp: string,
+  written: FileFingerprint,
+  verifyContents: () => Promise<void>,
+): Promise<FileFingerprint | undefined> {
+  const info = await lstat(temp, { bigint: true });
+  if (!info.isFile() || info.nlink > 1n) return undefined;
+  const closed = fingerprint(info);
+  if (!sameFileIdentity(closed, written) || closed.size !== written.size) return undefined;
+  if (closed.mtimeNs === written.mtimeNs && !wholeSecond(closed)) return closed;
+  await verifyContents();
+  const current = await lstat(temp, { bigint: true });
+  if (!current.isFile() || current.nlink > 1n || !unchangedSince(fingerprint(current), closed)) return undefined;
+  return closed;
+}
+
 /** A hidden temporary name next to `destination`. */
 export function temporaryNameFor(destination: string): string {
   return path.join(path.dirname(destination), `.${randomUUID()}.tidytitles-tmp`);
