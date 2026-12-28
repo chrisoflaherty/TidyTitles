@@ -2,7 +2,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { createTVShow } from "@tidytitles/core";
+import { createAlbum, createArtist, createTrack, createTVShow } from "@tidytitles/core";
 import { App } from "../../src/renderer/src/App";
 import { FileTable } from "../../src/renderer/src/components/FileTable";
 import { formFromQuery, queryFromForm, rowActions } from "../../src/renderer/src/corrections";
@@ -183,6 +183,50 @@ describe("Change Match dialog", () => {
     await userEvent.type(episodeField, "2");
     await userEvent.click(within(dialog).getByTestId("match-use"));
     expect(api.chooseMatch).toHaveBeenCalledWith("s-Office", 0, { applyToSimilar: true, season: 1, episode: 2 });
+    await waitFor(() => expect(screen.queryByTestId("match-dialog")).toBeNull());
+  });
+
+  it("offers a track's album for the other tracks in the folder, unchecked, and Cancel stops its lookup", async () => {
+    const { api } = createFakeApi(planned);
+    const query = { mediaType: "music" as const, title: "One" };
+    api.getMatchContext.mockResolvedValue({
+      kind: "ok",
+      context: { fileId: 1, query, queryTypes: ["music"], parsedTitle: "One", similarCount: 0 },
+    });
+    const artist = createArtist({ id: "a", name: "Band" });
+    const track = (id: string) =>
+      createTrack({ id, title: "One", artist, album: createAlbum({ id: `r-${id}`, title: id, artist }) });
+    api.searchMatches.mockResolvedValue({
+      kind: "results",
+      searchId: "s",
+      query,
+      options: [track("Live"), track("Studio")],
+      albumCounts: [0, 19],
+    });
+    render(<App />);
+    const rows = await screen.findAllByTestId("file-row");
+    fireEvent.click(rows[0]!);
+    fireEvent.keyDown(rows[0]!, { key: "Enter" });
+    const dialog = await screen.findByTestId("match-dialog");
+    const options = await within(dialog).findAllByTestId("match-option");
+    expect(within(dialog).queryByTestId("match-apply-album")).toBeNull();
+    await userEvent.click(options[1]!);
+    const box = within(dialog).getByTestId("match-apply-album");
+    expect(box.textContent).toBe("Also use this album for the 19 other tracks in this folder");
+    expect((within(box).getByRole("checkbox") as HTMLInputElement).checked).toBe(false);
+
+    api.chooseMatch.mockResolvedValueOnce({ kind: "error", error: { kind: "provider", name: "ProviderError", message: "down" } });
+    await userEvent.click(within(dialog).getByTestId("match-use"));
+    expect(api.chooseMatch).toHaveBeenLastCalledWith("s", 1, { applyToSimilar: false });
+
+    api.chooseMatch.mockReturnValueOnce(new Promise(() => {}));
+    await userEvent.click(box);
+    await userEvent.click(within(dialog).getByTestId("match-use"));
+    expect(api.chooseMatch).toHaveBeenLastCalledWith("s", 1, { applyToSimilar: true });
+    expect(within(dialog).getByTestId("match-message").textContent).toBe("Looking up the album’s tracks…");
+    expect(api.cancelMatch).not.toHaveBeenCalled();
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(api.cancelMatch).toHaveBeenCalledOnce();
     await waitFor(() => expect(screen.queryByTestId("match-dialog")).toBeNull());
   });
 

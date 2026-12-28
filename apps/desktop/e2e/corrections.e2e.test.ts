@@ -204,4 +204,39 @@ describe("correcting matches and names", () => {
     expect(await readFile(media("Inception.2010.mkv"), "utf8")).toBe("Inception.2010.mkv");
     expect(await page.getByTestId("row-actions").count()).toBe(0);
   });
+
+  it("gives the right album to every track of a folder, or to none when canceled", async () => {
+    const tracks = ["Aerodynamic", "Crescendolls", "Face to Face", "Rollin and Scratchin"];
+    await mkdir(media("album"));
+    for (const track of tracks) await writeFile(media(`album/${track}.flac`), track);
+    await page.getByTestId("clear").click();
+    await page.evaluate((dir) => window.tidytitles.addPaths([dir]), media("album"));
+    await page.getByTestId("fetch").click();
+    // The wrong album, once for the folder.
+    await page.getByTestId("selection-option").first().click();
+    await page.getByTestId("selection-select").click();
+    await page.getByTestId("status-message").filter({ hasText: "ready to rename" }).waitFor();
+    for (const track of tracks) await expect(row(track).textContent()).resolves.toContain("Alive 2007");
+
+    const choose = async (option: number) => {
+      await row("Aerodynamic").click();
+      await page.keyboard.press("Enter");
+      await page.getByTestId("match-option").nth(option).click();
+      await page.getByTestId("match-apply-album").getByRole("checkbox").check();
+      await page.getByTestId("match-use").click();
+    };
+    // This album's lookup never answers.
+    await choose(2);
+    await page.getByTestId("match-message").filter({ hasText: "Looking up the album’s tracks…" }).waitFor();
+    await shoot("14-album-lookup");
+    await page.keyboard.press("Escape");
+    await page.getByTestId("match-dialog").waitFor({ state: "detached" });
+    await idle();
+    for (const track of tracks) await expect(row(track).textContent()).resolves.toContain("Alive 2007");
+
+    await choose(1);
+    await page.getByTestId("status-message").filter({ hasText: "Matched 3 files to Discovery; 1 file not found on it" }).waitFor();
+    for (const track of tracks.slice(0, 3)) await expect(row(track).textContent()).resolves.toContain("Discovery");
+    await expect(row("Rollin").textContent()).resolves.toContain("Alive 2007");
+  });
 });

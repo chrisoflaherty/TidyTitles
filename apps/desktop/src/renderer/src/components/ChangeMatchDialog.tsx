@@ -27,6 +27,7 @@ type Message = { tone: "info" | "warning" | "error"; text: string };
 interface SearchState {
   searchId: string;
   options: SelectableOption[];
+  albumCounts?: number[];
 }
 
 const UNAVAILABLE: Message = {
@@ -56,6 +57,7 @@ export function ChangeMatchDialog({
   const [search, setSearch] = useState<SearchState | null>(null);
   const [selected, setSelected] = useState(0);
   const [applyToSimilar, setApplyToSimilar] = useState(true);
+  const [applyToAlbum, setApplyToAlbum] = useState(false);
   const [message, setMessage] = useState<Message | null>(null);
   const [pending, setPending] = useState<"search" | "choose" | null>(null);
   const searchSeq = useRef(0);
@@ -70,7 +72,7 @@ export function ChangeMatchDialog({
     setPending(null);
     switch (outcome.kind) {
       case "results":
-        setSearch({ searchId: outcome.searchId, options: outcome.options });
+        setSearch({ searchId: outcome.searchId, options: outcome.options, albumCounts: outcome.albumCounts });
         setSelected(0);
         setMessage(
           outcome.options.length === 0
@@ -135,13 +137,15 @@ export function ChangeMatchDialog({
   const option = search?.options[selected];
   const isShow = option?.kind === "show";
   const similar = context?.similarCount ?? 0;
+  const albumCount = search?.albumCounts?.[selected] ?? 0;
 
   const choose = async (index = selected) => {
     const option = search?.options[index];
     if (!search || !option || pending) return;
     const isShow = option.kind === "show";
+    const useAlbum = applyToAlbum && (search.albumCounts?.[index] ?? 0) > 0;
     const options: { applyToSimilar: boolean; season?: number; episode?: number } = {
-      applyToSimilar: isShow && similar > 0 && applyToSimilar,
+      applyToSimilar: isShow ? similar > 0 && applyToSimilar : useAlbum,
     };
     if (isShow && form?.mediaType === "tv_episode") {
       const parsed = queryFromForm(form);
@@ -155,6 +159,7 @@ export function ChangeMatchDialog({
       }
     }
     setPending("choose");
+    if (useAlbum) setMessage({ tone: "info", text: "Looking up the album’s tracks…" });
     const outcome = await api.chooseMatch(search.searchId, index, options);
     setPending(null);
     switch (outcome.kind) {
@@ -177,6 +182,11 @@ export function ChangeMatchDialog({
         setMessage(UNAVAILABLE);
         return;
     }
+  };
+
+  const cancel = () => {
+    if (pending === "choose") void api.cancelMatch();
+    onClose();
   };
 
   // Enter in a search field searches; elsewhere it uses the selected match.
@@ -228,7 +238,7 @@ export function ChangeMatchDialog({
     <Dialog
       title="Change Match"
       className="dialog-match"
-      onCancel={onClose}
+      onCancel={cancel}
       onSubmit={() => void choose()}
       testId="match-dialog"
       footer={
@@ -239,7 +249,7 @@ export function ChangeMatchDialog({
             </button>
           )}
           <div className="toolbar-spacer" />
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" onClick={cancel}>
             Cancel
           </button>
           <button
@@ -346,6 +356,12 @@ export function ChangeMatchDialog({
           <span>
             Also use this show for the {plural(similar, "other file")} named “{context!.parsedTitle}”
           </span>
+        </label>
+      )}
+      {albumCount > 0 && (
+        <label className="check" data-testid="match-apply-album">
+          <input type="checkbox" checked={applyToAlbum} onChange={(event) => setApplyToAlbum(event.target.checked)} />
+          <span>Also use this album for the {plural(albumCount, "other track")} in this folder</span>
         </label>
       )}
     </Dialog>

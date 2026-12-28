@@ -83,6 +83,11 @@ const queen = createArtist({ id: "0383dadf-2a4e-4d10-a46a-e9e041da8eb3", name: "
 const opera: Album = createAlbum({ id: "r-opera", title: "A Night at the Opera", artist: queen, year: 1975 });
 const daftPunk = createArtist({ id: "056e4f3e-d505-4dad-8ec1-d04f521cbb56", name: "Daft Punk" });
 const discovery: Album = createAlbum({ id: "r-discovery", title: "Discovery", artist: daftPunk, year: 2001 });
+const alive: Album = createAlbum({ id: "r-alive", title: "Alive 2007", artist: daftPunk, year: 2007 });
+/** Looking up its tracks never ends. */
+const endless: Album = createAlbum({ id: "r-endless", title: "Endless", artist: daftPunk, year: 2020 });
+const onAlbums = (title: string, trackNumber: number, albums: Album[]) =>
+  albums.map((album) => createTrack({ id: `${album.id}-${title}`, title, artist: daftPunk, album, trackNumber }));
 
 export const RECORDINGS: Record<string, Track[]> = {
   "bohemian rhapsody": [createTrack({ id: "rec-bohemian", title: "Bohemian Rhapsody", artist: queen, album: opera, trackNumber: 11 })],
@@ -91,6 +96,10 @@ export const RECORDINGS: Record<string, Track[]> = {
     createTrack({ id: "rec-dl", title: "Digital Love", artist: daftPunk, album: discovery, trackNumber: 3 }),
     createTrack({ id: "rec-dl-live", title: "Digital Love (Live)", artist: daftPunk, trackNumber: 5 }),
   ],
+  "aerodynamic": onAlbums("Aerodynamic", 2, [alive, discovery, endless]),
+  "crescendolls": onAlbums("Crescendolls", 5, [alive, discovery]),
+  "face to face": onAlbums("Face to Face", 13, [alive, discovery]),
+  "rollin and scratchin": onAlbums("Rollin and Scratchin", 7, [alive]),
 };
 
 /** Tags for the e2e music files (empty files on disk have none). */
@@ -98,6 +107,10 @@ export const MUSIC_TAGS: Record<string, Partial<ParsedMusicInfo>> = {
   "queen - bohemian rhapsody.mp3": { title: "Bohemian Rhapsody", artist: "Queen", album: "A Night at the Opera", year: 1975, trackNumber: 11 },
   "03 - basement tapes - demo.mp3": { title: "Demo", artist: "Basement Tapes", album: "Garage Sessions", year: 2019, trackNumber: 3 },
   "daft punk - one more time.flac": { title: "One More Time", artist: "Daft Punk" },
+  "aerodynamic.flac": { title: "Aerodynamic", artist: "Daft Punk" },
+  "crescendolls.flac": { title: "Crescendolls", artist: "Daft Punk" },
+  "face to face.flac": { title: "Face to Face", artist: "Daft Punk" },
+  "rollin and scratchin.flac": { title: "Rollin and Scratchin", artist: "Daft Punk" },
 };
 
 export class FakeMovieProvider implements MovieProvider {
@@ -131,6 +144,10 @@ export class FakeMusicProvider implements MusicProvider {
   }
   async searchRelease(): Promise<Album[]> {
     return [];
+  }
+  async getReleaseTracks(releaseId: string): Promise<Track[]> {
+    if (releaseId === endless.id) return new Promise(() => {});
+    return Object.values(RECORDINGS).flat().filter((track) => track.album?.id === releaseId);
   }
   async getRecording(): Promise<undefined> {
     return undefined;
