@@ -6,54 +6,27 @@
  * file. A second block uses two real volumes when the machine has them.
  */
 
-import { lstatSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { statSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** A simulated failure of the next matching call (`only`: just for that path). */
-type Fault = { op: "rename" | "renameSync" | "lstat" | "link" | "copyFile" | "unlink"; code: string; partial?: boolean; only?: string; before?: () => Promise<void> };
+type Fault = { op: "rename" | "lstat" | "link" | "copyFile" | "unlink"; code: string; partial?: boolean; only?: string; before?: () => Promise<void> };
 const faults: { current: Fault[] } = { current: [] };
 
-/** A volume without hard links: every link fails, and every copy of a file's contents is counted. */
-const linkless = vi.hoisted(() => ({
-  on: false,
-  /** What the volume says when asked for a link. */
-  code: "ENOTSUP",
-  copies: 0,
-  /** Inode reported for a path or, without one, for an open file (default: the real one). */
-  ino: undefined as ((real: bigint, p?: string) => bigint) | undefined,
-  /** Runs once, right after the next exclusively created file (the claim on the new name) is closed. */
-  afterClaim: undefined as ((claimed: string) => Promise<void>) | undefined,
-}));
+const linkless = {
+  code: undefined as string | undefined,
+  afterOpen: undefined as ((p: string) => Promise<void>) | undefined,
+  afterClose: undefined as ((p: string) => Promise<void>) | undefined,
+};
 
 function errno(code: string): NodeJS.ErrnoException {
   const error = new Error(`${code}: simulated`) as NodeJS.ErrnoException;
   error.code = code;
   return error;
 }
-
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  return {
-    ...actual,
-    createReadStream: (...args: Parameters<typeof actual.createReadStream>) => {
-      linkless.copies += 1;
-      return actual.createReadStream(...args);
-    },
-    lstatSync: (p: string, options?: { bigint: true }) => {
-      const s = actual.lstatSync(p, options);
-      if (linkless.ino && typeof s?.ino === "bigint") s.ino = linkless.ino(s.ino, p);
-      return s;
-    },
-    renameSync: (from: string, to: string) => {
-      const i = faults.current.findIndex((f) => f.op === "renameSync");
-      if (i >= 0) throw errno(faults.current.splice(i, 1)[0]!.code);
-      actual.renameSync(from, to);
-    },
-  };
-});
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -78,33 +51,22 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       const f = take("link");
       await f?.before?.();
       if (f) throw errno(f.code);
-      if (linkless.on) throw errno(linkless.code);
+      if (linkless.code) throw errno(linkless.code);
       return actual.link(from, to);
     },
     open: async (p: string, flags?: string, mode?: number) => {
       const handle = await actual.open(p, flags, mode);
-      const fstat = handle.stat.bind(handle);
-      if (linkless.ino) {
-        handle.stat = (async (options: { bigint: true }) => {
-          const s = await fstat(options);
-          s.ino = linkless.ino!(s.ino);
-          return s;
-        }) as typeof handle.stat;
-      }
-      const hook = flags === "wx" ? linkless.afterClaim : undefined;
-      if (hook) {
-        linkless.afterClaim = undefined;
-        // Once closed: Windows does not let anyone replace an open file.
+      if (flags === "ax") {
         const close = handle.close.bind(handle);
         handle.close = async () => {
           await close();
-          await hook(p);
+          await linkless.afterClose?.(p);
         };
+        await linkless.afterOpen?.(p);
       }
       return handle;
     },
     copyFile: async (from: string, to: string, mode?: number) => {
-      linkless.copies += 1;
       const f = take("copyFile");
       if (f) {
         // Write part of the file first, as a full disk would.
@@ -133,7 +95,9 @@ let media: string;
 
 beforeEach(async () => {
   faults.current = [];
-  Object.assign(linkless, { on: false, code: "ENOTSUP", copies: 0, ino: undefined, afterClaim: undefined });
+  linkless.code = undefined;
+  linkless.afterOpen = undefined;
+  linkless.afterClose = undefined;
   dir = await mkdtemp(path.join(os.tmpdir(), "tidytitles-xvol-"));
   media = path.join(dir, "media");
   await mkdir(media);
@@ -247,13 +211,12 @@ describe("move across volumes (EXDEV)", () => {
 
 describe("volumes without hard links", () => {
   beforeEach(() => {
-    linkless.on = true;
+    linkless.code = "ENOTSUP";
   });
 
-  it("renames and undoes a file and its subtitle without copying either", async () => {
+  it("renames and undoes a file and its subtitle", async () => {
     const src = await touch(media, "a.mkv", "MOVIE");
     const srt = await touch(media, "a.en.srt", "SUBS");
-    const inode = lstatSync(src).ino;
     const o = op(src, path.join(dir, "out", "b.mkv"));
     o.associatedFiles = [{ source: srt, destination: path.join(dir, "out", "b.en.srt"), fileType: "subtitle" }];
     const config = new ConfigService({ configDir: path.join(dir, "config"), cacheDir: path.join(dir, "cache"), env: {} });
@@ -262,24 +225,20 @@ describe("volumes without hard links", () => {
     expect(o.status).toBe("completed");
     expect(o.errorMessage).toBeUndefined();
     expect(await names(path.join(dir, "out"))).toEqual(["b.en.srt", "b.mkv"]);
-    expect(lstatSync(path.join(dir, "out", "b.mkv")).ino).toBe(inode);
     expect(await undoLastRename(config)).toMatchObject({ undone: 1, kept: 0, failed: 0 });
     expect(await readFile(src, "utf8")).toBe("MOVIE");
     expect(await readFile(srt, "utf8")).toBe("SUBS");
-    expect(lstatSync(src).ino).toBe(inode);
     expect(await names(path.join(dir, "out"))).toEqual([]);
-    expect(linkless.copies).toBe(0);
   });
 
-  it("changes only the letter case without copying", async () => {
+  it("changes only the letter case", async () => {
     const src = await touch(media, "abc.mkv", "DATA");
     await new FileRenamer().rename(src, path.join(media, "ABC.mkv"));
     expect(await names(media)).toEqual(["ABC.mkv"]);
     expect(await readFile(path.join(media, "ABC.mkv"), "utf8")).toBe("DATA");
-    expect(linkless.copies).toBe(0);
   });
 
-  it("refuses a name that is already taken, even by an empty file such as one left by a crash", async () => {
+  it("refuses a name that is already taken, even by an empty file", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     const dest = await touch(media, "b.mkv", "");
     const { moveFile } = await import("../src/transfer");
@@ -294,35 +253,9 @@ describe("volumes without hard links", () => {
     const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
     expect(result!.status).toBe("completed");
     expect(await names(media)).toEqual(["b.mkv"]);
-    expect(linkless.copies).toBe(0);
     const linked = op(path.join(media, "b.mkv"), path.join(media, "c.mkv"));
     await new FileRenamer({ transferMode: "hardlink" }).execute([linked]);
     expect(linked).toMatchObject({ status: "skipped", errorMessage: expect.stringMatching(/support hard links/) });
-  });
-
-  it("works on a volume that reports inode 0 for every file, and still refuses a changed claim", async () => {
-    linkless.ino = () => 0n;
-    const src = await touch(media, "a.mkv", "DATA");
-    const renamer = new FileRenamer();
-    const [result] = await renamer.execute([op(src, path.join(media, "b.mkv"))]);
-    expect(result!.status).toBe("completed");
-    await renamer.undo([result!]);
-    expect(await names(media)).toEqual(["a.mkv"]);
-    linkless.afterClaim = async (claimed) => void (await touch(media, path.basename(claimed), "THEIRS"));
-    const [refused] = await renamer.execute([op(src, path.join(media, "b.mkv"))]);
-    expect(refused!.status).toBe("failed");
-    expect(await readFile(src, "utf8")).toBe("DATA");
-    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("THEIRS");
-  });
-
-  it("leaves the original alone when it cannot recognize its own claim", async () => {
-    let n = 1n;
-    linkless.ino = (real, p) => (p?.endsWith("b.mkv") ? n++ : real); // never the same number twice
-    const src = await touch(media, "a.mkv", "DATA");
-    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
-    expect(result!.status).toBe("failed");
-    expect(await readFile(src, "utf8")).toBe("DATA");
-    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("");
   });
 
   it("gives a name to one of 20 files that want it and keeps the other 19", async () => {
@@ -334,64 +267,64 @@ describe("volumes without hard links", () => {
     expect(contents.sort()).toEqual(sources.map((_, i) => `file ${i}`).sort());
   });
 
-  it("keeps a file another program puts in place of the claim", async () => {
+  it.each(["move", "copy", "cross-volume"])("keeps a replacement at the final name during %s", async (mode) => {
     const src = await touch(media, "a.mkv", "DATA");
-    const other = await touch(media, "other", "THEIRS");
-    const { rename } = await import("node:fs/promises");
-    linkless.afterClaim = (claimed) => rename(other, claimed);
-    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
-    expect(result!.status).toBe("failed");
+    const dest = path.join(media, "b.mkv");
+    const other = await touch(dir, "other", "LATE");
+    linkless.afterClose = (p) => rename(other, p);
+    const { moveFile, moveAcrossVolumes, safeCopy } = await import("../src/transfer");
+    const transfer = mode === "move" ? moveFile : mode === "copy" ? safeCopy : moveAcrossVolumes;
+    await expect(transfer(src, dest, false)).rejects.toThrow(/changed/);
     expect(await readFile(src, "utf8")).toBe("DATA");
-    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("THEIRS");
+    expect(await readFile(dest, "utf8")).toBe("LATE");
+    expect(await names(media)).toEqual(["a.mkv", "b.mkv"]);
   });
 
-  it("keeps what another program writes into the claim", async () => {
+  it("does not overwrite bytes another writer puts in the newly opened file", async () => {
     const src = await touch(media, "a.mkv", "DATA");
-    linkless.afterClaim = async (claimed) => void (await touch(media, path.basename(claimed), "THEIRS"));
-    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
-    expect(result!.status).toBe("failed");
+    const dest = path.join(media, "b.mkv");
+    linkless.afterOpen = (p) => writeFile(p, "THEIRS");
+    const { moveFile } = await import("../src/transfer");
+    await expect(moveFile(src, dest)).rejects.toThrow(/changed/);
     expect(await readFile(src, "utf8")).toBe("DATA");
-    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("THEIRS");
+    expect(await readFile(dest, "utf8")).toBe("THEIRS");
   });
 
-  it("does not move a source that changed after the claim, and removes the claim", async () => {
+  it("keeps the source on a same-size edit to the output, even with the same inode", async () => {
     const src = await touch(media, "a.mkv", "DATA");
-    linkless.afterClaim = async () => void (await touch(media, "a.mkv", "CHANGED"));
+    const dest = path.join(media, "b.mkv");
+    linkless.afterClose = (p) => writeFile(p, "EDIT");
+    const { moveFile } = await import("../src/transfer");
+    await expect(moveFile(src, dest)).rejects.toThrow(/changed/);
+    expect(await readFile(src, "utf8")).toBe("DATA");
+    expect(await readFile(dest, "utf8")).toBe("EDIT");
+  });
+
+  it("uses the final timestamp if the volume rounds it on close", async () => {
+    const { utimes } = await import("node:fs/promises");
+    const src = await touch(media, "a.mkv", "DATA");
+    const dest = path.join(media, "b.mkv");
+    linkless.afterClose = (p) => utimes(p, 1_700_000_000, 1_700_000_000);
+    const { moveFile } = await import("../src/transfer");
+    await moveFile(src, dest);
+    expect(await names(media)).toEqual(["b.mkv"]);
+    expect(await readFile(dest, "utf8")).toBe("DATA");
+  });
+
+  it("keeps a changed source after copying", async () => {
+    const src = await touch(media, "a.mkv", "DATA");
+    linkless.afterClose = () => writeFile(src, "CHANGED");
     const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
     expect(result!.status).toBe("failed");
-    expect(await names(media)).toEqual(["a.mkv"]);
     expect(await readFile(src, "utf8")).toBe("CHANGED");
   });
 
-  it("removes the claim and keeps the original when the rename fails", async () => {
-    const src = await touch(media, "a.mkv", "DATA");
-    faults.current = [{ op: "renameSync", code: "EACCES" }];
-    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
-    expect(result!.status).toBe("failed");
-    expect(result!.errorMessage).toMatch(/EACCES/);
-    expect(await names(media)).toEqual(["a.mkv"]);
-    expect(await readFile(src, "utf8")).toBe("DATA");
-    expect(linkless.copies).toBe(0);
-  });
-
-  it.each(["EXDEV", "ENOTSUP", "EEXIST"])("copies when the volume cannot do the rename (%s)", async (code) => {
-    const src = await touch(media, "a.mkv", "DATA");
-    faults.current = [{ op: "renameSync", code }];
-    const [result] = await new FileRenamer().execute([op(src, path.join(media, "b.mkv"))]);
-    expect(result!.status).toBe("completed");
-    expect(await names(media)).toEqual(["b.mkv"]);
-    expect(await readFile(path.join(media, "b.mkv"), "utf8")).toBe("DATA");
-    expect(linkless.copies).toBe(1);
-  });
-
-  it("writes a copy, and a move from another volume, only once", async () => {
+  it("publishes copies and moves from another volume", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     const [copied] = await new FileRenamer({ transferMode: "copy" }).execute([op(src, path.join(media, "b.mkv"))]);
     expect(copied!.status).toBe("completed");
-    expect(linkless.copies).toBe(1);
     const { moveAcrossVolumes } = await import("../src/transfer");
     await moveAcrossVolumes(src, path.join(media, "c.mkv"), false);
-    expect(linkless.copies).toBe(2);
     expect(await names(media)).toEqual(["b.mkv", "c.mkv"]);
     expect(await readFile(path.join(media, "c.mkv"), "utf8")).toBe("DATA");
   });

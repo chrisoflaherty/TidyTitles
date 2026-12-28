@@ -4,8 +4,8 @@
  *
  * Safety rules, shared by every mode:
  * - Stage copies under a hidden name. Publish with a hard link when
- *   possible. On volumes without links, claim the name with an exclusively
- *   created empty file and rename over that (`claimAndRename`).
+ *   possible. On volumes without links, create the destination exclusively
+ *   and verify its contents before removing the source.
  * - Never use a check followed by a replacing rename for an unoccupied
  *   destination. Another process can claim the name in between.
  * - Every file the app moves or creates is recorded with a fingerprint
@@ -13,8 +13,8 @@
  *   file at the destination is still the one the app put there.
  */
 
-import { randomUUID } from "node:crypto";
-import { constants, createReadStream, lstatSync, renameSync, statSync, unlinkSync, type BigIntStats } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { constants, createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
 import {
   copyFile,
   link,
@@ -197,81 +197,52 @@ export async function publishExclusive(temp: string, destination: string, staged
     if (!NO_LINK_CODES.has(errnoCode(error) ?? "")) throw error;
   }
 
-  if (!(await claimAndRename(temp, destination, staged))) return copyExclusive(temp, destination, staged);
-  // FAT and exFAT number an empty file anew when it is renamed. Anything else
-  // that differs is not our file: the staged identity then matches nothing.
-  const landed = fingerprintOf(destination);
-  return landed && landed.size === staged.size && landed.mtimeNs === staged.mtimeNs ? landed : staged;
+  return copyExclusive(temp, destination, staged);
 }
-
-/** Error codes meaning "this volume cannot do that rename", not "this file is in trouble". */
-const NO_RENAME_CODES = new Set(["EXDEV", "EEXIST", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
 
 /**
- * Rename without replacing an arrival, on a volume without hard links: the
- * exclusive create fails if the name is taken, and once it succeeds, only our
- * own empty file is there to be replaced. Returns false, with the claim
- * removed, when the volume cannot rename the file (then it has to be copied).
- *
- * What remains: a program that replaces or opens our empty file, rather than
- * creating its own, between the last check and the rename loses that file.
- * The checks and the rename are synchronous so nothing else in this process,
- * such as a busy thread pool, can widen that gap. If the process dies in
- * between, the original is untouched and an empty file is left at the new name.
+ * No hard links and no portable no-replace rename. Never rename over a
+ * placeholder: another process can replace it even after the last check.
+ * Write only through the handle we created. Append mode prevents our next
+ * write from overwriting bytes another writer put there first.
  */
-async function claimAndRename(source: string, destination: string, expected: FileFingerprint): Promise<boolean> {
-  const file = await open(destination, "wx");
-  let claim: FileFingerprint;
-  try {
-    claim = fingerprint(await file.stat({ bigint: true }));
-  } finally {
-    await file.close();
-  }
-  // Not the modification time: WebDAV rounds it once the file is closed.
-  const claimIsOurs = () => {
-    const current = fingerprintOf(destination);
-    return current !== undefined && current.size === "0" && sameFileIdentity(current, claim);
-  };
-  try {
-    const info = lstatSync(source, { bigint: true });
-    if (!info.isFile() || !unchangedSince(fingerprint(info), expected) || !claimIsOurs()) {
-      throw new RenameError(`File changed while moving: ${source}`);
-    }
-    renameSync(source, destination);
-    return true;
-  } catch (error) {
-    try {
-      if (claimIsOurs()) unlinkSync(destination);
-    } catch {
-      // The volume is gone or read-only: an empty file may stay behind.
-    }
-    if (NO_RENAME_CODES.has(errnoCode(error) ?? "")) return false;
-    throw error;
-  }
-}
-
 async function copyExclusive(source: string, destination: string, expected: FileFingerprint): Promise<FileFingerprint> {
-  // No atomic no-replace rename in Node. On FAT the destination is visible
-  // during the copy. Keep the handle so a replacement cannot inherit our timestamps or identity.
   const info = await lstat(source, { bigint: true });
   if (!info.isFile() || !unchangedSince(fingerprint(info), expected)) {
     throw new RenameError(`Cannot verify regular file for copy: ${source}`);
   }
-  const file = await open(destination, "wx", Number(info.mode));
-  try {
-    await file.writeFile(createReadStream(source));
-    await file.utimes(info.atime, info.mtime).catch(() => undefined);
-    return fingerprint(await file.stat({ bigint: true }));
-  } catch (error) {
-    const partial = await file.stat({ bigint: true }).catch(() => undefined);
-    const current = fingerprintOf(destination);
-    if (partial && current && unchangedSince(current, fingerprint(partial))) {
-      await unlink(destination).catch(() => undefined);
+  const changed = () => new RenameError(`File changed while copying: ${destination}`);
+  const sent = createHash("sha256");
+  async function* chunks() {
+    for await (const chunk of createReadStream(source)) {
+      sent.update(chunk);
+      yield chunk;
     }
-    throw error;
+  }
+
+  const file = await open(destination, "ax", Number(info.mode));
+  let written: FileFingerprint;
+  try {
+    if ((await file.stat({ bigint: true })).size !== 0n) throw changed();
+    await file.writeFile(chunks());
+    await file.utimes(info.atime, info.mtime).catch(() => undefined);
+    await file.sync();
+    written = fingerprint(await file.stat({ bigint: true }));
   } finally {
     await file.close();
   }
+
+  // Some mounts finalize timestamps on close. Check the identity, then
+  // verify the bytes under the final name, even for a same-size edit.
+  // On failure leave both paths alone: the output may belong to a writer.
+  const landed = await lstat(destination, { bigint: true });
+  const created = fingerprint(landed);
+  if (!landed.isFile() || !sameFileIdentity(written, created) || created.size !== expected.size) throw changed();
+  const received = createHash("sha256");
+  for await (const chunk of createReadStream(destination)) received.update(chunk);
+  const current = fingerprintOf(destination);
+  if (!current || !unchangedSince(current, created) || !received.digest().equals(sent.digest())) throw changed();
+  return created;
 }
 
 /** Publish a staged file. Return its identity for rollback if removing the source fails. */
@@ -408,8 +379,6 @@ export async function moveFile(source: string, destination: string, overwrite = 
       const code = errnoCode(error);
       if (code === "EXDEV") return moveAcrossVolumes(source, destination, false, original);
       if (!NO_LINK_CODES.has(code ?? "")) throw error;
-      if (await claimAndRename(source, destination, original)) return;
-      // The volume can neither link nor rename the file: copy it.
       created = await copyExclusive(source, destination, original);
     }
     await finishMove(source, destination, original, created);
