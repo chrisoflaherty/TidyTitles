@@ -572,14 +572,21 @@ export class RenameService {
    * Parse filenames (and, for music files, tags). Music files by extension
    * are always given media type "music", whatever the filename parser says
    * (it often reads "01 - Title" as a TV episode).
+   *
+   * On abort this rejects at once. Tag reads already started finish in the
+   * background; their results and progress are dropped.
    */
   async parseFiles(
     paths: readonly string[],
     progressCallback?: ProgressCallback,
+    signal?: AbortSignal,
   ): Promise<PlannedMediaFile[]> {
-    const progress = new OrderedProgress(paths.length, progressCallback);
+    const progress = new OrderedProgress(paths.length, (current, total, message) => {
+      if (!signal?.aborted) progressCallback?.(current, total, message);
+    });
     // Tags are read concurrently; the result and the progress keep input order.
-    return mapConcurrent(paths, this.parseConcurrency, async (filePath, i) => {
+    const parsing = mapConcurrent(paths, this.parseConcurrency, async (filePath, i) => {
+      signal?.throwIfAborted();
       const name = path.basename(filePath);
       let parsedInfo = this.parser.parse(name);
       let parsedMusicInfo: ParsedMusicInfo | undefined;
@@ -593,6 +600,7 @@ export class RenameService {
       progress.complete(i, `Parsing: ${name}`);
       return file;
     });
+    return abortable(parsing, signal);
   }
 
   /**
@@ -1206,7 +1214,7 @@ export class RenameService {
         progressCallback?.(current, total, message, p);
 
     signal?.throwIfAborted();
-    const mediaFiles = await this.parseFiles(paths, phase("parse"));
+    const mediaFiles = await this.parseFiles(paths, phase("parse"), signal);
     await this.fetchMetadata(mediaFiles, {
       forceType: options.forceType,
       progressCallback: phase("fetch"),
