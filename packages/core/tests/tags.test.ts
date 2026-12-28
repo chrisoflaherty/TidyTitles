@@ -20,6 +20,7 @@ import path from "node:path";
 import { parseFile } from "music-metadata";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { applyTagChanges, readTags, RewriteError, TagLayoutError, type FieldChanges, type TagValues } from "../src/tags/index";
+import { parseFlac } from "../src/tags/flac";
 import { parsePage } from "../src/tags/ogg";
 
 const FIXTURES = path.join(__dirname, "fixtures", "audio");
@@ -309,6 +310,47 @@ describe("layouts that are refused", () => {
     const file = path.join(dir, "junk.mp3");
     await writeFile(file, Buffer.concat([Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0, 20]), body, audio]));
     await expect(readTags(file)).rejects.toBeInstanceOf(TagLayoutError);
+  });
+
+  it("stops at zeros in FLAC metadata instead of reading through them", async () => {
+    const whole = await readFile(path.join(FIXTURES, "tagged.flac"));
+    const streamInfoEnd = 4 + 4 + 34;
+    // Everything after STREAMINFO, or everything after the marker, has not been downloaded yet.
+    for (const arrived of [streamInfoEnd, 4]) {
+      const damaged = Buffer.concat([whole.subarray(0, arrived), Buffer.alloc(256 * 1024)]);
+      let reads = 0;
+      const source = {
+        size: damaged.length,
+        read: async (position: number, length: number) => {
+          reads += 1;
+          return damaged.subarray(position, position + length);
+        },
+      };
+      await expect(parseFlac(source)).rejects.toBeInstanceOf(TagLayoutError);
+      expect(reads).toBeLessThan(10);
+
+      const file = path.join(dir, "damaged.flac");
+      await writeFile(file, damaged);
+      await expect(applyTagChanges(file, () => allFields(NEW))).rejects.toBeInstanceOf(TagLayoutError);
+      expect((await readFile(file)).equals(damaged)).toBe(true);
+      expect(await readdir(dir)).toEqual(["damaged.flac"]);
+    }
+  });
+
+  it("still writes a FLAC with empty padding and an unknown block", async () => {
+    const whole = await readFile(path.join(FIXTURES, "tagged.flac"));
+    const streamInfoEnd = 4 + 4 + 34;
+    const odd = Buffer.concat([
+      whole.subarray(0, streamInfoEnd),
+      Buffer.from([1, 0, 0, 0, 1, 0, 0, 0, 42, 0, 0, 4, 0, 0, 0, 0]),
+      whole.subarray(streamInfoEnd),
+    ]);
+    const file = path.join(dir, "odd.flac");
+    await writeFile(file, odd);
+    const { before } = await applyTagChanges(file, () => allFields(NEW));
+    expect((await readTags(file)).values).toEqual(NEW);
+    expect(flacAudio(await readFile(file)).equals(flacAudio(whole))).toBe(true);
+    expect(before.values.title).toBe("Wrong Title");
   });
 
   it("refuses a fragmented MP4", async () => {
