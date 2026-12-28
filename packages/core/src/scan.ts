@@ -5,9 +5,11 @@
  * and GUI each did with `Path.glob` / `Path.rglob`.
  */
 
-import { realpathSync } from "node:fs";
+import { realpath } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+import { Limiter } from "./concurrency";
 import type { MediaType } from "./models";
 import { MUSIC_EXTENSIONS } from "./musicParser";
 
@@ -65,13 +67,59 @@ export interface ScanOptions {
   extensions?: ReadonlySet<string>;
 }
 
+/**
+ * Disk questions of one scan in flight at once. Node answers them on four
+ * threads shared by the whole app. When a network share stops answering, two
+ * stay free: one more question to that share (a watched folder on it) still
+ * does not hold up all other file work.
+ */
+const CONCURRENT_READS = 2;
+
+/** Asks the disk one question, when it is its turn. */
+type DiskRead = <T>(ask: () => Promise<T>) => Promise<T>;
+
+/** Run a scan; once it has ended (or failed), nothing more is asked for it. */
+async function withDiskReads<T>(scan: (read: DiskRead) => Promise<T>): Promise<T> {
+  const limiter = new Limiter(CONCURRENT_READS);
+  let ended = false;
+  try {
+    return await scan((ask) =>
+      limiter.run(async () => {
+        if (ended) throw new Error("The scan has ended");
+        return ask();
+      }),
+    );
+  } finally {
+    ended = true;
+  }
+}
+
+/**
+ * Wait for all, in order. When several fail, the first in the list decides
+ * the error: the one a scan of one folder at a time would have met.
+ */
+async function inOrder<T>(started: readonly Promise<T>[]): Promise<T[]> {
+  for (const one of started) one.catch(() => undefined);
+  const results: T[] = [];
+  for (const one of started) results.push(await one);
+  return results;
+}
+
+interface FoundFile {
+  file: string;
+  /** The entry itself is a symbolic link. */
+  link: boolean;
+}
+
 async function walk(
   dir: string,
   extensions: ReadonlySet<string>,
   recursive: boolean,
-  out: string[],
+  out: FoundFile[],
+  read: DiskRead,
 ): Promise<void> {
-  const entries = await readdir(dir, { withFileTypes: true });
+  const entries = await read(() => readdir(dir, { withFileTypes: true }));
+  const pending: Promise<void>[] = [];
   for (const entry of entries) {
     // Hidden files and folders, including macOS "._name" AppleDouble files
     // that appear on non-HFS volumes, are never media.
@@ -79,23 +127,27 @@ async function walk(
     const full = path.join(dir, entry.name);
 
     if (entry.isDirectory()) {
-      if (recursive) await walk(full, extensions, recursive, out);
+      if (recursive) pending.push(walk(full, extensions, recursive, out, read));
       continue;
     }
+    if (!extensions.has(path.extname(entry.name).toLowerCase())) continue;
 
-    let isFile = entry.isFile();
-    if (entry.isSymbolicLink()) {
+    if (entry.isFile()) {
+      out.push({ file: full, link: false });
+    } else if (entry.isSymbolicLink()) {
       // Follow links to files; do not descend into linked directories
       // (Path.rglob does not either).
-      isFile = await stat(full).then(
-        (s) => s.isFile(),
-        () => false,
+      pending.push(
+        read(() => stat(full)).then(
+          (s) => {
+            if (s.isFile()) out.push({ file: full, link: true });
+          },
+          () => undefined,
+        ),
       );
     }
-    if (isFile && extensions.has(path.extname(entry.name).toLowerCase())) {
-      out.push(full);
-    }
   }
+  await inOrder(pending);
 }
 
 /**
@@ -109,9 +161,9 @@ export async function scanDirectory(
   options: ScanOptions = {},
 ): Promise<string[]> {
   const extensions = options.extensions ?? extensionsForMediaType(options.mediaType);
-  const files: string[] = [];
-  await walk(path.resolve(directory), extensions, options.recursive ?? false, files);
-  return files.sort();
+  const found: FoundFile[] = [];
+  await withDiskReads((read) => walk(path.resolve(directory), extensions, options.recursive ?? false, found, read));
+  return found.map((f) => f.file).sort();
 }
 
 export interface CollectOptions extends ScanOptions {
@@ -123,6 +175,28 @@ export interface CollectOptions extends ScanOptions {
   filterExplicitFiles?: boolean;
 }
 
+/** A collected file and the real path that identifies it. */
+export interface CollectedFile {
+  path: string;
+  /** Undefined on lookup failure. Never cache a failed lookup as a link-free path. */
+  realPath: string | undefined;
+}
+
+// The JavaScript `fs.realpath`, which gives what `realpathSync` gives.
+// `fs.promises.realpath` asks the system, which can also change the case.
+const resolveLinks = promisify(realpath);
+
+/** Resolve a listed file again if its link may have changed since the scan. */
+export async function resolveMediaPath(file: string): Promise<string | undefined> {
+  try {
+    return await resolveLinks(file);
+  } catch {
+    return undefined;
+  }
+}
+
+const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
 /**
  * Collect media files from a mix of file and directory paths: files are
  * taken as they are, directories are scanned. Paths that do not exist are
@@ -133,38 +207,47 @@ export async function collectMediaFiles(
   paths: readonly string[],
   options: CollectOptions = {},
 ): Promise<string[]> {
+  return (await collectMediaFilesWithRealPaths(paths, options)).map((f) => f.path);
+}
+
+/** `collectMediaFiles`, with the real path of every file. */
+export function collectMediaFilesWithRealPaths(
+  paths: readonly string[],
+  options: CollectOptions = {},
+): Promise<CollectedFile[]> {
   const extensions = options.extensions ?? extensionsForMediaType(options.mediaType);
-  const seen = new Set<string>();
-  const files: string[] = [];
 
-  const add = (file: string) => {
-    let key = file;
-    try {
-      key = realpathSync(file);
-    } catch {
-      // Keep the path as given.
-    }
-    if (seen.has(key)) return;
-    seen.add(key);
-    files.push(file);
-  };
+  return withDiskReads(async (read) => {
+    const real = (p: string) => read(() => resolveMediaPath(p));
 
-  for (const input of paths) {
-    const resolved = path.resolve(input);
-    const info = await stat(resolved).catch(() => undefined);
-    if (!info) continue;
-    if (info.isDirectory()) {
-      for (const file of await scanDirectory(resolved, { ...options, extensions })) add(file);
-    } else if (info.isFile()) {
-      if (
-        options.filterExplicitFiles &&
-        !extensions.has(path.extname(resolved).toLowerCase())
-      ) {
-        continue;
+    const collect = async (input: string): Promise<CollectedFile[]> => {
+      const resolved = path.resolve(input);
+      const info = await read(() => stat(resolved)).catch(() => undefined);
+      if (info?.isDirectory()) {
+        const found: FoundFile[] = [];
+        await walk(resolved, extensions, options.recursive ?? false, found, read);
+        found.sort((a, b) => compare(a.file, b.file));
+        // In a folder that is its own real path, so is every file that is not
+        // a link: linked folders are not entered. Asking about each file
+        // costs a round trip per file on a network share.
+        const linkFree = (await real(resolved)) === resolved;
+        return inOrder(
+          found.map(async ({ file, link }) => ({ path: file, realPath: linkFree && !link ? file : await real(file) })),
+        );
       }
-      add(resolved);
-    }
-  }
+      if (!info?.isFile()) return [];
+      if (options.filterExplicitFiles && !extensions.has(path.extname(resolved).toLowerCase())) return [];
+      return [{ path: resolved, realPath: await real(resolved) }];
+    };
 
-  return files.sort();
+    const seen = new Set<string>();
+    const files: CollectedFile[] = [];
+    for (const file of (await inOrder(paths.map(collect))).flat()) {
+      const key = file.realPath ?? file.path;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      files.push(file);
+    }
+    return files.sort((a, b) => compare(a.path, b.path));
+  });
 }
