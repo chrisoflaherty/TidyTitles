@@ -442,6 +442,7 @@ export class AppController {
       requireApiKeys: false,
       transferMode: this.options.transferMode,
       selectionCallback: this.selectionCallback,
+      pickExactMatch: this.settings.metadata.pickExactMatch,
       ...this.sessionOverrides,
     });
   }

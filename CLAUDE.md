@@ -107,6 +107,7 @@ CLI / Electron main → RenameSession → RenameService → Parser → Providers
   - Windows: `%LOCALAPPDATA%\file-renamer\file-renamer\`
 - `config.toml` holds settings (snake_case keys on disk, camelCase in memory) and API keys (TMDB/TVDB required for movies/TV; MusicBrainz is free). `history.json` holds the last `[history] max_entries` renames for undo (default 200), each file with a fingerprint.
 - `[tv] episode_order` (`aired`, `dvd`, `absolute`) and `[metadata] language` (TMDB code such as `en-US`) are tables written after the original layout; both have defaults. TMDB delivers DVD order only through a DVD episode group: a show without one fails with lookup error kind `order_unavailable` (`EpisodeOrderUnavailableError`).
+- `[metadata] pick_exact_match` (default off, desktop fetch only): `exactMatch.ts` takes the only movie whose title and year equal the file's instead of asking (status `exact_match`). `RenameSession` ignores the setting unless given `pickExactMatch`; the CLI and watch batches never pass it, and `automaticBlocker` rejects the status.
 - Environment overrides use the `FILE_RENAMER_` prefix with `__` as the nested delimiter; a value in `config.toml` wins over the environment.
 
 ## Output Folders, Transfer Modes, and Undo

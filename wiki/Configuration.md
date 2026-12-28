@@ -106,6 +106,7 @@ episode_order = "aired"
 
 [metadata]
 language = "en-US"
+pick_exact_match = false
 
 [write_metadata]
 music_tags = false
@@ -208,6 +209,7 @@ See [Associated files](#associated-files) below.
 |-----|---------|-------------|
 | `tv.episode_order` | `aired` | `aired`, `dvd`, or `absolute`: how the season and episode numbers in file names count, and how the new names count. See below. |
 | `metadata.language` | `en-US` | Language for movie, show, and episode titles, as a language code: `en-US`, `de-DE`, `pt-BR`, `ja-JP`, or just `de`. A title with no translation falls back to English, then to the original title. MusicBrainz is not affected. |
+| `metadata.pick_exact_match` | `false` | Desktop app only. When a movie search finds several results, take the match without asking if exactly one has the same title and year as the file. See below. |
 
 Files without these tables (written by the Python app or an older TidyTitles) load with the defaults.
 
@@ -219,7 +221,9 @@ Files without these tables (written by the Python app or an older TidyTitles) lo
 
 Whatever the order, a file with an episode number but no season (`[Group] Show - 123`) is read as an absolute number and named in the chosen order, and a file named by date (`Show.2024.03.15`) is found by its air date and named with its aired season and episode.
 
-The CLI can override both for one run with `--order` and `--language`.
+The CLI can override the episode order and the language for one run with `--order` and `--language`.
+
+**Exact matches** (`pick_exact_match`): the file name must have a year, and everything before the year must be the movie's title or original title. Case, accents, and punctuation do not matter, and "&" equals "and". If no result or more than one fits, the app asks as usual. A match chosen this way has the status **Exact match**. If the year in a file name is wrong, a different movie with the same title from that year can be chosen, so check these rows before renaming. TV shows, music, the CLI, and automatic renames from watch folders are not affected.
 
 ### Write metadata
 
@@ -391,7 +395,7 @@ Every setting can also come from an environment variable named `FILE_RENAMER_` p
 | `FILE_RENAMER_OUTPUT__MOVIE` | `output.movie` (also `__TV`, `__MUSIC`, `__TRANSFER_MODE`) |
 | `FILE_RENAMER_HISTORY__MAX_ENTRIES` | `history.max_entries` |
 | `FILE_RENAMER_TV__EPISODE_ORDER` | `tv.episode_order` |
-| `FILE_RENAMER_METADATA__LANGUAGE` | `metadata.language` |
+| `FILE_RENAMER_METADATA__LANGUAGE` | `metadata.language` (also `__PICK_EXACT_MATCH`) |
 | `FILE_RENAMER_WRITE_METADATA__MUSIC_TAGS` | `write_metadata.music_tags` |
 | `FILE_RENAMER_WRITE_METADATA__NFO` | `write_metadata.nfo` |
 | `FILE_RENAMER_WATCH__ENABLED` | `watch.enabled` (also `__RECURSIVE`, `__MODE`, `__SETTLE_SECONDS`) |
