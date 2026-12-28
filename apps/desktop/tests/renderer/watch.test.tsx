@@ -109,6 +109,22 @@ describe("main window", () => {
     expect(screen.queryByText(/Showing the latest/)).toBeNull();
   });
 
+  it("offers the existing files only once they are all known", async () => {
+    const { api, emit } = createFakeApi(appState());
+    const folder = watching.folders[0]!;
+    api.getWatchState.mockResolvedValue({ ...watching, existing: 0, folders: [{ ...folder, existing: 0, scanning: true }] });
+    render(<App />);
+    await userEvent.click(await screen.findByTestId("watch-activity-open"));
+    const dialog = await screen.findByTestId("watch-activity");
+    const button = () => within(dialog).getByTestId<HTMLButtonElement>("watch-process-existing");
+    expect(button().disabled).toBe(true);
+    expect(within(dialog).getByTestId("watch-overview").textContent).toContain("listing the files already there");
+    act(() => emit(EVENTS.watchState, watching));
+    expect(button().disabled).toBe(false);
+    expect(button().textContent).toBe("Process 2 Existing Files");
+    expect(within(dialog).getByTestId("watch-overview").textContent).not.toContain("listing");
+  });
+
   it("opens the activity log, with processing the existing files", async () => {
     const { api } = createFakeApi(appState());
     api.getWatchState.mockResolvedValue({ ...watching, activityCount: 2 });
