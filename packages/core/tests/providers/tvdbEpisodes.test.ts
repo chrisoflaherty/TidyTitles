@@ -265,6 +265,89 @@ describe("TVDB air dates and absolute numbers", () => {
     ]);
   });
 
+  it("picks the same episode from the whole listing: regular before special, first of equals, no bad dates", async () => {
+    const official = [
+      { id: 1, seasonNumber: 0, number: 1, name: "Special first", aired: "2024-03-10" },
+      { id: 2, seasonNumber: 1, number: 1, name: "Regular", aired: "2024-03-10" },
+      { id: 3, seasonNumber: 1, number: 2, name: "Later regular", aired: "2024-03-10" },
+      { id: 4, seasonNumber: 1, number: 3, name: "Regular first", aired: "2024-03-11" },
+      { id: 5, seasonNumber: 0, number: 2, name: "Special after", aired: "2024-03-11" },
+      { id: 6, seasonNumber: 0, number: 3, name: "Only special", aired: "20240312" },
+      { id: 7, seasonNumber: 0, number: 4, name: "Second special", aired: "2024-03-12" },
+      { id: 8, seasonNumber: 1, number: 4, name: "No date" },
+      { id: 9, seasonNumber: 1, number: 5, name: "Bad date", aired: "2024-02-30" },
+    ];
+    const { fetch } = tvdb({ listings: { official } });
+    const c = client(fetch);
+    // The first two dates are asked for one at a time; the rest read the listing.
+    await c.getEpisodeByAirDate(100, "2000-01-01");
+    await c.getEpisodeByAirDate(100, "2000-01-02");
+    const title = async (date: string) => (await c.getEpisodeByAirDate(100, date))?.title;
+    expect(await title("2024-03-10")).toBe("Regular");
+    expect(await title("2024-03-11")).toBe("Regular first");
+    expect(await title("2024-03-12")).toBe("Only special");
+    expect(await title("2024-02-30")).toBeUndefined();
+    expect(await title("2024-03-13")).toBeUndefined();
+  });
+
+  it("reads a listing's air dates once, however many dates are looked up, for each show", async () => {
+    const count = 300;
+    let reads = 0;
+    const date = (i: number) => new Date(Date.UTC(2020, 0, 1 + i)).toISOString().slice(0, 10);
+    const listing = (show: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        id: show * 1000 + i,
+        seasonNumber: 1,
+        number: i + 1,
+        name: `Show ${show} day ${i + 1}`,
+        get aired() {
+          reads++;
+          return date(i);
+        },
+      }));
+    const listings = new Map([1, 2].map((show) => [`/series/${show}/episodes/official`, listing(show)]));
+    // Cached responses are used as they are, so the getters above see every read.
+    const cache = {
+      get: (_provider: string, endpoint: string) => {
+        const episodes = listings.get(endpoint);
+        return { data: episodes ? { episodes } : { id: Number(endpoint.split("/")[2]), name: "Show", originalLanguage: "eng" } };
+      },
+      set: () => {},
+    };
+    const { fetch } = mockFetch([LOGIN]);
+    const c = client(fetch, { cache });
+    const found = await Promise.all(
+      Array.from({ length: count * 2 }, (_, i) => c.getEpisodeByAirDate(1 + (i % 2), date(i >> 1))),
+    );
+    expect(found.map((e) => e?.title)).toEqual(
+      found.map((_, i) => `Show ${1 + (i % 2)} day ${(i >> 1) + 1}`),
+    );
+    // Per show: two single-date listings and the whole one, then one read per episode returned.
+    expect(reads).toBeLessThanOrEqual(2 * (3 * count + count));
+  });
+
+  it("asks for the whole listing again after it failed", async () => {
+    let whole = 0;
+    const official = [{ id: 1, seasonNumber: 1, number: 1, name: "Day", aired: "2024-03-10" }];
+    const { fetch } = mockFetch([
+      LOGIN,
+      { path: "/v4/series/100", reply: { json: { data: { id: 100, name: "Show", originalLanguage: "eng" } } } },
+      {
+        path: "/v4/series/100/episodes/official",
+        reply: (r) => {
+          if (queryOf(r).airDate === undefined && ++whole === 1) return { status: 503 };
+          return { json: { data: { episodes: official } } };
+        },
+      },
+    ]);
+    const c = client(fetch);
+    await c.getEpisodeByAirDate(100, "2024-03-01");
+    await c.getEpisodeByAirDate(100, "2024-03-02");
+    expect(await c.getEpisodeByAirDate(100, "2024-03-10")).toBeUndefined();
+    expect((await c.getEpisodeByAirDate(100, "2024-03-10"))?.title).toBe("Day");
+    expect(whole).toBe(2);
+  });
+
   it("maps an absolute number through absoluteNumber in the aired listing", async () => {
     const official = [...season(1, 3, 1000, 1), ...season(2, 3, 2000, 4)];
     const { fetch, requests } = tvdb({ listings: { official } });
