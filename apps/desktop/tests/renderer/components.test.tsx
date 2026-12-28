@@ -246,7 +246,6 @@ describe("App", () => {
       kind: "done",
       summary: { total: 3, completed: 2, failed: 0, skipped: 1, pending: 0, associatedFiles: 1, totalFiles: 4 },
       associatedRenamed: 1,
-      coverArtDownloaded: 0,
       coverArtAttempted: false,
       transferMode: "move",
       failures: [],
@@ -261,6 +260,29 @@ describe("App", () => {
     expect((await screen.findByTestId("rename-result")).textContent).toContain("Renamed 2 files.");
   });
 
+  it("shows the cover art count in the open summary once the downloads finish", async () => {
+    const { api, emit } = createFakeApi(plannedState);
+    api.rename.mockImplementationOnce(async () => {
+      emit(EVENTS.state, { ...plannedState, coverArt: { downloading: true, downloaded: 0 } });
+      return {
+        kind: "done",
+        summary: { total: 3, completed: 2, failed: 0, skipped: 1, pending: 0, associatedFiles: 0, totalFiles: 3 },
+        associatedRenamed: 0,
+        coverArtAttempted: true,
+        transferMode: "move",
+        failures: [],
+        historySaved: 2,
+      };
+    });
+    render(<App />);
+    await userEvent.click(await screen.findByTestId("rename"));
+    await userEvent.click(screen.getByTestId("confirm"));
+    const result = await screen.findByTestId("rename-result");
+    expect(result.textContent).toContain("Cover art downloadedDownloading…");
+    act(() => emit(EVENTS.state, { ...plannedState, coverArt: { downloading: false, downloaded: 2 } }));
+    expect(result.textContent).toContain("Cover art downloaded2");
+  });
+
   it("reports partial disk changes and unavailable undo without counting the main file as failed", async () => {
     const { api } = createFakeApi(plannedState);
     api.rename.mockResolvedValueOnce({
@@ -268,7 +290,6 @@ describe("App", () => {
       summary: { total: 3, completed: 2, failed: 0, skipped: 1, pending: 0, associatedFiles: 0, totalFiles: 3 },
       associatedRenamed: 0,
       associatedFailures: [{ name: "Pilot.mkv", message: "Associated files: Pilot.en.srt missing" }],
-      coverArtDownloaded: 0,
       coverArtAttempted: false,
       transferMode: "move",
       failures: [],

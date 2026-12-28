@@ -136,7 +136,7 @@ export function App() {
   const askRestart = useCallback(() => {
     const { app: current, selection } = uiRef.current;
     if (!current || current.busy !== null || selection) return;
-    if (current.files.length > 0) dispatch({ type: "openModal", modal: { kind: "confirmRestart" } });
+    if (current.files.length > 0 || current.coverArt?.downloading) dispatch({ type: "openModal", modal: { kind: "confirmRestart" } });
     else void doRestart();
   }, [doRestart]);
   const openReleasePage = useCallback(() => void api.openReleasePage(), [api]);
@@ -228,9 +228,10 @@ export function App() {
   // drop would be accepted; otherwise they wait in main.
   const watchWaiting = watch?.paused ? 0 : (watch?.waiting ?? 0);
   const appBusy = ui.app?.busy ?? null;
+  const coverArtDownloading = ui.app?.coverArt?.downloading ?? false;
   useEffect(() => {
     if (loaded && watchWaiting > 0 && canDrop()) void api.takeWatchArrivals(true);
-  }, [api, loaded, watchWaiting, appBusy, ui.modal, ui.selection]);
+  }, [api, loaded, watchWaiting, appBusy, coverArtDownloading, ui.modal, ui.selection]);
   const openWatchActivity = useCallback(() => {
     const { modal, selection } = uiRef.current;
     if (!modal && !selection) dispatch({ type: "openModal", modal: { kind: "watchActivity" } });
@@ -392,6 +393,7 @@ export function App() {
             TidyTitles will quit, install version {ui.updates.status.version}, and open again. The file list will be
             cleared.
           </p>
+          {app.coverArt?.downloading && <p className="muted">Cover art is still downloading. Covers that haven’t arrived yet will be missing.</p>}
           {ready.length > 0 && app.plan === "planned" && (
             <p className="muted">The new names you fetched haven’t been applied yet. Rename the files first to keep them.</p>
           )}
@@ -456,7 +458,7 @@ export function App() {
         </ConfirmDialog>
       )}
       {ui.modal?.kind === "renameResult" && (
-        <RenameResultDialog outcome={ui.modal.outcome} onClose={() => dispatch({ type: "closeModal" })} />
+        <RenameResultDialog outcome={ui.modal.outcome} coverArt={app.coverArt} onClose={() => dispatch({ type: "closeModal" })} />
       )}
       {ui.modal?.kind === "undoResult" && (
         <UndoResultDialog outcome={ui.modal.outcome} onClose={() => dispatch({ type: "closeModal" })} />

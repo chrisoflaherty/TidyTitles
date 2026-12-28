@@ -253,8 +253,9 @@ describe("AppController: rename and undo", () => {
     h = await createHarness(KEYS_TOML);
     await planned(h);
     h.controller.setOptions({ coverArt: true });
-    const outcome = await h.controller.rename();
-    expect(outcome.kind === "done" && outcome.coverArtDownloaded).toBeGreaterThan(0);
+    expect(await h.controller.rename()).toMatchObject({ kind: "done", coverArtAttempted: true });
+    await h.next(EVENTS.state);
+    expect(h.controller.getState().coverArt!.downloaded).toBeGreaterThan(0);
     expect(existsSync(path.join(h.media, "poster.jpg"))).toBe(true);
   });
 
