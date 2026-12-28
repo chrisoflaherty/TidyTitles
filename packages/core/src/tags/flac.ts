@@ -67,6 +67,8 @@ export async function parseFlac(src: ByteSource): Promise<ParsedTags> {
     const last = (header[0]! & 0x80) !== 0;
     const length = (header[1]! << 16) | (header[2]! << 8) | header[3]!;
     if (type === 127) throw new TagLayoutError("Invalid FLAC metadata block");
+    // Zeros where a header should be (an unfinished download) read as empty STREAMINFO blocks, one after another.
+    if (type === STREAMINFO && length === 0 && blocks.length > 0) throw new TagLayoutError("Empty FLAC metadata block");
     if (pos + 4 + length > src.size) throw new TagLayoutError("Truncated FLAC metadata");
     blocks.push({ type, start: pos, length });
     pos += 4 + length;
