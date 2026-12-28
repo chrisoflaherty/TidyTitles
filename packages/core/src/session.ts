@@ -57,6 +57,7 @@ import {
   NullMusicProvider,
   NullTVProvider,
   RenameService,
+  type CheckTagsOptions,
   type DestinationDirResolver,
   type PlannedOperation,
   type ProcessProgressCallback,
@@ -885,6 +886,8 @@ export interface PlanOptions {
   destinationDir?: string;
   progressCallback?: ProcessProgressCallback;
   signal?: AbortSignal;
+  /** Plan without waiting for the check of complete music tags; finish it with `checkTags`. */
+  deferTagChecks?: boolean;
 }
 
 /** Everything a front end needs for one rename run, built from settings. */
@@ -1021,6 +1024,11 @@ export class RenameSession {
     const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
     await checkOutputFolders(this.output, operations, { dryRun: true });
     return operations;
+  }
+
+  /** Finish the tag checks of a plan made with `deferTagChecks` (see `RenameService.checkTags`). */
+  checkTags(operations: readonly PlannedOperation[], options: CheckTagsOptions = {}): Promise<void> {
+    return this.service.checkTags(operations.map((op) => op.mediaFile), options);
   }
 
   /**

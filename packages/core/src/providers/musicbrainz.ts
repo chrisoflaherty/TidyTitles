@@ -48,6 +48,20 @@ export interface MusicBrainzClientOptions {
   timeoutMs?: number;
 }
 
+/**
+ * When the last request started or ended (epoch ms, 0 = never), shared by
+ * every client that sends through the same `fetch`: MusicBrainz limits the
+ * app, not a client, and a plan's tag checks can run in the background
+ * while another session looks music up.
+ */
+const lastRequestTimes = new WeakMap<FetchFn, { at: number }>();
+
+function sharedRequestTime(fetchFn: FetchFn): { at: number } {
+  let last = lastRequestTimes.get(fetchFn);
+  if (!last) lastRequestTimes.set(fetchFn, (last = { at: 0 }));
+  return last;
+}
+
 /** Client for the MusicBrainz web service (v2, JSON). */
 export class MusicBrainzClient implements MusicProvider {
   static readonly BASE_URL = "https://musicbrainz.org/ws/2";
@@ -59,8 +73,8 @@ export class MusicBrainzClient implements MusicProvider {
   private readonly cache?: ResponseCache;
   private readonly fetchFn: FetchFn;
   private readonly timeoutMs: number;
-  /** Epoch ms when the last network response arrived (0 = never). */
-  private lastRequestTime = 0;
+  /** Shared with the other clients on the same `fetch` (see `lastRequestTimes`). */
+  private readonly lastRequest: { at: number };
   /** Serializes requests so the rate limit holds under concurrent calls. */
   private queue: Promise<unknown> = Promise.resolve();
   /** Identical requests in flight at the same time share one queue slot. */
@@ -70,16 +84,25 @@ export class MusicBrainzClient implements MusicProvider {
     this.cache = options.cache;
     this.rateLimitDelayMs = options.rateLimitDelayMs ?? 1000;
     this.fetchFn = options.fetch ?? globalThis.fetch;
+    this.lastRequest = sharedRequestTime(this.fetchFn);
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   /**
    * Make a rate-limited API request (one at a time). There is deliberately
    * no retry here: a 503 means we are over the limit, and retrying would
-   * only keep us there.
+   * only keep us there. A cached answer needs no request, so it does not
+   * wait for the rate limit or for requests already in line.
    */
-  private request(endpoint: string, params: QueryParams): Promise<JsonObject> {
+  private async request(endpoint: string, params: QueryParams): Promise<JsonObject> {
+    const cached = this.cached(endpoint, { ...params, fmt: "json" });
+    if (cached) return cached;
     return this.inflight.run(requestKey(endpoint, params), () => this.enqueue(endpoint, params));
+  }
+
+  private cached(endpoint: string, query: QueryParams): JsonObject | undefined {
+    const data = this.cache?.get(MusicBrainzClient.PROVIDER_NAME, endpoint, query);
+    return data === undefined || data === null ? undefined : requireObject(data, LABEL, "cached response");
   }
 
   private enqueue(endpoint: string, params: QueryParams): Promise<JsonObject> {
@@ -89,20 +112,22 @@ export class MusicBrainzClient implements MusicProvider {
   }
 
   private async requestNow(endpoint: string, params: QueryParams): Promise<JsonObject> {
-    // Enforce rate limiting (before the cache check, as in the Python client).
-    const elapsed = Date.now() - this.lastRequestTime;
-    if (elapsed < this.rateLimitDelayMs) {
+    // Enforce rate limiting.
+    // Look again after each wait: another client may have sent a request.
+    for (;;) {
+      const elapsed = Date.now() - this.lastRequest.at;
+      if (elapsed >= this.rateLimitDelayMs) break;
       await sleep(this.rateLimitDelayMs - elapsed);
     }
 
     const query: QueryParams = { ...params, fmt: "json" };
 
-    const cached = this.cache?.get(MusicBrainzClient.PROVIDER_NAME, endpoint, query);
-    if (cached !== undefined && cached !== null) {
-      return requireObject(cached, LABEL, "cached response");
-    }
+    // Another client may have saved the answer while this one waited.
+    const cached = this.cached(endpoint, query);
+    if (cached) return cached;
 
     let response: Response;
+    this.lastRequest.at = Date.now();
     try {
       response = await sendRequest(
         this.fetchFn,
@@ -120,7 +145,7 @@ export class MusicBrainzClient implements MusicProvider {
     } finally {
       // Python only recorded the time after a response; also record it after
       // a network failure so a retry loop cannot hammer the server.
-      this.lastRequestTime = Date.now();
+      this.lastRequest.at = Date.now();
     }
 
     if (response.status === 503) {

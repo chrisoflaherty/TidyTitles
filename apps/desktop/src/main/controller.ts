@@ -113,6 +113,9 @@ interface PendingSelection {
   optionCount: number;
 }
 
+/** At most one state push in this time while tags are checked in the background. */
+const TAG_CHECK_PUSH_MS = 1_000;
+
 const COLLATOR = new Intl.Collator("en-US", { numeric: true, sensitivity: "base" });
 
 function errorMessage(error: unknown): string {
@@ -156,6 +159,8 @@ export class AppController {
   private session: RenameSession | null = null;
   private busy: BusyKind | null = null;
   private abort: AbortController | null = null;
+  /** Stops the background check of the plan's music tags. */
+  private tagChecks: AbortController | null = null;
   private readonly pending = new Map<string, PendingSelection>();
   private options: RunOptions = {
     mediaType: "auto",
@@ -267,6 +272,8 @@ export class AppController {
 
   /** Drop the current plan (the list or the settings changed). */
   private resetPlan(): void {
+    this.tagChecks?.abort();
+    this.tagChecks = null;
     this.operations = null;
     this.plan = "none";
     this.session = null;
@@ -478,6 +485,7 @@ export class AppController {
         this.files.map((f) => f.path),
         {
           signal: abort.signal,
+          deferTagChecks: true,
           progressCallback: (current, total, message, phase) =>
             this.emitProgress({ phase, current, total, message }),
         },
@@ -486,6 +494,7 @@ export class AppController {
       this.operations = operations;
       this.plan = "planned";
       this.corrector = session.corrector(operations);
+      this.startTagChecks(session, operations);
       const summary = summarizeOperations(operations);
       const ready = summary.pending;
       this.setStatus(
@@ -510,6 +519,30 @@ export class AppController {
       this.emitProgress(null);
       this.emitState();
     }
+  }
+
+  /**
+   * Check complete music tags against MusicBrainz while the plan is already
+   * shown and usable: only the files' status changes, never a name. Goes on
+   * during and after a rename; dropping the plan stops it.
+   */
+  private startTagChecks(session: RenameSession, operations: readonly PlannedOperation[]): void {
+    const abort = new AbortController();
+    this.tagChecks = abort;
+    let timer: NodeJS.Timeout | undefined;
+    const push = (): void => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (!abort.signal.aborted) this.emitState();
+    };
+    session
+      .checkTags(operations, {
+        signal: abort.signal,
+        onChecked: () => (timer ??= setTimeout(push, TAG_CHECK_PUSH_MS)),
+      })
+      // A failed lookup leaves its file "unverified"; only stopping rejects.
+      .catch(() => undefined)
+      .finally(() => timer && push());
   }
 
   // -------------------------------------------------------------------------

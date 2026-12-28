@@ -67,7 +67,7 @@ CLI / Electron main → RenameSession → RenameService → Parser → Providers
 - `transfer.ts` - Move, copy, hard link (safe temp-then-link copy, cross-volume moves), file fingerprints, and undo of one file
 - `output.ts` - Output folders per media kind, `OutputFolderError` checks before anything moves, `applyTransferChecks` (hard links across volumes)
 - `config.ts` - `ConfigService`: zod-validated settings in TOML, plus rename history
-- `renameService.ts` - Workflow orchestrator: parse, fetch, plan, execute, undo. Lookups run concurrently (`concurrency.ts`); questions to the selection callback and progress stay one at a time, in file order
+- `renameService.ts` - Workflow orchestrator: parse, fetch, plan, execute, undo. Lookups run concurrently (`concurrency.ts`); questions to the selection callback and progress stay one at a time, in file order. With `deferTagChecks`, complete music tags are planned as "checking" without a request (the check only sets "verified"/"unverified", never a name) and `checkTags` finishes them: the desktop app does so in the background, the CLI's `rename` skips it unless `--json`, watch folders never defer
 - `session.ts` - Wiring shared by both front ends: providers from settings, `RenameSession`, history, undo
 - `scan.ts` - Media file discovery
 - `tags/` - Hand-written tag writers (no dependency): `id3.ts` (MP3), `flac.ts`, `mp4.ts` (M4A), `ogg.ts` (Vorbis, Opus), `vorbisComment.ts`; each parses only the tag region, replaces only the changed fields, and refuses layouts it does not handle (`TagLayoutError`). `rewrite.ts` writes a temporary clone, reads it back, and renames it over the original
