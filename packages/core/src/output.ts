@@ -13,11 +13,12 @@ import { randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { mkdir, open, unlink } from "node:fs/promises";
 import path from "node:path";
+import { abortable, Limiter, mapConcurrent } from "./concurrency";
 import type { OutputSettings } from "./config";
 import { ConfigError } from "./errors";
 import type { MatchedMetadata, RenameOperation } from "./models";
 import type { PlannedOperation } from "./renameService";
-import { CROSS_DEVICE_LINK_MESSAGE, crossesVolumes, type TransferMode } from "./transfer";
+import { CROSS_DEVICE_LINK_MESSAGE, crossesVolumesAsync, type TransferMode } from "./transfer";
 
 /** The three kinds of output folder. */
 export type OutputKind = "movie" | "tv" | "music";
@@ -182,21 +183,48 @@ export async function checkOutputFolders(
 }
 
 /**
+ * Files whose volume is checked at once, over all callers. Node answers file
+ * questions on four threads shared by the whole app: when a network share
+ * stops answering, two stay free for everything else.
+ */
+const CONCURRENT_VOLUME_CHECKS = 2;
+const volumeChecks = new Limiter(CONCURRENT_VOLUME_CHECKS);
+
+const isCrossDeviceSkip = (op: PlannedOperation): boolean =>
+  op.status === "skipped" && op.skipReason === "cross_device_link";
+
+/**
  * Mark the operations a transfer mode cannot carry out, before renaming:
  * in "hardlink" mode, a file whose destination is on another volume is
  * skipped with `skipReason` "cross_device_link" (no silent fallback to
  * copying). Operations marked by an earlier call for a different mode go
  * back to pending, so the mode can be changed without planning again.
- * Updates in place and returns the same array.
+ * Updates in place, all at once when every file has been checked, and
+ * resolves to the same array. After an abort it rejects without waiting for
+ * the disk and changes nothing.
  */
-export function applyTransferChecks<T extends PlannedOperation>(operations: T[], mode: TransferMode): T[] {
-  for (const op of operations) {
-    if (op.status === "skipped" && op.skipReason === "cross_device_link") {
+export async function applyTransferChecks<T extends PlannedOperation>(
+  operations: T[],
+  mode: TransferMode,
+  { signal }: { signal?: AbortSignal } = {},
+): Promise<T[]> {
+  let crossing: boolean[] = [];
+  if (mode === "hardlink") {
+    const checks = mapConcurrent(operations, CONCURRENT_VOLUME_CHECKS, async (op) =>
+      op.status === "pending" || isCrossDeviceSkip(op)
+        ? volumeChecks.run(() => crossesVolumesAsync(op.source, op.destination), signal)
+        : false,
+    );
+    crossing = await abortable(checks, signal);
+  }
+  signal?.throwIfAborted();
+  for (const [i, op] of operations.entries()) {
+    if (isCrossDeviceSkip(op)) {
       op.status = "pending";
       delete op.skipReason;
       delete op.errorMessage;
     }
-    if (mode === "hardlink" && op.status === "pending" && crossesVolumes(op.source, op.destination)) {
+    if (crossing[i]) {
       op.status = "skipped";
       op.skipReason = "cross_device_link";
       op.errorMessage = CROSS_DEVICE_LINK_MESSAGE;

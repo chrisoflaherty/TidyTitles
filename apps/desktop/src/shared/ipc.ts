@@ -110,7 +110,7 @@ export interface FileEntry {
 }
 
 /** What main is doing right now (null: idle). */
-export type BusyKind = "adding" | "fetching" | "renaming" | "undoing" | "saving" | "correcting" | "watching";
+export type BusyKind = "adding" | "fetching" | "renaming" | "undoing" | "saving" | "correcting" | "watching" | "checking";
 
 /** Toolbar options for the next fetch / rename. */
 export interface RunOptions {

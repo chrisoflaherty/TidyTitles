@@ -949,7 +949,7 @@ export class RenameSession {
     return operation.outputOverride ?? outputDirFor(this.output, outputKindFor(operation.mediaFile.matchedMetadata));
   }
 
-  private planningOptions(destinationDir?: string) {
+  private planningOptions(destinationDir?: string, signal?: AbortSignal) {
     const override = destinationDir === undefined ? undefined : path.resolve(destinationDir);
     const resolveFolder: DestinationDirResolver = (file) => outputDirFor(this.output, outputKindFor(file.matchedMetadata));
     return {
@@ -959,7 +959,7 @@ export class RenameSession {
         if (override !== undefined) {
           for (const operation of operations) operation.outputOverride = override;
         }
-        return applyTransferChecks(operations, this.transferMode);
+        return applyTransferChecks(operations, this.transferMode, { signal });
       },
     };
   }
@@ -972,8 +972,8 @@ export class RenameSession {
    *   used (missing, a file, not writable).
    */
   async plan(paths: readonly string[], options: PlanOptions = {}): Promise<PlannedOperation[]> {
-    const { afterPlan, ...planning } = this.planningOptions(options.destinationDir);
-    const operations = afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
+    const { afterPlan, ...planning } = this.planningOptions(options.destinationDir, options.signal);
+    const operations = await afterPlan(await this.service.processFiles(paths, { ...options, ...planning }));
     await checkOutputFolders(this.output, operations, { dryRun: true });
     return operations;
   }
@@ -1005,7 +1005,7 @@ export class RenameSession {
     progressCallback?: ProgressCallback,
   ): Promise<T[]> {
     if (!this.dryRun) await checkOutputFolders(this.output, operations);
-    applyTransferChecks(operations as unknown as PlannedOperation[], this.transferMode);
+    await applyTransferChecks(operations as unknown as PlannedOperation[], this.transferMode);
     const done = await this.service.executeRename(operations, progressCallback);
     await this.writeMetadataFor(done, { progressCallback });
     return done;
