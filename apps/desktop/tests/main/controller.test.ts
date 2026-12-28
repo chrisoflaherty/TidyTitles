@@ -368,6 +368,26 @@ describe("AppController: settings", () => {
     expect(state.apiKeys.tmdb).toBe(true);
   });
 
+  it("uses a corrected key at once after a fetch in which the old one was refused", async () => {
+    const fetch = async (input: string | URL | Request): Promise<Response> => {
+      const query = new URL(String(input)).searchParams;
+      return query.get("api_key") === "good"
+        ? Response.json({ results: [{ id: 1, title: query.get("query"), release_date: "2010-07-15" }] })
+        : Response.json({ status_code: 7 }, { status: 401 });
+    };
+    h = await createHarness(KEYS_TOML, { fetch });
+    await h.touch("Inception.2010.mkv");
+    await h.controller.addPaths([h.media]);
+    await h.controller.fetch();
+    expect(h.controller.getState().operations?.[0]?.lookupError?.message).toBe("Invalid TMDB API key");
+
+    const edited = toEditableSettings(await h.config.getSettings());
+    edited.api.tmdbApiKey = "good";
+    expect(await h.controller.saveSettings(edited)).toEqual({ ok: true });
+    await h.controller.fetch();
+    expect(h.controller.getState().operations?.[0]).toMatchObject({ status: "pending" });
+  });
+
   it("previews templates through the core engine", () => {
     const preview = previewTemplates({
       movie: "{title|upper} ({year})",

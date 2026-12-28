@@ -21,6 +21,7 @@ import {
   parseIsoDate,
   pyInt,
   InflightRequests,
+  KeyRefusal,
   readJson,
   requestKey,
   requireNumber,
@@ -37,6 +38,8 @@ import {
 } from "./util";
 
 const LABEL = "TVDB";
+
+const INVALID_KEY_MESSAGE = "Invalid TVDB API key";
 
 export interface TVDBClientOptions {
   /** TVDB API key. */
@@ -88,6 +91,8 @@ export class TVDBClient implements TVProvider {
   private readonly inflight = new InflightRequests<JsonObject>();
   private token?: string;
   private pendingLogin?: Promise<string>;
+  /** Set by a rejected login only; a 401 on another endpoint is about the token. */
+  readonly keyRefusal = new KeyRefusal();
   /** Listings, series records, and translations, once per client (one run). */
   private readonly memo = new RunMemo();
   /** TVDB language codes to try for names, in order: the setting, then English. */
@@ -161,7 +166,10 @@ export class TVDBClient implements TVProvider {
       this.timeoutMs,
     );
 
-    if (response.status === 401) throw new AuthenticationError("Invalid TVDB API key");
+    if (response.status === 401) {
+      this.keyRefusal.refuse();
+      throw new AuthenticationError(INVALID_KEY_MESSAGE);
+    }
     if (response.status >= 400) {
       throw new ProviderError(`TVDB authentication failed: ${response.status}`);
     }
@@ -174,6 +182,7 @@ export class TVDBClient implements TVProvider {
   /** The current token, logging in first if needed (one login shared by concurrent callers). */
   private ensureToken(): Promise<string> {
     if (this.token !== undefined) return Promise.resolve(this.token);
+    if (this.keyRefusal.isRefused) return Promise.reject(new AuthenticationError(INVALID_KEY_MESSAGE));
     return this.pendingLogin ?? this.startLogin();
   }
 
