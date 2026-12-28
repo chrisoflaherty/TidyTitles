@@ -84,6 +84,22 @@ describe("main window", () => {
     await waitFor(() => expect(api.takeWatchArrivals).toHaveBeenCalledWith(true));
   });
 
+  it("tries failed lookups again when the network is back, until the window goes away", async () => {
+    const { api } = createFakeApi(appState());
+    api.getWatchState.mockResolvedValue({ ...watching, retrying: 1 });
+    const { unmount } = render(<App />);
+    await screen.findByTestId("watch-indicator");
+    window.dispatchEvent(new Event("offline"));
+    expect(api.retryWatchNow).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("online"));
+    expect(api.retryWatchNow).toHaveBeenCalledTimes(1);
+    // The files become ready without a change in the number the window knows.
+    await waitFor(() => expect(api.takeWatchArrivals).toHaveBeenCalledExactlyOnceWith(true));
+    unmount();
+    window.dispatchEvent(new Event("online"));
+    expect(api.retryWatchNow).toHaveBeenCalledTimes(1);
+  });
+
   it("drains files on resume even when the waiting count does not change", async () => {
     const { api, emit } = createFakeApi();
     api.getWatchState.mockResolvedValue({ ...watching, paused: true, waiting: 1 });

@@ -576,6 +576,16 @@ describe("WatchQueue", () => {
     expect(q.retryLater(f)).toBe(1_000);
     expect(q.retrying).toBe(1);
   });
+
+  it("starts over with the short wait after a try asked for", () => {
+    const c = new FakeClock(0);
+    const q = new WatchQueue({ clock: c, initialBackoffMs: 1_000, maxBackoffMs: 60_000 });
+    const f = [{ path: "/a", identity: "1" }];
+    for (let i = 0; i < 4; i++) q.retryLater(f);
+    q.retryNow();
+    expect(q.take()).toEqual(f);
+    expect(q.retryLater(f)).toBe(1_000);
+  });
 });
 
 describe("automaticBlocker", () => {

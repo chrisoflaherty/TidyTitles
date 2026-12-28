@@ -146,4 +146,16 @@ describe("watch folders: automatic mode", () => {
     await expect.poll(() => page.getByTestId("history-entry").count()).toBeGreaterThan(0);
     await page.getByTestId("history-close").click();
   }, 60_000);
+
+  it("tries a failed lookup again as soon as the network is back", async () => {
+    const tries = () =>
+      page.evaluate(async () => (await window.tidytitles.getWatchActivity()).filter((e) => e.kind === "retry").length);
+    await writeFile(path.join(inbox, "Broken.Show.S01E01.720p.mkv"), "X");
+    await expect.poll(tries, { timeout: 15_000 }).toBe(1);
+    // The next try on its own is 30 seconds away.
+    await page.context().setOffline(true);
+    await expect.poll(() => page.evaluate(() => navigator.onLine)).toBe(false);
+    await page.context().setOffline(false);
+    await expect.poll(tries, { timeout: 10_000 }).toBe(2);
+  }, 40_000);
 });
