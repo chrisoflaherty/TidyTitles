@@ -13,6 +13,7 @@ import path from "node:path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { createRenameOperation } from "../src/models";
 import { FileRenamer } from "../src/renamer";
+import { verifyWindowsCaseRename } from "../src/windowsCaseRename";
 
 describe.skipIf(process.platform !== "win32")("exFAT on Windows", () => {
   let dir = "";
@@ -118,6 +119,31 @@ describe.skipIf(process.platform !== "win32")("exFAT on Windows", () => {
     await new FileRenamer().rename(p("empty.mkv"), p("moved.mkv"));
     expect(files()).toEqual(["ABC.mkv", "moved.mkv"]);
     expect(readFileSync(p("ABC.mkv"), "utf8")).toBe("DATA");
+  });
+
+  it("changes case and undoes it without room for a second copy", async () => {
+    const name = "film $1 & 'trailer' [HD].mkv";
+    const upper = "Film $1 & 'trailer' [HD].mkv";
+    const data = Buffer.alloc(36 * 1024 * 1024, 0x61);
+    writeFileSync(p(name), data);
+    const ops = [op(p(name), p(upper))];
+    const renamer = new FileRenamer();
+    await renamer.execute(ops);
+    expect(ops[0]!.errorMessage ?? ops[0]!.status).toBe("completed");
+    expect(files()).toEqual([upper]);
+    await renamer.undo(ops);
+    expect(ops[0]!.errorMessage ?? ops[0]!.status).toBe("pending");
+    expect(files()).toEqual([name]);
+    expect(readFileSync(p(name)).equals(data)).toBe(true);
+  }, 30_000);
+
+  it("restores the original if a competing file blocks the Windows retry", async () => {
+    writeFileSync(p("source.mkv"), "original");
+    writeFileSync(p("taken.mkv"), "other");
+    await expect(verifyWindowsCaseRename(p("source.mkv"), p("Taken.mkv"))).rejects.toThrow(/could not change/);
+    expect(files()).toEqual(["source.mkv", "taken.mkv"]);
+    expect(readFileSync(p("source.mkv"), "utf8")).toBe("original");
+    expect(readFileSync(p("taken.mkv"), "utf8")).toBe("other");
   });
 
   it("moves a file from another volume and back", async () => {

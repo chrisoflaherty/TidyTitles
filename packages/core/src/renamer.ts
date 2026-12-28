@@ -3,6 +3,7 @@ import { lstat, mkdir, rename as fsRename } from "node:fs/promises";
 import path from "node:path";
 import { mapConcurrent } from "./concurrency";
 import { RenameError } from "./errors";
+import { verifyWindowsCaseRename } from "./windowsCaseRename";
 import {
   CROSS_DEVICE_LINK_MESSAGE,
   LINK_UNSUPPORTED_MESSAGE,
@@ -188,11 +189,13 @@ export class FileRenamer {
     checkSource(source, expected);
 
     if (caseOnly) {
-      // Both spellings name one entry. Moving via a temporary name would
-      // copy the file twice on linkless disks and could strand the original.
+      // Both spellings name one entry. Two ordinary moves would copy
+      // the file twice on linkless disks and could strand the original.
       try {
         await fsRename(source, destination);
+        if (process.platform === "win32") await verifyWindowsCaseRename(source, destination);
       } catch (error) {
+        if (error instanceof RenameError) throw error;
         throw new RenameError(`Failed to rename file: ${errorText(error)}`, { cause: error });
       }
       return;
