@@ -659,6 +659,41 @@ describe("undo while a watcher runs in another process", () => {
     expect(remember).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the restored files known when another undo fills the list mid-move", async () => {
+    await renamed(4);
+    const { other, unknown } = otherProcess();
+    const renamer = new SteppedRenamer(async (moved) => {
+      if (moved !== 1) return;
+      // The other client undoes a full batch followed by a single file.
+      const ids = Array.from({ length: 4096 }, (_, i) => `other-${i}`);
+      await other.rememberRestored(ids, ids.length);
+      await other.rememberRestored(["latest"], 1);
+      expect(await config.restoredIdentities()).not.toContain(fileIdentity(fingerprintOf(path.join(inbox, "movie.3.mkv"))!));
+      expect(await unknown()).toEqual([]); // still covered by history
+    });
+    expect(await undoLastRename(config, { renamer })).toMatchObject({ undone: 4, failed: 0 });
+    expect(await config.loadHistory()).toEqual([]);
+    expect(await unknown()).toEqual([]);
+    expect(await other.restoredIdentities()).toContain("latest");
+  });
+
+  it("leaves file workers available while inspecting a slow share", async () => {
+    await renamed(12);
+    const stat = nodeWatchFileSystem.stat;
+    let active = 0;
+    let peak = 0;
+    vi.spyOn(nodeWatchFileSystem, "stat").mockImplementation(async (p) => {
+      peak = Math.max(peak, ++active);
+      try {
+        return await stat(p);
+      } finally {
+        active--;
+      }
+    });
+    expect(await undoLastRename(config)).toMatchObject({ undone: 12 });
+    expect(peak).toBe(2);
+  });
+
   it("knows every file after a crash and a repeated undo", async () => {
     await renamed(6);
     const { unknown } = otherProcess();

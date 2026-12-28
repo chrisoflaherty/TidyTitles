@@ -609,7 +609,7 @@ describe("history", () => {
     await s.rememberRestored(ids(0, 4_096));
     await s.rememberRestored(["id-0", "new"]); // seen again: moved to the end, not repeated
     expect(await s.restoredIdentities()).toEqual([...ids(2, 4_096), "id-0", "new"]);
-    await s.rememberRestored(["newer"]);
+    await s.rememberRestored("newer"); // previous single-identity API
     expect(await s.restoredIdentities()).toEqual([...ids(3, 4_096), "id-0", "new", "newer"]);
 
     // An undo of 5,000 files keeps all of them, and none of the earlier ones make way.
