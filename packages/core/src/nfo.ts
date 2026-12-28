@@ -21,10 +21,18 @@
  * associated file). See `writeNfoFile`.
  */
 
-import { open, readdir, rename, unlink } from "node:fs/promises";
+import { open, readFile, readdir, rename, unlink } from "node:fs/promises";
 import path from "node:path";
 import type { Episode, EpisodePart, Movie, TVShow } from "./models";
-import { fingerprintOf, publishExclusive, temporaryNameFor, unchangedSince, type FileFingerprint } from "./transfer";
+import {
+  fingerprintOf,
+  metadataDigest,
+  publishExclusive,
+  temporaryNameFor,
+  unchangedSince,
+  verifiedAfterClose,
+  type FileFingerprint,
+} from "./transfer";
 import { VIDEO_EXTENSIONS } from "./scan";
 
 /** The kinds of NFO file. */
@@ -186,6 +194,7 @@ export async function folderHasVideos(folder: string, depth = 2): Promise<boolea
  */
 export async function writeNfoFile(target: string, content: string, replace: boolean): Promise<FileFingerprint | undefined> {
   const original = replace ? fingerprintOf(target) : undefined;
+  const digest = original && await metadataDigest(target, original);
   const temp = temporaryNameFor(target);
   const handle = await open(temp, "wx");
   let owned: FileFingerprint | undefined;
@@ -196,11 +205,18 @@ export async function writeNfoFile(target: string, content: string, replace: boo
       const s = await handle.stat({ bigint: true }).finally(() => handle.close());
       owned = { dev: String(s.dev), ino: String(s.ino), size: String(s.size), mtimeNs: String(s.mtimeNs) };
     }
-    const current = fingerprintOf(temp);
-    if (!current || !unchangedSince(current, owned)) throw new Error("The temporary NFO file changed during writing");
+    const changed = () => new Error("The temporary NFO file changed during writing");
+    const written = owned;
+    owned = undefined; // Never unlink a candidate that failed content verification.
+    const current = await verifiedAfterClose(temp, written, async () => {
+      if (!(await readFile(temp)).equals(Buffer.from(content, "utf8"))) throw changed();
+    });
+    if (!current) throw changed();
+    owned = current;
     if (original) {
+      const matches = digest === undefined || (await metadataDigest(target, original)) === digest;
       const existing = fingerprintOf(target);
-      if (!existing || !unchangedSince(existing, original)) throw new Error("The NFO file changed during writing");
+      if (!matches || !existing || !unchangedSince(existing, original)) throw new Error("The NFO file changed during writing");
       await rename(temp, target);
       owned = undefined;
       return current;

@@ -3,10 +3,9 @@
  *
  * The new contents are written to a hidden temporary file next to the
  * original (`.…tidytitles-tmp`, the same naming as transfers), checked, and
- * only then put in place with one rename. On any failure the temporary
- * file is removed and the original was never touched, so a failure or a
- * crash leaves at most a temporary file, never a half-written file under
- * the real name.
+ * only then put in place with one rename. A failed write leaves the
+ * original intact. Only remove the temporary file if it still matches
+ * our fingerprint.
  *
  * The temporary file starts as a copy of the original (a clone where the
  * filesystem supports it), so permissions and, on macOS, extended
@@ -16,7 +15,14 @@
 
 import { constants, type BigIntStats } from "node:fs";
 import { copyFile, lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
-import { fingerprintOf, temporaryNameFor, unchangedSince, type FileFingerprint } from "../transfer";
+import {
+  fingerprintOf,
+  metadataDigest,
+  temporaryNameFor,
+  unchangedSince,
+  verifiedAfterClose,
+  type FileFingerprint,
+} from "../transfer";
 import { parsePage, sealPage } from "./ogg";
 import { TagLayoutError, type ByteSource, type RewritePlan } from "./types";
 
@@ -74,6 +80,52 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** Stream the same planned bytes to the writer or the readback check. */
+async function processSegments(
+  source: ByteSource,
+  plan: RewritePlan,
+  mode: "write" | "verify",
+  write: (data: Buffer, position: number) => Promise<void>,
+): Promise<void> {
+  let position = 0;
+  for (const segment of plan.segments) {
+    if (segment.kind === "bytes") {
+      await write(segment.data, position);
+      position += segment.data.length;
+    } else if (segment.kind === "copy") {
+      // The copy already contains unchanged ranges. Read them too when
+      // verifying, since the tag parser cannot detect changes to audio.
+      if (mode === "verify" || segment.start !== position) {
+        for (let at = segment.start; at < segment.end; at += CHUNK) {
+          const length = Math.min(CHUNK, segment.end - at);
+          const data = await source.read(at, length);
+          if (data.length !== length) throw new RewriteError("changed_during_write", "The source file was truncated");
+          await write(data, position + (at - segment.start));
+        }
+      }
+      position += segment.end - segment.start;
+    } else {
+      position = await copyOggPages(source, segment, position, write);
+    }
+  }
+  if (position !== plan.size) throw new RewriteError("write_failed", "The rewritten file has an unexpected size");
+}
+
+async function verifyPlan(temp: string, source: ByteSource, plan: RewritePlan): Promise<void> {
+  const handle = await open(temp, "r");
+  try {
+    const staged = fileSource(handle, plan.size);
+    await processSegments(source, plan, "verify", async (expected, position) => {
+      const actual = await staged.read(position, expected.length);
+      if (!actual.equals(expected)) {
+        throw new RewriteError("changed_during_write", "The temporary file changed during writing");
+      }
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
 /**
  * Write `plan` to a temporary copy of `file`, run `verify` on it, and put it
  * in place. `source` must read the original (`file`), which must still be
@@ -91,6 +143,7 @@ export async function rewriteFile(
   releaseSource?: () => Promise<void>,
   restoreMtimeNs?: string,
 ): Promise<FileFingerprint> {
+  const digest = await metadataDigest(file, before);
   const temp = temporaryNameFor(file);
   let owned: FileFingerprint | undefined;
   try {
@@ -117,25 +170,7 @@ export async function rewriteFile(
         written += data.length;
         hooks.onWrite?.(written);
       };
-      let position = 0;
-      for (const segment of plan.segments) {
-        if (segment.kind === "bytes") {
-          await write(segment.data, position);
-          position += segment.data.length;
-        } else if (segment.kind === "copy") {
-          // The temporary file is a copy of the original: a range that stays
-          // at its offset is already in place.
-          if (segment.start !== position) {
-            for (let at = segment.start; at < segment.end; at += CHUNK) {
-              await write(await source.read(at, Math.min(CHUNK, segment.end - at)), position + (at - segment.start));
-            }
-          }
-          position += segment.end - segment.start;
-        } else {
-          position = await copyOggPages(source, segment, position, write);
-        }
-      }
-      if (position !== plan.size) throw new RewriteError("write_failed", "The rewritten file has an unexpected size");
+      await processSegments(source, plan, "write", write);
       await out.truncate(plan.size);
       if (restoreMtimeNs) {
         // Restore the time on our own file, before publishing it under the final name.
@@ -150,9 +185,18 @@ export async function rewriteFile(
       try {
         if (owned) owned = fingerprintFromStat(await out.stat({ bigint: true }));
       } finally {
-        await out.close().catch(() => undefined);
+        try {
+          await out.close();
+        } catch (error) {
+          throw new RewriteError("write_failed", `Could not close the temporary file: ${errorText(error)}`, { cause: error });
+        }
       }
     }
+    const staged = owned;
+    owned = undefined; // A failed verification can mean another writer owns this path.
+    const closed = await verifiedAfterClose(temp, staged, () => verifyPlan(temp, source, plan));
+    if (!closed) throw new RewriteError("changed_during_write", "The temporary file changed during writing");
+    owned = closed;
     await releaseSource?.();
 
     try {
@@ -162,12 +206,13 @@ export async function rewriteFile(
     }
     await hooks.beforeReplace?.(temp);
 
+    const matches = digest === undefined || (await metadataDigest(file, before).catch(() => undefined)) === digest;
     const now = await lstat(file, { bigint: true }).catch(() => undefined);
     const ready = fingerprintOf(temp);
     if (!ready || !unchangedSince(ready, owned)) {
       throw new RewriteError("changed_during_write", "The temporary file changed during writing");
     }
-    if (!now?.isFile() || now.nlink > 1n || !unchangedSince(fingerprintFromStat(now), before)) {
+    if (!matches || !now?.isFile() || now.nlink > 1n || !unchangedSince(fingerprintFromStat(now), before)) {
       throw new RewriteError("changed_during_write", "The file changed while its tags were being written");
     }
     try {
