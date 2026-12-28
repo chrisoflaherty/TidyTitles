@@ -162,7 +162,7 @@ export interface FolderWatcherOptions {
   pollingRescanMs?: number;
   /** How often arriving files are checked. Default 1 s (at most settleMs / 2). */
   checkMs?: number;
-  /** Delay between a file-system event and the rescan it causes. Default 500 ms. */
+  /** Delay between a file-system event and the rescan it causes, longer after a slow scan. Default 500 ms. */
   eventDelayMs?: number;
   /** Files examined at once. Default 32. */
   statConcurrency?: number;
@@ -209,6 +209,9 @@ interface RootState {
   scanned: boolean;
   scanning: boolean;
   rescanAgain: boolean;
+  /** When the last complete scan ended, and how long it took. */
+  scannedAt: number;
+  scanMs: number;
   timer?: unknown;
   timerAt?: number;
 }
@@ -223,6 +226,15 @@ function errorMessage(error: unknown): string {
 }
 
 const GONE = new Set(["ENOENT", "ENOTDIR"]);
+
+/**
+ * While events keep coming, scans are at least this many times the last
+ * scan's duration apart (so at most about 5% of the time goes to scanning),
+ * but never more than `MAX_SCAN_GAP_MS`. Folders scanned in 25 ms or less
+ * are not affected: `eventDelayMs` is longer than that.
+ */
+const SCAN_GAP_FACTOR = 20;
+const MAX_SCAN_GAP_MS = 5_000;
 
 /**
  * Normalized, absolute, without duplicates; with `recursive`, a folder
@@ -284,6 +296,8 @@ export class FolderWatcher {
       scanned: false,
       scanning: false,
       rescanAgain: false,
+      scannedAt: 0,
+      scanMs: 0,
     }));
     this.excluded = this.normalizeExcluded(options.excludedFolders ?? []);
   }
@@ -471,13 +485,25 @@ export class FolderWatcher {
     this.scheduleScan(root, root.polling || !root.handle ? this.pollingRescanMs : this.rescanMs);
   }
 
+  /** Rescan because of a file-system event: soon, but not over and over in a folder that is slow to scan. */
+  private scheduleEventScan(root: RootState): void {
+    if (root.scanning) {
+      root.rescanAgain = true; // scheduled when this scan ends and its duration is known
+      return;
+    }
+    const gap = Math.min(MAX_SCAN_GAP_MS, root.scanMs * SCAN_GAP_FACTOR);
+    // At most the whole gap, also when the clock was set back.
+    const wait = Math.min(gap, root.scannedAt + gap - this.clock.now());
+    this.scheduleScan(root, Math.max(this.eventDelayMs, wait));
+  }
+
   private ensureWatch(root: RootState): void {
     if (root.handle || !this.running) return;
     try {
       root.handle = this.fs.watch(
         root.folder,
         { recursive: this.options.recursive },
-        () => this.scheduleScan(root, this.eventDelayMs),
+        () => this.scheduleEventScan(root),
         (error) => {
           // The watch stopped (folder deleted, Windows EPERM, inotify limits):
           // rescans continue; the next one tries to watch again.
@@ -518,7 +544,7 @@ export class FolderWatcher {
     if (!this.running) return;
     if (root.rescanAgain) {
       root.rescanAgain = false;
-      this.scheduleScan(root, this.eventDelayMs);
+      this.scheduleEventScan(root);
     } else {
       this.nextRescan(root);
     }
@@ -567,6 +593,7 @@ export class FolderWatcher {
     const seen = new Set<string>();
     const fresh: string[] = [];
     const dirs = [root.folder];
+    const startedAt = this.clock.now();
     while (dirs.length > 0) {
       const dir = dirs.shift()!;
       let entries: WatchDirEntry[];
@@ -621,6 +648,9 @@ export class FolderWatcher {
     // New files are examined together, a few at a time (thousands may arrive at once).
     await this.mapLimited(fresh, (full) => this.noticeNewFile(full, root.folder));
     if (!this.running) return;
+
+    root.scannedAt = this.clock.now();
+    root.scanMs = root.scannedAt - startedAt;
 
     // Forget what is no longer there.
     for (const [p, t] of this.files) {
