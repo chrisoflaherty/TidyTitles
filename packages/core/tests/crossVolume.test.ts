@@ -6,7 +6,7 @@
  * file. A second block uses two real volumes when the machine has them.
  */
 
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -231,11 +231,28 @@ describe("volumes without hard links", () => {
     expect(await names(path.join(dir, "out"))).toEqual([]);
   });
 
-  it("changes only the letter case", async () => {
+  it("changes only the letter case without copying on a case-insensitive volume", async () => {
     const src = await touch(media, "abc.mkv", "DATA");
-    await new FileRenamer().rename(src, path.join(media, "ABC.mkv"));
+    const dest = path.join(media, "ABC.mkv");
+    const aliases = existsSync(dest);
+    const opened = vi.fn(async () => {});
+    linkless.afterOpen = opened;
+    await new FileRenamer().rename(src, dest);
     expect(await names(media)).toEqual(["ABC.mkv"]);
-    expect(await readFile(path.join(media, "ABC.mkv"), "utf8")).toBe("DATA");
+    expect(await readFile(dest, "utf8")).toBe("DATA");
+    if (aliases) expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original name and contents if the disk is full during a case change", async (ctx) => {
+    const src = await touch(media, "abc.mkv", "DATA");
+    const dest = path.join(media, "ABC.mkv");
+    if (!existsSync(dest)) return ctx.skip();
+    faults.current = [{ op: "rename", code: "ENOSPC" }];
+    const [result] = await new FileRenamer().execute([op(src, dest)]);
+    expect(result!.status).toBe("failed");
+    expect(result!.errorMessage).toContain("ENOSPC");
+    expect(await names(media)).toEqual(["abc.mkv"]);
+    expect(await readFile(src, "utf8")).toBe("DATA");
   });
 
   it("refuses a name that is already taken, even by an empty file", async () => {

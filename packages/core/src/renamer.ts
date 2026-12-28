@@ -1,5 +1,5 @@
-import { existsSync, lstatSync, statSync } from "node:fs";
-import { lstat, mkdir } from "node:fs/promises";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { lstat, mkdir, rename as fsRename } from "node:fs/promises";
 import path from "node:path";
 import { mapConcurrent } from "./concurrency";
 import { RenameError } from "./errors";
@@ -11,7 +11,6 @@ import {
   fingerprintOf,
   hardLink,
   moveFile,
-  temporaryNameFor,
   unchangedSince,
   type FileFingerprint,
   safeCopy,
@@ -46,19 +45,20 @@ function errorText(error: unknown): string {
 
 /**
  * True when `source` and `destination` differ only in letter case (or Unicode
- * normalization) and refer to the same existing file, which is what a
- * case-only rename looks like on a case-insensitive volume (most macOS and
- * Windows volumes). On a case-sensitive volume the two names are different
- * files, so this returns false.
+ * normalization) and refer to the same directory entry. Two distinct links
+ * to one file on a case-sensitive volume must still count as a conflict.
  */
 export function isCaseOnlyRename(source: string, destination: string): boolean {
   if (source === destination) return false;
   const fold = (p: string) => path.normalize(p).normalize("NFC").toLowerCase();
   if (fold(source) !== fold(destination)) return false;
   try {
-    const a = statSync(source, { bigint: true });
-    const b = statSync(destination, { bigint: true });
-    return a.dev === b.dev && a.ino === b.ino;
+    const a = lstatSync(source, { bigint: true });
+    const b = lstatSync(destination, { bigint: true });
+    if (a.dev !== b.dev || a.ino !== b.ino) return false;
+    if (a.ino !== 0n && a.nlink === 1n && b.nlink === 1n) return true;
+    // Native realpath preserves distinct hard-link names but follows symlinks.
+    return a.isFile() && b.isFile() && realpathSync.native(source) === realpathSync.native(destination);
   } catch {
     return false;
   }
@@ -184,17 +184,16 @@ export class FileRenamer {
 
     if (this.dryRun) return;
 
-    await ensureParent(destination);
+    if (!caseOnly) await ensureParent(destination);
     checkSource(source, expected);
 
     if (caseOnly) {
-      const temp = temporaryNameFor(destination);
-      await moveFile(source, temp);
+      // Both spellings name one entry. Moving via a temporary name would
+      // copy the file twice on linkless disks and could strand the original.
       try {
-        await moveFile(temp, destination);
+        await fsRename(source, destination);
       } catch (error) {
-        await moveFile(temp, source).catch(() => undefined);
-        throw error;
+        throw new RenameError(`Failed to rename file: ${errorText(error)}`, { cause: error });
       }
       return;
     }

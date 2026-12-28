@@ -240,7 +240,7 @@ You do not have permission to change the file or its folder, or the file is in u
 
 ### Renaming across disks is slow
 
-When the output folder (`--output`, or an `[output]` folder) is on another disk, each file is copied and then the original is deleted, which takes as long as copying the file. If it is interrupted, at most a hidden `.…tidytitles-tmp` file is left in the destination folder; delete it. The original is deleted only after the copy is complete.
+When the output folder (`--output`, or an `[output]` folder) is on another disk, each file is copied and then the original is deleted, which takes as long as copying the file. TidyTitles removes the original only after verifying the copy. An interrupted transfer can leave a hidden `.…tidytitles-tmp` file or an incomplete file under the new name on drives without hard links. Check that you have a complete original before removing any partial copy.
 
 ### "The movie output folder doesn't exist (is the drive connected?)"
 
@@ -275,7 +275,7 @@ A `/` in the template creates folders, but a `/` inside a title or artist name i
 
 ### A hidden `.…tidytitles-tmp` file is left in a music folder
 
-Tags are written to a hidden temporary file that replaces the original only when it is complete. A crash or power cut during that leaves the temporary file; the original is intact. Delete the `.tidytitles-tmp` file.
+Tags are written to a hidden temporary file that replaces the original only when it is complete. After an interruption, confirm that the original is intact before deleting the `.tidytitles-tmp` file.
 
 ### No `tvshow.nfo` was written
 
