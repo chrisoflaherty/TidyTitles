@@ -16,6 +16,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants, createReadStream, lstatSync, statSync, type BigIntStats } from "node:fs";
 import {
+  type FileHandle,
   copyFile,
   link,
   lstat,
@@ -26,9 +27,9 @@ import {
   rename as fsRename,
   stat,
   unlink,
-  utimes,
 } from "node:fs/promises";
 import path from "node:path";
+import { copyBytes, SourceChangedError } from "./copyBytes";
 import { RenameError } from "./errors";
 
 /**
@@ -161,8 +162,12 @@ export async function metadataDigest(file: string, expected: FileFingerprint): P
   if (!info.isFile() || !unchangedSince(fingerprint(info), expected)) {
     throw new RenameError(`File changed during metadata write: ${file}`);
   }
+  return fileDigest(file);
+}
+
+async function fileDigest(file: string, end?: number): Promise<string> {
   const hash = createHash("sha256");
-  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  for await (const chunk of createReadStream(file, { end })) hash.update(chunk);
   return hash.digest("hex");
 }
 
@@ -175,12 +180,13 @@ export async function verifiedAfterClose(
   temp: string,
   written: FileFingerprint,
   verifyContents: () => Promise<void>,
+  verifyWholeSecond = true,
 ): Promise<FileFingerprint | undefined> {
   const info = await lstat(temp, { bigint: true });
   if (!info.isFile() || info.nlink > 1n) return undefined;
   const closed = fingerprint(info);
   if (!sameFileIdentity(closed, written) || closed.size !== written.size) return undefined;
-  if (closed.mtimeNs === written.mtimeNs && !wholeSecond(closed)) return closed;
+  if (closed.mtimeNs === written.mtimeNs && (!verifyWholeSecond || !wholeSecond(closed))) return closed;
   await verifyContents();
   const current = await lstat(temp, { bigint: true });
   if (!current.isFile() || current.nlink > 1n || !unchangedSince(fingerprint(current), closed)) return undefined;
@@ -221,12 +227,99 @@ export function crossesVolumes(source: string, destination: string): boolean {
   return destDev !== undefined && destDev !== sourceDev;
 }
 
-async function preserveTimes(source: string, destination: string): Promise<void> {
+/** Windows uses its native file copy. On Linux request a clone for tags
+ * only when failure cannot fall back to the Unix byte-copy loop. */
+async function nativeCopy(source: string, temp: string, purpose: "transfer" | "tags"): Promise<boolean> {
+  if (process.platform === "win32") {
+    try {
+      await copyFile(source, temp, constants.COPYFILE_EXCL);
+    } catch (error) {
+      if (purpose === "transfer" && errnoCode(error) !== "EEXIST") await unlink(temp).catch(() => undefined);
+      throw error;
+    }
+    return true;
+  }
+  if (purpose !== "tags" || process.platform !== "linux") return false;
   try {
-    const st = await stat(source);
-    await utimes(destination, st.atime, st.mtime);
-  } catch {
-    // Not every destination volume supports the source timestamps.
+    await copyFile(source, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
+    return true;
+  } catch (error) {
+    if (["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "ENOTTY", "EXDEV", "EINVAL"].includes(errnoCode(error) ?? "")) return false;
+    throw error;
+  }
+}
+
+/** A new file may inherit the destination folder's group and the process
+ * umask. Match the original where the filesystem permits it. */
+async function preservePermissions(output: FileHandle, source: BigIntStats): Promise<void> {
+  const created = await output.stat({ bigint: true });
+  if (created.uid !== source.uid || created.gid !== source.gid) {
+    await output.chown(Number(source.uid), Number(source.gid)).catch(() => undefined);
+  }
+  const mode = source.mode & 0o777n;
+  if ((created.mode & 0o777n) !== mode) {
+    try {
+      await output.chmod(Number(mode));
+    } catch (error) {
+      if (!["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EPERM"].includes(errnoCode(error) ?? "")) throw error;
+    }
+  }
+}
+
+/** Unix copyFile can spin on early EOF. Stage a bounded copy for both
+ * transfers and tag rewrites, and check the source again before publishing. */
+export async function copyToTemporary(
+  source: string,
+  temp: string,
+  purpose: "transfer" | "tags",
+  expected?: FileFingerprint,
+): Promise<FileFingerprint> {
+  const before = await stat(source, { bigint: true });
+  if (!before.isFile()) throw new Error("Expected a regular file");
+  const original = fingerprint(before);
+  if (expected && !unchangedSince(original, expected)) throw new SourceChangedError();
+  let owned: FileFingerprint | undefined;
+  try {
+    if (await nativeCopy(source, temp, purpose)) {
+      owned = fingerprint(await lstat(temp, { bigint: true }));
+    } else {
+      const input = await open(source, "r");
+      try {
+        const opened = await input.stat({ bigint: true });
+        if (!opened.isFile() || !unchangedSince(fingerprint(opened), original)) throw new SourceChangedError();
+        const output = await open(temp, "wx", Number(before.mode & 0o777n));
+        try {
+          await copyBytes(input, output, Number(before.size));
+          await preservePermissions(output, before);
+          if (purpose === "transfer") await output.utimes(before.atime, before.mtime).catch(() => undefined);
+        } finally {
+          try {
+            owned = fingerprint(await output.stat({ bigint: true }));
+          } finally {
+            await output.close();
+          }
+        }
+      } finally {
+        await input.close();
+      }
+    }
+    // Transfers explicitly set the original mtime, so a whole-second value
+    // alone says nothing about the precision of the destination filesystem.
+    const written = owned;
+    owned = undefined;
+    owned = await verifiedAfterClose(temp, written, async () => {
+      // Read at most one byte beyond the original size even if a writer keeps appending.
+      const end = Number(before.size);
+      if ((await fileDigest(temp, end)) !== (await fileDigest(source, end))) throw new SourceChangedError();
+    }, purpose === "tags");
+    if (!owned || owned.size !== original.size) throw new SourceChangedError();
+    const now = await stat(source, { bigint: true });
+    if (!unchangedSince(fingerprint(now), original)) throw new SourceChangedError();
+    return owned;
+  } catch (error) {
+    const left = fingerprintOf(temp);
+    if (owned && left && unchangedSince(left, owned)) await unlink(temp).catch(() => undefined);
+    throw error;
   }
 }
 
@@ -288,8 +381,12 @@ async function copyExclusive(source: string, destination: string, expected: File
 }
 
 /** Publish a staged file. Return its identity for rollback if removing the source fails. */
-async function commitTemporary(temp: string, destination: string, overwrite: boolean): Promise<FileFingerprint> {
-  const staged = fingerprintOf(temp);
+async function commitTemporary(
+  temp: string,
+  destination: string,
+  overwrite: boolean,
+  staged = fingerprintOf(temp),
+): Promise<FileFingerprint> {
   try {
     if (!staged) throw new RenameError(`Cannot verify temporary file: ${temp}`);
     if (!overwrite) return await publishExclusive(temp, destination, staged);
@@ -305,16 +402,20 @@ async function commitTemporary(temp: string, destination: string, overwrite: boo
   }
 }
 
-async function stagedCopy(source: string, destination: string, overwrite: boolean): Promise<FileFingerprint> {
+async function stagedCopy(
+  source: string,
+  destination: string,
+  overwrite: boolean,
+  expected?: FileFingerprint,
+): Promise<FileFingerprint> {
   const temp = temporaryNameFor(destination);
+  let staged: FileFingerprint;
   try {
-    await copyFile(source, temp, constants.COPYFILE_EXCL);
+    staged = await copyToTemporary(source, temp, "transfer", expected);
   } catch (error) {
-    if (errnoCode(error) !== "EEXIST") await unlink(temp).catch(() => undefined);
     throw new RenameError(`Failed to copy file: ${errorText(error)}`, { cause: error });
   }
-  await preserveTimes(source, temp);
-  return commitTemporary(temp, destination, overwrite);
+  return commitTemporary(temp, destination, overwrite, staged);
 }
 
 /** Copy into an existing folder without replacing a concurrent arrival when overwrite is off. */
@@ -392,7 +493,7 @@ export async function moveAcrossVolumes(
     }
     if (current.isSymbolicLink()) return await moveSymlink(source, destination, original, overwrite);
     if (!current.isFile()) throw new RenameError(`Cannot verify regular file for move: ${source}`);
-    const created = await stagedCopy(source, destination, overwrite);
+    const created = await stagedCopy(source, destination, overwrite, original);
     await finishMove(source, destination, original, created);
   } catch (error) {
     if (error instanceof RenameError) throw error;

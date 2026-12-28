@@ -7,7 +7,7 @@
  */
 
 import { existsSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, truncate, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,6 +15,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /** A simulated failure of the next matching call (`only`: just for that path). */
 type Fault = { op: "rename" | "lstat" | "link" | "copyFile" | "unlink"; code: string; partial?: boolean; only?: string; before?: () => Promise<void> };
 const faults: { current: Fault[] } = { current: [] };
+
+// Interrupt a real copy after its first write, or just before a native copy returns.
+let duringCopy: ((temp: string) => Promise<void>) | undefined;
+let afterCopyClose: ((temp: string) => Promise<void>) | undefined;
 
 const linkless = {
   code: undefined as string | undefined,
@@ -56,6 +60,26 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     },
     open: async (p: string, flags?: string, mode?: number) => {
       const handle = await actual.open(p, flags, mode);
+      if (flags === "wx") {
+        const close = handle.close.bind(handle);
+        handle.close = async () => {
+          await close();
+          await afterCopyClose?.(p);
+        };
+        const f = take("copyFile");
+        const write = handle.write.bind(handle);
+        handle.write = (async (data: Buffer, offset: number, length: number, position: number) => {
+          if (f) {
+            if (f.partial) await write(data, offset, 1, position);
+            throw errno(f.code);
+          }
+          const result = await write(data, offset, length, position);
+          const hook = duringCopy;
+          duringCopy = undefined;
+          await hook?.(p);
+          return result;
+        }) as typeof handle.write;
+      }
       if (flags === "ax") {
         const close = handle.close.bind(handle);
         handle.close = async () => {
@@ -73,7 +97,10 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         if (f.partial) await actual.writeFile(to, "PART");
         throw errno(f.code);
       }
-      return actual.copyFile(from, to, mode);
+      await actual.copyFile(from, to, mode);
+      const hook = duringCopy;
+      duringCopy = undefined;
+      await hook?.(to);
     },
     unlink: async (p: string) => {
       const f = take("unlink", p);
@@ -95,6 +122,8 @@ let media: string;
 
 beforeEach(async () => {
   faults.current = [];
+  duringCopy = undefined;
+  afterCopyClose = undefined;
   linkless.code = undefined;
   linkless.afterOpen = undefined;
   linkless.afterClose = undefined;
@@ -348,6 +377,77 @@ describe("volumes without hard links", () => {
 });
 
 describe("copy failures", () => {
+  it.skipIf(process.platform === "win32")("keeps a same-size edit made on close out of the destination", async () => {
+    const src = await touch(media, "a.mkv", "FILE");
+    const dest = await touch(media, "b.mkv", "previous");
+    let edited = "";
+    afterCopyClose = async (temp) => {
+      edited = temp;
+      await writeFile(temp, "LATE");
+      await utimes(temp, 100, 100);
+    };
+    const { safeCopy } = await import("../src/transfer");
+    await expect(safeCopy(src, dest, true)).rejects.toThrow(/changed/i);
+    expect(await readFile(dest, "utf8")).toBe("previous");
+    expect(await readFile(edited, "utf8")).toBe("LATE");
+  });
+
+  it.each(["copy", "move"] as const)("rejects a shrinking source before publishing a %s, then continues the batch", async (mode) => {
+    const src = path.join(media, "a.mkv");
+    await writeFile(src, Buffer.alloc(3 * 1024 * 1024, 97));
+    const dest = await touch(dir, "b.mkv", "previous");
+    const next = await touch(media, "next.mkv", "next");
+    const other = path.join(dir, "other.mkv");
+    if (mode === "move") faults.current = [{ op: "rename", code: "EXDEV" }];
+    duringCopy = () => truncate(src, 3);
+    const ops = [op(src, dest), op(next, other)];
+    await new FileRenamer({ transferMode: mode, overwrite: true }).execute(ops);
+    expect(ops[0]!.status).toBe("failed");
+    expect(await readFile(src, "utf8")).toBe("aaa");
+    expect(statSync(dest).size).toBe(8);
+    expect(await readFile(dest, "utf8")).toBe("previous");
+    expect(ops[1]!.status).toBe("completed");
+    expect(await readFile(other, "utf8")).toBe("next");
+    expect(await names(dir)).toEqual(["b.mkv", "media", "other.mkv"]);
+  });
+
+  it("rejects a growing source and keeps a competing destination", async () => {
+    const src = await touch(media, "a.mkv", "FILE");
+    const dest = path.join(media, "b.mkv");
+    duringCopy = async () => {
+      await writeFile(src, "FILE is growing");
+      await writeFile(dest, "late");
+    };
+    const { safeCopy } = await import("../src/transfer");
+    await expect(safeCopy(src, dest, false)).rejects.toThrow(/changed/i);
+    expect(await readFile(src, "utf8")).toBe("FILE is growing");
+    expect(await readFile(dest, "utf8")).toBe("late");
+    expect(await names(media)).toEqual(["a.mkv", "b.mkv"]);
+  });
+
+  it("abandons a tag rewrite if the original shrinks while staging", async () => {
+    const { applyTagChanges } = await import("../src/tags/index");
+    const src = path.join(media, "song.mp3");
+    const tag = await readFile(path.join(import.meta.dirname, "fixtures/audio/tagged.mp3"));
+    await writeFile(src, Buffer.concat([tag, Buffer.alloc(2 * 1024 * 1024)]));
+    duringCopy = () => truncate(src, tag.length);
+    await expect(applyTagChanges(src, () => ({ title: { kind: "value", values: { title: "New" } } })))
+      .rejects.toMatchObject({ reason: "changed_during_write" });
+    expect(await readFile(src)).toEqual(tag);
+    expect(await names(media)).toEqual(["song.mp3"]);
+  });
+
+  it("does not publish a stale copy after the source path is replaced", async () => {
+    const src = await touch(media, "a.mkv", "FILE");
+    const other = await touch(media, "other.mkv", "LATE");
+    const dest = path.join(media, "b.mkv");
+    duringCopy = () => rename(other, src);
+    const { safeCopy } = await import("../src/transfer");
+    await expect(safeCopy(src, dest, false)).rejects.toThrow(/changed/i);
+    expect(await readFile(src, "utf8")).toBe("LATE");
+    expect(await names(media)).toEqual(["a.mkv"]);
+  });
+
   it("leaves no partial file under the final name, and the original in place", async () => {
     const src = await touch(media, "a.mkv", "DATA");
     faults.current = [{ op: "copyFile", code: "ENOSPC", partial: true }];
