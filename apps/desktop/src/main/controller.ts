@@ -8,7 +8,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { COUNT, plural } from "./counts";
@@ -22,7 +21,8 @@ import {
   getTemplateFieldDocs,
   applyTransferChecks,
   availableProviderChoices,
-  collectMediaFiles,
+  collectMediaFilesWithRealPaths,
+  resolveMediaPath,
   createDefaultSettings,
   forceTypeForChoice,
   getApiKeyStatus,
@@ -118,14 +118,6 @@ const TAG_CHECK_PUSH_MS = 1_000;
 
 const COLLATOR = new Intl.Collator("en-US", { numeric: true, sensitivity: "base" });
 
-function realKey(file: string): string {
-  try {
-    return realpathSync(file);
-  } catch {
-    return path.resolve(file);
-  }
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -180,6 +172,12 @@ export class AppController {
   };
   private lastRename: LastRenameInfo | null = null;
   private status: StatusMessage = { text: "Ready", tone: "info" };
+  /**
+   * Paths seen to be their own real path. Adding files does not resolve them
+   * again (a round trip each on a network share). Paths through a symbolic
+   * link stay out, because the link can be pointed elsewhere.
+   */
+  private readonly linkFree = new WeakMap<FileEntry, string>();
   /** Corrects the current plan (set by a successful fetch). */
   private corrector: PlanCorrector | null = null;
   /** The latest "Change Match" search; `chooseMatch` picks from it. */
@@ -302,18 +300,33 @@ export class AppController {
     this.busy = "adding";
     this.emitState();
     try {
-      const found = await collectMediaFiles(paths, {
+      const found = await collectMediaFilesWithRealPaths(paths, {
         recursive: this.options.recursive,
         mediaType: forceTypeForChoice(this.options.mediaType),
         filterExplicitFiles,
       });
-      const seen = new Set(this.files.map((f) => realKey(f.path)));
+      // A fresh scan takes precedence if a listed file has become a link.
+      const scanned = new Map(found.map((f) => [f.path, f]));
+      const seen = new Set<string>();
+      for (const entry of this.files) {
+        const fresh = scanned.get(entry.path);
+        if (!fresh && this.linkFree.get(entry) === entry.path) {
+          seen.add(entry.path);
+          continue;
+        }
+        const real = fresh ? fresh.realPath : await resolveMediaPath(entry.path);
+        if (real === entry.path) this.linkFree.set(entry, entry.path);
+        else this.linkFree.delete(entry);
+        seen.add(real ?? entry.path);
+      }
       let added = 0;
-      for (const file of found) {
-        const key = realKey(file);
+      for (const { path: file, realPath } of found) {
+        const key = realPath ?? file;
         if (seen.has(key)) continue;
         seen.add(key);
-        this.files.push(this.makeEntry(file));
+        const entry = this.makeEntry(file);
+        if (realPath === file) this.linkFree.set(entry, file);
+        this.files.push(entry);
         onAdded?.(file);
         added += 1;
       }

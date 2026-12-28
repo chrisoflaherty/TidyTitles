@@ -431,6 +431,13 @@ interface FetchRun {
   progress: OrderedProgress;
   /** Run a network step when a slot is free (never starts after abort). */
   net<T>(task: () => Promise<T>): Promise<T>;
+  /**
+   * `net` for a step whose requests files with the same `key` share: the
+   * first file goes ahead, and the others ask for a slot only once it is
+   * done (or failed), when the answer is in memory or in the cache. Files
+   * that only wait then leave the slots to files that need other requests.
+   */
+  netAfterFirst<T>(key: string, task: () => Promise<T>): Promise<T>;
   /** Run `step` in file order (see above). Every file must call it, or `pass`, exactly once. */
   decide<T>(index: number, step: () => Promise<T>): Promise<T>;
   /** Mark that file `index` will not decide, so later files need not wait for it. */
@@ -582,14 +589,21 @@ export class RenameService {
    * Parse filenames (and, for music files, tags). Music files by extension
    * are always given media type "music", whatever the filename parser says
    * (it often reads "01 - Title" as a TV episode).
+   *
+   * On abort this rejects at once. Tag reads already started finish in the
+   * background; their results and progress are dropped.
    */
   async parseFiles(
     paths: readonly string[],
     progressCallback?: ProgressCallback,
+    signal?: AbortSignal,
   ): Promise<PlannedMediaFile[]> {
-    const progress = new OrderedProgress(paths.length, progressCallback);
+    const progress = new OrderedProgress(paths.length, (current, total, message) => {
+      if (!signal?.aborted) progressCallback?.(current, total, message);
+    });
     // Tags are read concurrently; the result and the progress keep input order.
-    return mapConcurrent(paths, this.parseConcurrency, async (filePath, i) => {
+    const parsing = mapConcurrent(paths, this.parseConcurrency, async (filePath, i) => {
+      signal?.throwIfAborted();
       const name = path.basename(filePath);
       let parsedInfo = this.parser.parse(name);
       let parsedMusicInfo: ParsedMusicInfo | undefined;
@@ -603,6 +617,7 @@ export class RenameService {
       progress.complete(i, `Parsing: ${name}`);
       return file;
     });
+    return abortable(parsing, signal);
   }
 
   /**
@@ -710,11 +725,23 @@ export class RenameService {
       }
     }
 
+    const net: FetchRun["net"] = (task) => limiter.run(task, signal);
+    const firsts = new Map<string, Promise<unknown>>();
     return {
       memory: new SelectionMemory(),
       signal,
       progress: new OrderedProgress(mediaFiles.length, progressCallback),
-      net: (task) => limiter.run(task, signal),
+      net,
+      netAfterFirst: async (key, task) => {
+        const first = firsts.get(key);
+        if (first) {
+          await first.catch(() => undefined);
+          return net(task);
+        }
+        const own = net(task);
+        firsts.set(key, own);
+        return own;
+      },
       decide: async (index, step) => {
         try {
           if (index > 0) await abortable(turnDone[index - 1]!, signal);
@@ -825,7 +852,9 @@ export class RenameService {
     const target = episodeTarget(parsed);
     if (!target) return;
 
-    const shows = await run.net(() => this.tvProvider.searchShow(parsed.title, parsed.year));
+    const shows = await run.netAfterFirst(JSON.stringify([parsed.title, parsed.year]), () =>
+      this.tvProvider.searchShow(parsed.title, parsed.year),
+    );
     if (shows.length === 0) return;
 
     let selected: TVShow | undefined;
@@ -845,7 +874,10 @@ export class RenameService {
     if (!selected) return;
 
     const showId = selected.id;
-    const episode = await run.net(() => lookupEpisode(this.tvProvider, showId, target, run.signal));
+    const lookup = () => lookupEpisode(this.tvProvider, showId, target, run.signal);
+    const episode = await (target.kind === "numbered"
+      ? run.netAfterFirst(`${showId}:${target.season}`, lookup)
+      : run.net(lookup));
     if (episode) {
       out.matchedMetadata = {
         ...episode,
@@ -1236,7 +1268,7 @@ export class RenameService {
         progressCallback?.(current, total, message, p);
 
     signal?.throwIfAborted();
-    const mediaFiles = await this.parseFiles(paths, phase("parse"));
+    const mediaFiles = await this.parseFiles(paths, phase("parse"), signal);
     await this.fetchMetadata(mediaFiles, {
       forceType: options.forceType,
       progressCallback: phase("fetch"),

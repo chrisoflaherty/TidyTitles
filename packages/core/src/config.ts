@@ -1069,12 +1069,22 @@ export class ConfigService {
     return (await this.readRawHistory(this.restoredFile)).filter((id): id is string => typeof id === "string");
   }
 
-  async rememberRestored(identity: string): Promise<void> {
+  /**
+   * Add identities to the restored files, newest last. Keeps the 4,096 most
+   * recent, plus `room` for an undo that must not push out its own files.
+   */
+  async rememberRestored(identities: string | readonly string[], room = 0): Promise<void> {
+    const ids = typeof identities === "string" ? [identities] : identities;
     await withHistoryLock(this.historyFile, async () => {
-      const recent = await this.restoredIdentities();
-      recent.push(identity);
-      await this.writeRawHistory(recent.slice(-4096), this.restoredFile);
+      await this.appendRestored(await this.restoredIdentities(), ids, room);
     });
+  }
+
+  /** Called only while holding the history lock. */
+  private async appendRestored(recent: string[], identities: readonly string[], room: number): Promise<void> {
+    const added = new Set(identities);
+    const previous = recent.filter((id) => !added.has(id));
+    await this.writeRawHistory([...previous, ...added].slice(-(4096 + room)), this.restoredFile);
   }
 
   /**
@@ -1106,8 +1116,19 @@ export class ConfigService {
   async replaceHistoryEntry(
     entry: HistoryEntry,
     operations: readonly HistoryOperation[],
+    restored: readonly string[] = [],
   ): Promise<boolean> {
     return withHistoryLock(this.historyFile, async () => {
+      // A concurrent undo can evict files announced before this one started
+      // moving them. Repair the list before dropping their history coverage,
+      // even if a newer batch has already pushed this entry out of history.
+      if (restored.length) {
+        const recent = await this.restoredIdentities();
+        const known = new Set(recent);
+        if (restored.some((id) => !known.has(id))) {
+          await this.appendRestored(recent, restored, restored.length);
+        }
+      }
       const history = await this.readRawHistory();
       const wanted = JSON.stringify(entry);
       const index = history.findIndex((raw) => JSON.stringify(entryFromDisk(raw)) === wanted);
