@@ -1,10 +1,12 @@
 /** Planning music from complete tags without waiting for MusicBrainz (`deferTagChecks`, `checkTags`). */
 
+import { getEventListeners } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProviderError } from "../src/errors";
+import { PlanCorrector } from "../src/matchCorrection";
 import { createTrack, type Album, type ParsedMusicInfo, type Track } from "../src/models";
 import { NullMusicProvider, RenameService, type PlannedOperation } from "../src/renameService";
 import type { MusicProvider } from "../src/providers/base";
@@ -89,6 +91,42 @@ describe("deferred tag checks", () => {
     const [op] = await service(new RecordingProvider()).processFiles([await touch(dir, "a.mp3")], { deferTagChecks: true });
     expect(op!.status).toBe("pending");
     expect(automaticBlocker(op!)).toBe("not_renamable");
+  });
+
+  it("only waits for the active request when cancelling a large library", async () => {
+    const music = new RecordingProvider();
+    const svc = service(music);
+    const [op] = await svc.processFiles([await touch(dir, "a.mp3")], { deferTagChecks: true });
+    const files = Array.from({ length: 1000 }, (_, i) => ({
+      ...op!.mediaFile,
+      matchedMetadata: { ...op!.mediaFile.matchedMetadata! },
+      parsedMusicInfo: { ...op!.mediaFile.parsedMusicInfo!, album: `Album ${i}` },
+    }));
+    music.searchRecording = vi.fn(() => new Promise<Track[]>(() => {}));
+    const stop = new AbortController();
+    const checking = svc.checkTags(files, { signal: stop.signal });
+    const listeners = getEventListeners(stop.signal, "abort").length;
+    stop.abort(new Error("cancelled"));
+    await expect(checking).rejects.toThrow("cancelled");
+    expect(music.searchRecording).toHaveBeenCalledTimes(1);
+    expect(listeners).toBe(1);
+  });
+
+  it("restores the finished check when a concurrent match correction rolls back", async () => {
+    const music = new RecordingProvider();
+    const svc = service(music);
+    const ops = await svc.processFiles([await touch(dir, "a.mp3")], { deferTagChecks: true });
+    let finish!: (tracks: Track[]) => void;
+    music.searchRecording = () => new Promise((resolve) => { finish = resolve; });
+    const checking = svc.checkTags(ops.map((op) => op.mediaFile));
+    const corrector = new PlanCorrector(svc, ops);
+    vi.spyOn(corrector, "replan").mockImplementationOnce(async () => {
+      finish([bohemian]);
+      await checking;
+      throw new Error("replan failed");
+    });
+    await expect(corrector.clearMatch(0)).rejects.toThrow("replan failed");
+    expect(statuses(ops)).toEqual(["verified"]);
   });
 
   it("keeps a match changed during the check, and stops asking after an abort", async () => {

@@ -450,6 +450,8 @@ interface FetchRun {
   deferTagChecks: boolean;
 }
 
+type TagCheckRun = Pick<FetchRun, "signal" | "net" | "albumChecks" | "albumSizes">;
+
 /** Tracks of the album found for a group of files, or why there are none. */
 type AlbumCheck =
   | { kind: "tracks"; tracks: Track[] }
@@ -693,16 +695,28 @@ export class RenameService {
     return mediaFiles;
   }
 
+  private albumSizes(mediaFiles: readonly PlannedMediaFile[]): Map<string, number> {
+    const albumSizes = new Map<string, number>();
+    if (this.musicProvider?.getReleaseTracks) {
+      for (const file of mediaFiles) {
+        const parsed = file.parsedMusicInfo;
+        if (!isMusicFile(file.path) || !parsed || !isMusicInfoComplete(parsed)) continue;
+        const key = albumGroupKey(parsed);
+        albumSizes.set(key, (albumSizes.get(key) ?? 0) + 1);
+      }
+    }
+    return albumSizes;
+  }
+
   private createFetchRun(
     mediaFiles: readonly PlannedMediaFile[],
     signal: AbortSignal,
     {
       progressCallback,
       deferTagChecks = false,
-      concurrency = this.fetchConcurrency,
-    }: Pick<FetchOptions, "progressCallback" | "deferTagChecks"> & { concurrency?: number } = {},
+    }: Pick<FetchOptions, "progressCallback" | "deferTagChecks"> = {},
   ): FetchRun {
-    const limiter = new Limiter(concurrency);
+    const limiter = new Limiter(this.fetchConcurrency);
 
     // turnDone[i] resolves once files 0..i have each decided or passed;
     // file i decides after turnDone[i - 1]. release[i] marks file i's part.
@@ -713,16 +727,6 @@ export class RenameService {
       const own = new Promise<void>((resolve) => release.push(resolve));
       previous = Promise.all([previous, own]).then(() => undefined);
       turnDone.push(previous);
-    }
-
-    const albumSizes = new Map<string, number>();
-    if (this.musicProvider?.getReleaseTracks) {
-      for (const file of mediaFiles) {
-        const parsed = file.parsedMusicInfo;
-        if (!isMusicFile(file.path) || !parsed || !isMusicInfoComplete(parsed)) continue;
-        const key = albumGroupKey(parsed);
-        albumSizes.set(key, (albumSizes.get(key) ?? 0) + 1);
-      }
     }
 
     const net: FetchRun["net"] = (task) => limiter.run(task, signal);
@@ -753,7 +757,7 @@ export class RenameService {
       },
       pass: (index) => release[index]!(),
       albumChecks: new Map(),
-      albumSizes,
+      albumSizes: deferTagChecks ? new Map() : this.albumSizes(mediaFiles),
       // Without a music service there is nothing to wait for.
       deferTagChecks: deferTagChecks && this.musicProvider !== undefined && !isNullProvider(this.musicProvider),
     };
@@ -772,20 +776,33 @@ export class RenameService {
     { onChecked, signal = new AbortController().signal }: CheckTagsOptions = {},
   ): Promise<void> {
     signal.throwIfAborted();
-    const files = mediaFiles.filter((file) => file.matchedMetadata?.verificationStatus === "checking");
-    const run = this.createFetchRun(files, signal, { concurrency: 1 });
-    await abortable(
-      Promise.all(
-        files.map(async (file) => {
-          const verificationStatus = await this.verifyTags(file.parsedMusicInfo!, run);
-          signal.throwIfAborted();
-          if (file.matchedMetadata?.verificationStatus !== "checking") return;
-          file.matchedMetadata = { ...file.matchedMetadata, verificationStatus };
-          onChecked?.(file);
-        }),
-      ),
+    const pending = mediaFiles.flatMap((file) => {
+      const metadata = file.matchedMetadata;
+      const parsed = file.parsedMusicInfo;
+      return metadata?.verificationStatus === "checking" && parsed ? [{ file, metadata, parsed }] : [];
+    });
+    if (!pending.length) return;
+
+    // Only the active check needs a promise and an abort listener, even for a large library.
+    const run: TagCheckRun = {
       signal,
-    );
+      albumSizes: this.albumSizes(pending.map(({ file }) => file)),
+      albumChecks: new Map(),
+      net: async (task) => {
+        signal.throwIfAborted();
+        return task();
+      },
+    };
+    for (const { file, metadata, parsed } of pending) {
+      signal.throwIfAborted();
+      const status = await abortable(this.verifyTags(parsed, run), signal);
+      signal.throwIfAborted();
+      // A correction can temporarily detach the original match and restore it on failure.
+      // Finish that match without touching a replacement or reporting it as checked.
+      if (metadata.verificationStatus !== "checking") continue;
+      metadata.verificationStatus = status;
+      if (file.matchedMetadata === metadata) onChecked?.(file);
+    }
   }
 
   /**
@@ -920,7 +937,7 @@ export class RenameService {
   /** "verified" when MusicBrainz confirms complete tags, else "unverified". */
   private async verifyTags(
     parsed: ParsedMusicInfo,
-    run: FetchRun,
+    run: TagCheckRun,
   ): Promise<"verified" | "unverified"> {
     const provider = this.musicProvider;
     if (!provider) return "unverified";
@@ -949,7 +966,7 @@ export class RenameService {
    * release search, then the track list of the first release whose title
    * and artist match the tags.
    */
-  private checkAlbum(key: string, parsed: ParsedMusicInfo, run: FetchRun): Promise<AlbumCheck> {
+  private checkAlbum(key: string, parsed: ParsedMusicInfo, run: TagCheckRun): Promise<AlbumCheck> {
     const existing = run.albumChecks.get(key);
     if (existing) return existing;
 
