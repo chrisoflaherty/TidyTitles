@@ -7,15 +7,16 @@
  * original intact. Only remove the temporary file if it still matches
  * our fingerprint.
  *
- * The temporary file starts as a copy of the original (a clone where the
- * filesystem supports it), so permissions and, on macOS, extended
- * attributes carry over, and ranges that stay at the same offset need no
- * writing at all.
+ * The temporary file starts as a copy of the original (a reflink when
+ * supported on Linux). Ranges that stay at the same offset need no
+ * further writing.
  */
 
-import { constants, type BigIntStats } from "node:fs";
-import { copyFile, lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
+import { lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { SourceChangedError, writeAll } from "../copyBytes";
 import {
+  copyToTemporary,
   fingerprintOf,
   metadataDigest,
   temporaryNameFor,
@@ -148,9 +149,9 @@ export async function rewriteFile(
   let owned: FileFingerprint | undefined;
   try {
     try {
-      await copyFile(file, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-      owned = await fingerprintFile(temp);
+      owned = await copyToTemporary(file, temp, "tags", before);
     } catch (error) {
+      if (error instanceof SourceChangedError) throw new RewriteError("changed_during_write", error.message);
       throw new RewriteError("write_failed", `Could not create a temporary file: ${errorText(error)}`, { cause: error });
     }
     const out = await open(temp, "r+");
@@ -162,11 +163,7 @@ export async function rewriteFile(
         throw new RewriteError("changed_during_write", "The temporary file changed before writing");
       }
       const write = async (data: Buffer, position: number) => {
-        let done = 0;
-        while (done < data.length) {
-          const { bytesWritten } = await out.write(data, done, data.length - done, position + done);
-          done += bytesWritten;
-        }
+        await writeAll(out, data, position);
         written += data.length;
         hooks.onWrite?.(written);
       };
