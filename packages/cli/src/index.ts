@@ -2,6 +2,7 @@
 /** Entry point: run the CLI with the real process streams, environment, and prompts. */
 
 import path from "node:path";
+import { allowSlowConnections } from "@tidytitles/core";
 import { EXIT_CANCELLED, isUninterruptible } from "./errors";
 import { runCli } from "./program";
 import { createRealPrompter } from "./prompts";
@@ -10,6 +11,8 @@ const argv = process.argv.slice(2);
 
 // Prompts (@inquirer/prompts) read NO_COLOR themselves.
 if (argv.includes("--no-color")) process.env.NO_COLOR = "1";
+
+allowSlowConnections();
 
 // First Ctrl+C: cancel cleanly (exit 130 once the current step stops).
 // Second Ctrl+C: exit at once, except while files are being renamed: exiting

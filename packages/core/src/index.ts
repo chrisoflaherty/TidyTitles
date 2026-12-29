@@ -20,6 +20,7 @@ export * from "./episodeOrder";
 export * from "./languages";
 export * from "./episodeLookup";
 
+export { allowSlowConnections } from "./connections";
 export * from "./providers/base";
 export * from "./providers/cache";
 export * from "./providers/tmdb";
