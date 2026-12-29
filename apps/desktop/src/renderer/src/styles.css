@@ -834,6 +834,26 @@ progress::-webkit-progress-value {
 }
 
 /* Selection dialog */
+.dialog-selection .dialog-footer {
+  flex-wrap: wrap;
+}
+
+.selection-skip-remaining {
+  flex: 1 0 100%;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.selection-skip-remaining .btn {
+  flex: none;
+}
+
 .selection-intro {
   color: var(--text-muted);
 }

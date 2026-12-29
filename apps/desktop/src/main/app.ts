@@ -83,6 +83,7 @@ import {
   parsePaths,
   parseRunOptions,
   parseSelectionAnswer,
+  parseSelectionId,
   parseTemplates,
   parseTimestamp,
 } from "./validate";
@@ -365,6 +366,7 @@ function startMain(
     const answer = parseSelectionAnswer(id, index);
     controller.answerSelection(answer.id, answer.index);
   });
+  handle(IPC.skipRemainingSelections, (id) => controller.skipRemainingSelections(parseSelectionId(id)));
   handle(IPC.rename, async () => {
     const outcome = await controller.rename();
     feedback.renameFinished(outcome);
